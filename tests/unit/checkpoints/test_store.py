@@ -20,7 +20,7 @@ from tinkercloud.training.checkpoints import (
     CheckpointStore,
     InvalidCheckpointPath,
 )
-from tinkercloud.training.storage.metadata import MetadataStorage
+from tinkercloud.training.storage.metadata import MetadataReadError, MetadataStorage
 
 ADAMW = {"type": "adamw"}   # the family record every save carries
 SAVE_OPTIONS = CheckpointSaveOptions(ttl_seconds=None, overwrite=True, user_metadata=None)
@@ -146,6 +146,28 @@ class TestSaveLifecycle:
         s = store.begin_save("m", S, "c", options=SAVE_OPTIONS, optimizer_config=ADAMW); store.complete(s.ref)
         assert s.step == 5                      # one counter per model, both kinds
         assert store.next_step("other") == 1    # per model
+
+    def test_counter_is_not_reused_after_the_newest_save_is_deleted(self, store):
+        a = store.begin_save("m", W, "a", options=SAVE_OPTIONS, optimizer_config=ADAMW); store.complete(a.ref)
+        b = store.begin_save("m", W, "b", options=SAVE_OPTIONS, optimizer_config=ADAMW); store.complete(b.ref)
+        assert store.delete(b.ref)
+        c = store.begin_save("m", W, "c", options=SAVE_OPTIONS, optimizer_config=ADAMW)
+        assert c.step == 3                      # b's 2 named b's native artifact; a later save must not take it
+
+    def test_counter_is_not_reused_after_every_checkpoint_expired(self, store):
+        x = store.begin_save("m", W, "x", options=TTL_OPTIONS, optimizer_config=ADAMW); store.complete(x.ref)
+        assert store.sweep_expired() == 1       # the model now has no record at all
+        y = store.begin_save("m", W, "y", options=SAVE_OPTIONS, optimizer_config=ADAMW)
+        assert y.step == 2
+        assert store.records("m") == [store.get(y.ref)]   # the counter is not listed as a checkpoint
+
+    def test_a_corrupt_counter_is_an_error_not_a_reused_step(self, store):
+        a = store.begin_save("m", W, "a", options=SAVE_OPTIONS, optimizer_config=ADAMW); store.complete(a.ref)
+        b = store.begin_save("m", W, "b", options=SAVE_OPTIONS, optimizer_config=ADAMW); store.complete(b.ref)
+        assert store.delete(b.ref)
+        (store.metadata.checkpoints_dir / "m" / "counter.json").write_text("{")
+        with pytest.raises(MetadataReadError):   # skipping it would hand out b's 2 again
+            store.begin_save("m", W, "c", options=SAVE_OPTIONS, optimizer_config=ADAMW)
 
     def test_begin_replaces_stale_bytes_under_the_same_name(self, store):
         t = store.begin_save("m", W, "c1", options=SAVE_OPTIONS, optimizer_config=ADAMW)
@@ -350,6 +372,12 @@ class TestDeletion:
         assert store.release_model("m") == 1
         assert store.get(keep.ref) and store.get(eph.ref) is None
         assert store.native_root("m").is_dir()
+
+    def test_a_released_model_whose_checkpoints_are_gone_leaves_nothing(self, store):
+        c = store.begin_save("m", W, "c1", options=SAVE_OPTIONS, optimizer_config=ADAMW); store.complete(c.ref)
+        assert store.delete(c.ref)
+        store.release_model("m")
+        assert store.model_ids() == []   # a kept counter would list "m" to every sweep for good
 
 
 class TestBootSweep:

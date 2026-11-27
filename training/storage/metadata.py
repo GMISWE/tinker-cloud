@@ -372,27 +372,3 @@ class MetadataStorage:
         except Exception as e:
             logger.error(f"Failed to delete checkpoint {checkpoint_name}: {e}")
             raise
-
-    def get_stats(self) -> Dict[str, int]:
-        """
-        Get storage statistics.
-
-        Returns:
-            Dict with counts of training runs and checkpoints
-        """
-        stats = {
-            "training_runs": len(list(self.training_runs_dir.glob("*.json"))),
-            "models_with_checkpoints": 0,
-            "total_checkpoints": 0
-        }
-
-        # Count checkpoints
-        if self.checkpoints_dir.exists():
-            for model_dir in self.checkpoints_dir.iterdir():
-                if model_dir.is_dir():
-                    checkpoint_count = len(list(model_dir.glob("*.json")))
-                    if checkpoint_count > 0:
-                        stats["models_with_checkpoints"] += 1
-                        stats["total_checkpoints"] += checkpoint_count
-
-        return stats

@@ -18,7 +18,9 @@ goes inside them; they never see a URI. Records hold identity, status, the
 counter value and the served weight version -- not a path -- so a record and
 the bytes can never disagree about where the bytes are.
 
-Records live under MetadataStorage as ``<kind>--<name>.json`` per model. A
+Records live under MetadataStorage as ``<kind>--<name>.json`` per model,
+beside ``counter.json`` (``{"step": N}``), the last counter value handed out;
+it outlives the saves it numbered and goes when the model is released. A
 save is ``pending`` between ``begin_save`` and ``complete``/``fail``; a read
 through ``require`` refuses anything but ``completed``, and a completed record
 past its ``expires_at`` (the client's ttl_seconds, or a later ``set_ttl``) reads
@@ -45,6 +47,10 @@ SCHEME = "tinker://"
 NATIVE_DIRNAME = "native"
 EXPIRED_SWEEP_INTERVAL_S = 60.0
 MAX_RECORD_NAME_BYTES = 255
+MAX_RECORDS_PER_MODEL = 100000   # what one listing of a model's metadata directory reads
+# The per-model counter's record, beside the "<kind>--<name>" records: it outlives every save it
+# numbered, so a deleted or expired save's counter is never handed out again.
+COUNTER_RECORD = "counter"
 
 
 class CheckpointKind(str, Enum):
@@ -242,7 +248,7 @@ class CheckpointStore:
 
     def records(self, model_id: str) -> List[Dict[str, Any]]:
         out = []
-        for rec in self.metadata.list_checkpoints(model_id, limit=100000):
+        for rec in self.metadata.list_checkpoints(model_id, limit=MAX_RECORDS_PER_MODEL):
             if "kind" in rec and "name" in rec:  # this store's records only
                 out.append(rec)
         return out
@@ -250,8 +256,12 @@ class CheckpointStore:
     def next_step(self, model_id: str) -> int:
         """Monotonic per model: one past the largest counter ever assigned,
         failed and deleted saves included, so a backend's counter-named
-        native artifact is never overwritten by a later save."""
+        native artifact is never overwritten by a later save. A model saved
+        before the counter record existed counts from its records' steps."""
         steps = [int(r["step"]) for r in self.records(model_id) if r.get("step") is not None]
+        counter = self.metadata.load_checkpoint(model_id, COUNTER_RECORD)   # raises on a corrupt file
+        if counter is not None:
+            steps.append(int(counter["step"]))
         return max(steps, default=0) + 1
 
     # lifecycle ---------------------------------------------------------------
@@ -278,6 +288,7 @@ class CheckpointStore:
         root = self.root(ref)
         step = self.next_step(model_id) if persist else None
         if persist:
+            self.metadata.save_checkpoint(model_id, COUNTER_RECORD, {"step": step})
             if root.exists():
                 shutil.rmtree(root)
             root.mkdir(parents=True, exist_ok=True)
@@ -439,7 +450,8 @@ class CheckpointStore:
         return sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(root) for f in fs)
 
     def model_ids(self) -> List[str]:
-        """Every model with a checkpoint record, live or not."""
+        """Every model with a checkpoint record, live or not, or with only its counter:
+        a model whose checkpoints are all gone is listed until it is released."""
         return sorted(d.name for d in self.metadata.checkpoints_dir.glob("*") if d.is_dir())
 
     def usage(self) -> Tuple[int, int]:
@@ -507,13 +519,14 @@ class CheckpointStore:
             logger.exception("Could not record the failed delete of %s", ref.uri)
 
     def release_model(self, model_id: str) -> int:
-        """The model is gone from the server: drop its ephemeral records.
-        Persistent checkpoints and native/ stay -- a client resumes from them
-        after its training client is deleted."""
+        """The model is gone from the server: drop its ephemeral records and
+        its counter (it saves no more). Persistent checkpoints and native/ stay
+        -- a client resumes from them after its training client is deleted."""
         n = 0
         for rec in self.records(model_id):
             if rec["ephemeral"]:
                 ref = CheckpointRef.make(rec["model_id"], rec["kind"], rec["name"])
                 self.metadata.delete_checkpoint(ref.model_id, ref.record_key)
                 n += 1
+        self.metadata.delete_checkpoint(model_id, COUNTER_RECORD)
         return n
