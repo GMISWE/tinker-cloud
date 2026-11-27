@@ -209,6 +209,8 @@ class SamplingParams(BaseModel):
         A single string in 'stop' becomes one stop sequence, as the SDK's SamplingParams.stop allows.
         Integers in 'stop' move to 'stop_token_ids': clients pass token IDs in the stop field.
         """
+        if not isinstance(values, dict):
+            return values
         stop = values.get("stop")
         if isinstance(stop, str):
             values["stop"] = stop = [stop]
