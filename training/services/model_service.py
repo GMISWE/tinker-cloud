@@ -257,7 +257,7 @@ class ModelService:
         n = self.sample_futures.cancel_model(model_id)   # whatever was still in flight fails as "model deleted"
         if n:
             logger.info("Cancelled %d in-flight sample(s) of %s", n, model_id)
-        # ephemeral sampler records die with the model; persistent checkpoints
+        # ephemeral sampler records and the save counter die with the model; persistent checkpoints
         # and the native area stay for a later resume
         self.store.release_model(model_id)
 
