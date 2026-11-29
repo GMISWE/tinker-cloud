@@ -17,7 +17,7 @@ import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 
 from ..services.checkpoint_service import CheckpointService
-from ..services.model_service import DeleteInProgress, ModelService
+from ..services.model_service import CreateInProgress, DeleteInProgress, ModelService
 from ..core.task_manager import TaskManager
 from ..core.dependencies import (
     verify_api_key_dep,
@@ -119,6 +119,11 @@ async def create_model(
             await report_create_failed(http_request, model_id)
             raise
 
+    # Marked here, not when the task starts: the gateway recorded the model at submit, and a delete that
+    # reaches the engine before the task's first step would still get 404. A delete that reaches the
+    # engine before this request does (the create still in transit) still gets 404.
+    service.mark_creating(model_id)
+
     # Create async task
     task_manager.create_task(
         request_id=request_id,
@@ -164,7 +169,7 @@ async def delete_model(
         return DeleteModelResponse(**result)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
-    except DeleteInProgress as e:   # the gateway treats it as not confirmed and retries
+    except (CreateInProgress, DeleteInProgress) as e:   # the gateway treats it as not confirmed and retries
         raise HTTPException(status_code=409, detail=str(e)) from e
 
 

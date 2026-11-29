@@ -27,6 +27,10 @@ class DeleteInProgress(Exception):
     """A delete of this model is already running; this one did not start."""
 
 
+class CreateInProgress(Exception):
+    """This model's create is still running; this delete did not start."""
+
+
 class ModelService:
     """Service for managing ML model lifecycle and resources."""
 
@@ -35,6 +39,7 @@ class ModelService:
         self.store = store
         self.sample_futures = sample_futures
         self._deleting: Set[str] = set()   # model ids whose backend delete is running
+        self._creating: Set[str] = set()   # model ids whose create is queued or running, not yet in training_clients
 
     def require_optimizer(self, optimizer_config: OptimizerConfig) -> None:
         """Raises ValueError (a 400) naming the backend when it does not serve
@@ -43,6 +48,12 @@ class ModelService:
             raise ValueError(
                 f"optimizer family {optimizer_config.type!r} is not served by {type(self.backend).__name__}; "
                 f"{', '.join(sorted(self.backend.SUPPORTED_OPTIMIZERS))} are")
+
+    def mark_creating(self, model_id: str) -> None:
+        """The route calls this before it queues a create; `create_model` clears it once the model is in
+        `training_clients` or the create failed. Until then delete_model refuses the model instead of
+        answering "unknown", which the gateway reads as a confirmed delete."""
+        self._creating.add(model_id)
 
     async def create_model(
         self,
@@ -67,29 +78,32 @@ class ModelService:
         """
         logger.info("[%s] Creating model %s", request_id, model_id)
 
-        # Whichever backend loads the model, its repository's code runs only for a model the operator trusts.
-        await check_model_code(self.backend, base_model)
+        try:
+            # Whichever backend loads the model, its repository's code runs only for a model the operator trusts.
+            await check_model_code(self.backend, base_model)
 
-        num_gpus = detect_num_gpus()
-        if parallelism_config:
-            num_gpus = parallelism_config.get("num_gpus", num_gpus)
+            num_gpus = detect_num_gpus()
+            if parallelism_config:
+                num_gpus = parallelism_config.get("num_gpus", num_gpus)
 
-        # The backend reads everything else from the model's own config.json
-        # and its backend configuration (D17). The URI is an identity; the
-        # backend gets its own private area for this model, and weights arrive
-        # through load_weights (D9), never at create.
-        native_root = self.store.native_root(model_id)
+            # The backend reads everything else from the model's own config.json
+            # and its backend configuration (D17). The URI is an identity; the
+            # backend gets its own private area for this model, and weights arrive
+            # through load_weights (D9), never at create.
+            native_root = self.store.native_root(model_id)
 
-        handle = await self.backend.create_model(
-            model_id=model_id,
-            request_id=request_id,
-            base_model=base_model,
-            num_gpus=num_gpus,
-            lora_config=lora_config,
-            parallelism=parallelism_config,
-            native_root=native_root,
-            optimizer=optimizer_config.type,
-        )
+            handle = await self.backend.create_model(
+                model_id=model_id,
+                request_id=request_id,
+                base_model=base_model,
+                num_gpus=num_gpus,
+                lora_config=lora_config,
+                parallelism=parallelism_config,
+                native_root=native_root,
+                optimizer=optimizer_config.type,
+            )
+        finally:
+            self._creating.discard(model_id)
         # The backend holds this model's resources from here on, and the reaper and
         # delete_model find a handle only in training_clients: whatever raises below,
         # undo it once and report the original error.
@@ -178,7 +192,10 @@ class ModelService:
     ) -> Dict[str, Any]:
         """Delete training client and release GPU resources. One delete per model runs at a time:
         another that arrives while it runs raises DeleteInProgress and never reaches the backend,
-        whose teardown would otherwise run twice (the model leaves `training_clients` only after it)."""
+        whose teardown would otherwise run twice (the model leaves `training_clients` only after it).
+        A model whose create is still running raises CreateInProgress: it is not in `training_clients` yet."""
+        if model_id in self._creating:
+            raise CreateInProgress(f"Model {model_id}: a create is in progress")
         if model_id not in training_clients:
             raise KeyError(f"Model {model_id} not found")
         if model_id in self._deleting:
