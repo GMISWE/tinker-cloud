@@ -1,12 +1,14 @@
-"""ModelService.create_model: a create that fails after the backend allocated the model undoes all of it."""
+"""ModelService.create_model: a create that fails after the backend allocated the model undoes all of it,
+and a delete that arrives while the create runs is refused, not answered as an unknown model."""
 import asyncio
 from types import SimpleNamespace
 
 import pytest
 
+from tinkercloud.training.backends.base import BackendError
 from tinkercloud.training.backends.fake.backend import FakeBackend
 from tinkercloud.training.models.requests import OptimizerConfig
-from tinkercloud.training.services.model_service import ModelService
+from tinkercloud.training.services.model_service import CreateInProgress, ModelService
 from tinkercloud.training.storage.metadata import MetadataStorage
 
 
@@ -92,6 +94,49 @@ def test_a_route_that_is_refused_undoes_everything_the_create_recorded(make_serv
     assert clients == {} and runs == {}
     assert storage.load_training_run("m") is None   # list_training_runs must not list a run whose create failed
     assert storage.list_training_runs(limit=10) == []
+
+
+def test_a_delete_while_the_create_runs_is_refused_and_the_model_is_freed_after(make_service, tmp_path, monkeypatch):
+    """The gateway reads a 404 as a confirmed delete and drops the reap, so a model whose create is still
+    running must not answer one: the create then ends with a live model nothing frees."""
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    (gate / "m.hold").touch()
+    monkeypatch.setenv("FAKE_BACKEND_GATE", str(gate))
+    service, clients, runs = make_service(), {}, {}
+    service.store.release_model = lambda _model_id: None
+    service.sample_futures = SimpleNamespace(cancel_model=lambda _model_id: 0)
+    storage = MetadataStorage(tmp_path / "meta")
+
+    async def scenario():
+        service.mark_creating("m")
+        creating = asyncio.create_task(_create(service, storage, clients, runs))
+        with pytest.raises(CreateInProgress):   # the create has not taken its first step
+            await service.delete_model("m", clients, storage)
+        await asyncio.sleep(0.1)   # inside the backend's create, held
+        with pytest.raises(CreateInProgress):
+            await service.delete_model("m", clients, storage)
+        (gate / "m.hold").unlink()
+        await creating
+        await service.delete_model("m", clients, storage)
+
+    asyncio.run(scenario())
+    assert clients == {} and service.backend._models == {}
+
+
+def test_a_create_that_failed_is_an_unknown_model_to_delete(make_service, tmp_path, monkeypatch):
+    """A delete is refused only while the create runs; once it failed, the model is unknown again (404)."""
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    (gate / "m.fail").touch()
+    monkeypatch.setenv("FAKE_BACKEND_GATE", str(gate))
+    service, clients, runs = make_service(), {}, {}
+    storage = MetadataStorage(tmp_path / "meta")
+    service.mark_creating("m")
+    with pytest.raises(BackendError, match="failed by"):
+        asyncio.run(_create(service, storage, clients, runs))
+    with pytest.raises(KeyError):
+        asyncio.run(service.delete_model("m", clients, storage))
 
 
 def test_a_failed_release_does_not_hide_the_create_error(make_service, tmp_path, monkeypatch):
