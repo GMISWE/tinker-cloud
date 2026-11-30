@@ -6,7 +6,7 @@
 #   scripts/pod_pytest.sh [pod] [pytest args...]
 #   scripts/pod_pytest.sh tinkercloud-nemorl tests/conformance tests/unit/core -q
 #
-# The tree is tarred (training/ tests/ gates/ pyproject.toml, and the rotate script a test reads), pushed with
+# The tree is tarred (training/ tests/ gates/ pyproject.toml, and every scripts/ file a test names), pushed with
 # sha256 verified on both sides, unpacked under /tmp/pytest-<user>-<run>/app (one directory
 # per run, removed after it, so two runs on one pod never share a tree) and
 # aliased as the `tinkercloud` package the tests import. Default args run
