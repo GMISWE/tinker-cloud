@@ -69,12 +69,12 @@ def test_qwen3_5_lora_stays_fp32_in_its_layer_unit_and_takes_an_update_below_bf1
         batch = coalesce([convert_request([random_ce_datum(g, n) for n in (64, 48, 80, 33)], "cross_entropy")], RANKS)
         adam = AdamParams(learning_rate=LR, beta1=0.9, beta2=0.95, eps=1e-8, weight_decay=0.0, grad_clip_norm=0.0)
 
-        grp.fwd_bwd(batch)
-        grp.optim(adam)   # lora_B starts at zero, so lora_A's first gradient is zero: this step moves B only
-        before = grp.lora()
-        grp.fwd_bwd(batch)
-        grp.optim(adam)
-        after = grp.lora()
+        grp.fwd_bwd("t", batch)
+        grp.optim("t", adam)   # lora_B starts at zero, so lora_A's first gradient is zero: this step moves B only
+        before = grp.lora("t")
+        grp.fwd_bwd("t", batch)
+        grp.optim("t", adam)
+        after = grp.lora("t")
         for dtypes in grp.each("adam_state_dtypes"):
             assert dtypes == ["torch.float32"]
 
