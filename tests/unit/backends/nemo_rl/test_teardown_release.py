@@ -6,6 +6,7 @@ import pytest
 from tinkercloud.training.backends.base import BackendError
 from tinkercloud.training.backends.nemo_rl import backend as nb
 from tinkercloud.training.backends.nemo_rl.backend import NemoRLHandle
+from tests.fakes.nemo_rl_cluster import Cluster
 
 
 def test_a_policy_shutdown_that_raises_still_releases_both_clusters():
@@ -17,15 +18,8 @@ def test_a_policy_shutdown_that_raises_still_releases_both_clusters():
         def shutdown(self):
             raise RuntimeError("policy worker died")
 
-    class Cluster:
-        def __init__(self, name):
-            self.name = name
-
-        def shutdown(self):
-            calls.append(self.name)
-
     handle = NemoRLHandle(model_id="m", backend_type="nemo_rl", policy=Policy(),
-                          inference_cluster=Cluster("inference"), cluster=Cluster("train"))
+                          inference_cluster=Cluster("inference", calls), cluster=Cluster("train", calls))
     backend = nb.NemoRLBackend()
 
     async def run():
