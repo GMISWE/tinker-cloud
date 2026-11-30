@@ -204,13 +204,13 @@ class SamplingParams(BaseModel):
     seed: Optional[int] = Field(default=None, description="Random seed for reproducible generation")
 
     @model_validator(mode="before")
-    def convert_integer_stop_to_token_ids(cls, values):
+    def normalize_stop(cls, values):
         """
-        If integers were passed to 'stop', move them to 'stop_token_ids'.
-        This handles the common case where clients pass token IDs to the stop field.
+        A single string in 'stop' becomes one stop sequence, as the SDK's SamplingParams.stop allows.
+        Integers in 'stop' move to 'stop_token_ids': clients pass token IDs in the stop field.
         """
         stop = values.get("stop")
-        if isinstance(stop, str):   # the SDK's SamplingParams.stop also takes one string
+        if isinstance(stop, str):
             values["stop"] = stop = [stop]
         if stop is not None and stop and isinstance(stop[0], int):
             # Move integers from stop to stop_token_ids

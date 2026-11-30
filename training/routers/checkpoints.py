@@ -524,8 +524,8 @@ async def external_weights_urls(
     exp = int(time.time()) + config.external_weights.url_ttl_s
     key = config.external_weights.url_signing_key
     base = _public_base(request, config)
-    # a checkpoint name may hold any character but "/": escaped, the URL opens in any client
-    # and the route decodes it back to the names the signature covers
+    # a checkpoint name is one path segment (store._segment) and may hold "%", "#" or "?": escaped, the URL
+    # opens in any client and the route decodes it back to the names the signature covers
     urls = {
         relpath: f"{base}/api/v1/external_weights/{quote(model_id, safe='')}/{quote(name, safe='')}/{quote(relpath)}"
                  f"?exp={exp}&sig={signed_urls.sign(key, model_id, name, relpath, exp)}"

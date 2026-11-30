@@ -131,6 +131,11 @@ class TestSigner:
         assert not ok(now=exp) and not ok(now=exp + 1)       # expired
         assert not ok(key="other")
 
+    def test_a_non_ascii_signature_is_refused_not_raised(self):
+        """A non-ASCII signature from a URL once raised TypeError in compare_digest."""
+        sig = "é" + "0" * 63
+        assert signed_urls.verify("k", "m", "hf1", "adapter_config.json", 2_000_000_000, sig, now=0) is False
+
 
 class TestExport:
     def _model(self, b, tmp_path, rank):

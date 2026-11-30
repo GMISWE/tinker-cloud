@@ -2,6 +2,7 @@
 
 There is no object store behind this server, so a "signed URL" is a route on
 the server itself: ``.../external_weights/<model_id>/<name>/<relpath>?exp=<unix>&sig=<hex>``.
+Each path segment is percent-encoded; ``sig`` covers the decoded values.
 ``sig`` is HMAC-SHA256 over (scope, model_id, name, relpath, exp) under the
 server's signing key (TINKERCLOUD_URL_SIGNING_KEY), so a URL opens exactly
 one file of one checkpoint until ``exp``. The URL is the credential: the
