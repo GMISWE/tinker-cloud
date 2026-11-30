@@ -47,7 +47,7 @@ mkdir -p /app/scripts && mv /tmp/tinker-cloud/scripts/gates /app/scripts/gates  
 
 if [ "$PROFILE" = automodel ]; then
   # The image's Automodel source checkout (an editable install) moves to the pinned fork commit;
-  # a pin that cannot be fetched or does not descend from the image's commit fails the deploy.
+  # the script's header names the three checks that fail the deploy.
   bash /app/scripts/automodel/automodel_checkout.sh /opt/Automodel /app/training/backends/automodel/docker/automodel.pin
   /opt/venv/bin/python -c 'import nemo_automodel, torch, ray, dion; print("training env OK: torch", torch.__version__, "ray", ray.__version__, "dion", dion.__file__)'
   /opt/vllm-env/bin/vllm-api-server --check

@@ -2,4 +2,4 @@
 # automodel image's own Automodel commit (r0.6.0); COMMIT must descend from it.
 FORK=https://github.com/GavinZhu-GMI/Automodel.git
 IMAGE=922e83e4207c6aaa0ae1654c4621975dffac6849
-COMMIT=e90b54d3e3b0daec4f676a14a3ea432486d4b2e8
+COMMIT=e7b685b7abb4d8438a2628e7ff66e4e895399337
