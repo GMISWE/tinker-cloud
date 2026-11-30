@@ -88,7 +88,7 @@ def test_sampling_without_stop_strings_does_not_detokenize(leaders):
     tokenizer on the request makes vLLM decode a string per logprob entry per step."""
     seen = []
     res = run(HttpClientPool(transport=vllm_transport(seen)), handle(),
-              sampling_params={"temperature": 1.0, "top_p": 0.9, "max_tokens": 8, "stop": [2, 3],
+              sampling_params={"temperature": 1.0, "top_p": 0.9, "max_tokens": 8, "stop": None,
                                "stop_token_ids": [2, 3]})
     sp = seen[0][2]["sampling_params"]
     assert sp["detokenize"] is False and "stop" not in sp and "include_stop_str_in_output" not in sp

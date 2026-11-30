@@ -81,7 +81,7 @@ class VllmGenerateClient:
         stop = sampling_params.get("stop")
         stop_strings: List[str] = []
         if stop and not score_prompt:
-            stop_strings = [stop] if isinstance(stop, str) else [s for s in stop if isinstance(s, str)]
+            stop_strings = list(stop)
         sp["detokenize"] = bool(stop_strings)
         if stop_strings:
             sp["stop"] = stop_strings

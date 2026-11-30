@@ -20,7 +20,8 @@ from tinkercloud.training.storage.metadata import MetadataStorage
 from tinkercloud.training.utils.auth import APIKeyAuth
 
 MODEL = "model_e_0123456789abcdef"
-FILES = {"adapter_config.json": b"{}", "sub/adapter model.safetensors": b"weights"}
+# the relpaths carry the escaping cases for files; "hf1" in the names below isolates them
+FILES = {"adapter_config.json": b"{}", "sub/adapter model.safetensors": b"weights", "sub/a#b?%41.bin": b"odd"}
 SAVE = CheckpointSaveOptions(ttl_seconds=None, overwrite=True, user_metadata=None)
 
 

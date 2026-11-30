@@ -44,6 +44,7 @@ def test_the_server_keeps_custom_losses_client_side(server):
     ("cross_entropy", {"beta": 0.1}, "not valid for"),
     ("ppo", {"beta": 0.1}, "not valid for"),
     ("cispo", {"clip_low_threshold": 1.5}, "clip thresholds"),
+    ("ppo", {"clip_high_threshold": True}, "must be a number"),   # a bool once passed as 1.0
 ])
 def test_invalid_loss_requests_are_400(server, model, loss_fn, cfg, detail):
     r = server.post("/api/v1/forward_backward", _fb_body(model.model_id, loss_fn, cfg))
