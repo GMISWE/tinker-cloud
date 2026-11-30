@@ -185,7 +185,7 @@ def test_one_rank_group_runs():
 def test_lora_parameters_train_in_float32():
     """setup() builds the adapter with lora_dtype=float32: bf16 factors would round away
     small AdamW updates. Reads the live parameters (lora_state casts to fp32 itself)."""
-    class Probe(AutomodelWorker):   # defined here: Ray pickles it by value
+    class Probe(AutomodelWorker):   # defined in the test: see Group's docstring
         def lora_dtypes(self):
             return sorted({str(p.dtype) for _, p in self.lora_params})
 
