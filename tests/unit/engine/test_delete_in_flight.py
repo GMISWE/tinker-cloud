@@ -47,7 +47,7 @@ def test_a_delete_while_the_create_runs_is_409_and_the_model_is_freed_after(tmp_
         done(c, submitted)
         freed = c.post("/api/v1/delete_model", json={"model_id": model_id})
         assert freed.status_code == 200, freed.text
-    assert traced(tmp_path, "delete_model") == [model_id]
+    assert traced(tmp_path, "delete_model") == [model_id, SOURCE]
 
 
 def test_a_delete_while_a_create_via_load_runs_is_409(tmp_path):
