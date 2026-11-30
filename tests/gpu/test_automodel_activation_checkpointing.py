@@ -30,6 +30,7 @@ from tinkercloud.training.backends.automodel.lora import lora_spec
 from tinkercloud.training.backends.automodel.worker import AutomodelWorker
 from tinkercloud.training.models.requests import AdamParams, LoraConfig
 from tests.datums import random_ce_datum
+from tests.gpu.automodel_group import Group
 
 MODEL = "Qwen/Qwen3.5-9B-Base"
 RANKS = 4
@@ -44,25 +45,20 @@ def _step(activation_checkpointing: bool, batch) -> tuple[str, list[int], float]
     """One forward_backward and optimizer step on a fresh group, killed after. Returns the outcome: "completed",
     else "oom" when a rank ran out of memory; each rank's peak allocated bytes during the step (empty after an
     OOM); and the batch loss."""
-    # defined here, not at module level, so Ray pickles it by value (test_automodel_worker.py's note)
-    class PeakWorker(AutomodelWorker):
+    class PeakWorker(AutomodelWorker):   # defined in the function: see Group's docstring
         def reset_peak(self) -> None:
             torch.cuda.reset_peak_memory_stats()
 
         def peak(self) -> int:
             return torch.cuda.max_memory_allocated()
 
-    cls = ray.remote(num_gpus=1, num_cpus=1)(PeakWorker)
     config = AutomodelConfig(train_gpus=RANKS, max_loras=1, max_lora_rank=128, max_cpu_loras=1, micro_batch_rows=1,
                              activation_checkpointing=activation_checkpointing)
-    ranks = [cls.remote(r, MODEL, LORA, config) for r in range(RANKS)]
+    grp = Group(MODEL, LORA, config, {"t": (1234, LORA)}, PeakWorker)
     try:
-        addr = ray.get(ranks[0].rendezvous_address.remote())
-        ray.get([w.setup.remote(addr) for w in ranks])
-        ray.get([w.add_tenant.remote("t", LORA, 1234) for w in ranks])
-        ray.get([w.reset_peak.remote() for w in ranks])
-        refs = [w.forward_backward.remote("t", s, None) for w, s in zip(ranks, shard(batch, RANKS))]
-        # watch every ref and stop at the first error
+        grp.each("reset_peak")
+        refs = [w.forward_backward.remote("t", s, None) for w, s in zip(grp.ranks, shard(batch, RANKS), strict=True)]
+        # not grp.fwd_bwd: watch every ref and stop at the first error, so an OOM on one rank is seen
         pending = list(refs)
         while pending:
             done, pending = ray.wait(pending, num_returns=1, timeout=STEP_TIMEOUT_S)
@@ -74,12 +70,11 @@ def _step(activation_checkpointing: bool, batch) -> tuple[str, list[int], float]
                     return "oom", [], math.nan
                 raise
         outs = ray.get(refs)
-        ray.get([w.optim_step.remote("t", ADAM) for w in ranks])
+        grp.optim("t", ADAM)
         loss = float(sum(o["row_loss"].sum() for o in outs))
-        return "completed", ray.get([w.peak.remote() for w in ranks]), loss
+        return "completed", grp.each("peak"), loss
     finally:
-        for w in ranks:
-            ray.kill(w)
+        grp.kill()
 
 
 def test_checkpointing_lets_a_long_row_train_that_does_not_fit_without_it():

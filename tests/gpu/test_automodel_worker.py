@@ -221,7 +221,7 @@ def test_checkpoint_round_trip_restores_weights_and_optimizer(tmp_path):
     try:
         grp.fwd_bwd("t", batch)
         grp.optim("t", ADAM)
-        grp.save_state("t", str(root))
+        grp.each("save_state", "t", str(root))
         s1 = grp.lora("t")
         grp.fwd_bwd("t", batch)
         grp.optim("t", ADAM)
@@ -237,7 +237,7 @@ def test_checkpoint_round_trip_restores_weights_and_optimizer(tmp_path):
 
     grp = group(2, 2)
     try:
-        grp.load_state("t", adapter, str(root / OPTIMIZER_DIRNAME))
+        grp.each("load_state", "t", adapter, str(root / OPTIMIZER_DIRNAME))
         r1 = grp.lora("t")
         assert all(torch.equal(r1[k], s1[k]) for k in s1)
         grp.fwd_bwd("t", batch)
@@ -250,7 +250,7 @@ def test_checkpoint_round_trip_restores_weights_and_optimizer(tmp_path):
 
     grp = group(2, 2)
     try:
-        grp.load_state("t", adapter, None)
+        grp.each("load_state", "t", adapter, None)
         grp.fwd_bwd("t", batch)
         grp.optim("t", ADAM)
         w2 = grp.lora("t")
@@ -321,7 +321,7 @@ def test_tenant_interleaved_passes_equal_the_solo_run_and_leave_the_other_untouc
         shared.fwd_bwd("a", by)
         assert shared.optim("a", ADAM) == norm_a
         assert equal_states(shared.lora("a"), weights_a)
-        shared.save_state("b", str(tmp_path / "b"))
+        shared.each("save_state", "b", str(tmp_path / "b"))
         saved = load_file(str(tmp_path / "b" / ci.HF_ADAPTER_DIRNAME / ci.ADAPTER_WEIGHTS_FILE))
         assert all(torch.equal(saved[peft_key(k)], init_b[k]) for k in init_b)
         assert load_file(str(tmp_path / "b" / OPTIMIZER_DIRNAME / OPTIMIZER_FILES["adamw"])) == {}, "b has not stepped"
@@ -397,8 +397,8 @@ def test_tenant_export_and_save_read_the_slot_without_swap(tmp_path):
     try:
         shared.fwd_bwd("a", bx)
         assert shared.last_swap > 0, "a came from its slot"
-        shared.export_adapter("b", str(tmp_path / "export"))
-        shared.save_state("b", str(tmp_path / "save"))
+        shared.each("export_adapter", "b", str(tmp_path / "export"))
+        shared.each("save_state", "b", str(tmp_path / "save"))
         weights_b = shared.lora("b")
         for path in (tmp_path / "export", tmp_path / "save" / ci.HF_ADAPTER_DIRNAME):
             written = load_file(str(path / ci.ADAPTER_WEIGHTS_FILE))
@@ -461,7 +461,7 @@ def test_dimuon_checkpoint_round_trip_and_family_mismatch(tmp_path):
     try:
         grp.fwd_bwd("t", batch)
         grp.optim("t", DIMUON)
-        grp.save_state("t", str(root))
+        grp.each("save_state", "t", str(root))
         s1 = grp.lora("t")
         grp.fwd_bwd("t", batch)
         grp.optim("t", DIMUON)
@@ -473,8 +473,8 @@ def test_dimuon_checkpoint_round_trip_and_family_mismatch(tmp_path):
         saved = load_file(str(opt_dir / OPTIMIZER_FILES["dimuon"]))
         assert set(saved) == {f"{peft_key(k)}.momentum" for k in s1}
         # a fresh tenant of the same group loads the checkpoint and takes the same step
-        grp.add_tenant("u", LORA_DIMUON, SEED + 1)
-        grp.load_state("u", adapter, str(opt_dir))
+        grp.each("add_tenant", "u", LORA_DIMUON, SEED + 1)
+        grp.each("load_state", "u", adapter, str(opt_dir))
         u1 = grp.lora("u")
         assert all(torch.equal(u1[k], s1[k]) for k in s1)
         _, state = grp.optimizer_state("u")
@@ -487,7 +487,7 @@ def test_dimuon_checkpoint_round_trip_and_family_mismatch(tmp_path):
 
     grp = group(2, 2, {"t": (SEED, LORA_DIMUON)})   # a fresh group: another process, maybe other GPUs
     try:
-        grp.load_state("t", adapter, str(opt_dir))
+        grp.each("load_state", "t", adapter, str(opt_dir))
         assert equal_states(grp.lora("t"), s1)
         grp.fwd_bwd("t", batch)
         grp.optim("t", DIMUON)
@@ -499,16 +499,16 @@ def test_dimuon_checkpoint_round_trip_and_family_mismatch(tmp_path):
     grp = group(2, 2, {"a": SEED})          # an AdamW tenant
     try:
         with pytest.raises(StateMismatch, match="dimuon.*adamw"):
-            grp.load_state("a", adapter, str(opt_dir))
+            grp.each("load_state", "a", adapter, str(opt_dir))
         grp.fwd_bwd("a", batch)
         grp.optim("a", ADAM)
-        grp.save_state("a", str(tmp_path / "adamw"))
+        grp.each("save_state", "a", str(tmp_path / "adamw"))
     finally:
         grp.kill()
     grp = group(2, 2, {"t": (SEED, LORA_DIMUON)})
     try:
         with pytest.raises(StateMismatch, match="adamw.*dimuon"):
-            grp.load_state("t", adapter, str(tmp_path / "adamw" / OPTIMIZER_DIRNAME))
+            grp.each("load_state", "t", adapter, str(tmp_path / "adamw" / OPTIMIZER_DIRNAME))
     finally:
         grp.kill()
 
