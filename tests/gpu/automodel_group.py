@@ -1,7 +1,8 @@
 """A group of AutomodelWorker ranks as Ray actors, driven as the backend drives them.
 
-Every worker op is a collective: it runs on every rank, or the group hangs. The methods here
-name those ops, so a test cannot call one on rank 0 alone. Imported by the GPU tests only.
+Every worker op is a collective: it runs on every rank, or the group hangs. each runs one on every
+rank; fwd_bwd, optim, lora and optimizer_state also shard the batch, check the ranks agree, or take
+rank 0's gathered copy. Imported by the GPU tests only.
 """
 
 import ray
@@ -31,15 +32,13 @@ class Group:
         addr = ray.get(self.ranks[0].rendezvous_address.remote())
         self.trainable = self.each("setup", addr)[0]
         for name, (seed, tenant_lora) in tenants.items():
-            self.add_tenant(name, tenant_lora, seed)
-        self.last_swap = 0.0    # seconds the last pass or step spent swapping (the slowest rank)
+            self.each("add_tenant", name, tenant_lora, seed)
+        # seconds the last pass or step spent swapping (the slowest rank); None before the first one
+        self.last_swap: float | None = None
 
     def each(self, method: str, *args) -> list:
         """method(*args) on every rank; the ranks' results in rank order."""
         return ray.get([getattr(w, method).remote(*args) for w in self.ranks])
-
-    def add_tenant(self, name: str, lora: LoraSpec, seed: int) -> None:
-        self.each("add_tenant", name, lora, seed)
 
     def fwd_bwd(self, tenant: str, batch, clip=None, method="forward_backward") -> dict[str, torch.Tensor]:
         """One pass of batch, sharded over the ranks; the ranks' outputs concatenated."""
@@ -63,15 +62,6 @@ class Group:
     def optimizer_state(self, tenant: str):
         """(family, state) of the tenant's optimizer, gathered."""
         return self.each("_optimizer_state", tenant)[0]
-
-    def save_state(self, tenant: str, path: str) -> None:
-        self.each("save_state", tenant, path)
-
-    def load_state(self, tenant: str, adapter: str, optimizer_dir: str | None) -> None:
-        self.each("load_state", tenant, adapter, optimizer_dir)
-
-    def export_adapter(self, tenant: str, path: str) -> None:
-        self.each("export_adapter", tenant, path)
 
     def kill(self) -> None:
         for w in self.ranks:
