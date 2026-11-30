@@ -41,7 +41,7 @@ def group(n, micro_batch_rows, tenants=None) -> Group:
     added in order (the last one is live); one tenant "t" with LORA by default."""
     config = AutomodelConfig(train_gpus=n, max_loras=1, max_lora_rank=8, max_cpu_loras=1,
                              micro_batch_rows=micro_batch_rows, activation_checkpointing=False)
-    specs = {name: spec if isinstance(spec, tuple) else (spec, LORA) for name, spec in (tenants or {"t": SEED}).items()}
+    specs = {name: spec if isinstance(spec, tuple) else (spec, LORA) for name, spec in ({"t": SEED} if tenants is None else tenants).items()}
     return Group(MODEL, LORA, config, specs)
 
 
