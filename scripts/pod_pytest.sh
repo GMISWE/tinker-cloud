@@ -81,7 +81,8 @@ if [ "$GPU_RUN" = 1 ]; then
   esac
 fi
 
-# every script a test names by its path from the root ("scripts/<path>"), so the test runs this tree's copy
+# every script a test names by its path from the root ("scripts/<path>", in its code or its docstring),
+# so the test runs this tree's copy
 mapfile -t TEST_SCRIPTS < <(grep -rhoE --include='*.py' 'scripts/[A-Za-z0-9_./-]+[.](sh|py)' "$ROOT/tests" | sort -u \
   | while read -r f; do [ -f "$ROOT/$f" ] && echo "$f"; done)
 tar -C "$ROOT" -czf "$TMP/code.tgz" --exclude='__pycache__' --exclude='*.pyc' --exclude='.pytest_cache' \

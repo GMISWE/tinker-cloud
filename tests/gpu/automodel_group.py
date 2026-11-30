@@ -43,7 +43,7 @@ class Group:
 
     def fwd_bwd(self, tenant: str, batch, clip=None, method="forward_backward") -> dict[str, torch.Tensor]:
         """One pass of batch, sharded over the ranks; the ranks' outputs concatenated."""
-        refs = [getattr(w, method).remote(tenant, part, clip) for w, part in zip(self.ranks, shard(batch, self.n))]
+        refs = [getattr(w, method).remote(tenant, part, clip) for w, part in zip(self.ranks, shard(batch, self.n), strict=True)]
         outs = ray.get(refs)
         self.last_swap = max(o["swap_seconds"] for o in outs)
         return {k: torch.cat([o[k] for o in outs]) for k in ("row_loss", "logprobs", "elementwise", "clamped")}

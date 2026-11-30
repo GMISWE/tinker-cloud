@@ -35,8 +35,9 @@ LORA = model_lora(lora_spec(LoraConfig(rank=32), "adamw"), RAW)
 RANKS = 2
 CONFIG = AutomodelConfig(train_gpus=RANKS, max_loras=1, max_lora_rank=32, max_cpu_loras=1, micro_batch_rows=2,
                          activation_checkpointing=False)
-# AdamW's first update of an element is about lr. Automodel inits lora_A with xavier_normal_
-# (_peft/lora.py), so |A| ~ 1e-2, where bf16's spacing is about 6e-5: an lr-sized step rounds back.
+# AdamW's first update of an element is about lr. The worker inits lora_A with kaiming_uniform_(a=sqrt(5))
+# (worker._init_lora): bound 1/sqrt(fan_in), 1/64 at hidden size 4096, so |A| ~ 1e-2, where bf16's spacing is
+# about 6e-5: an lr-sized step rounds back.
 LR = 1e-6
 
 
