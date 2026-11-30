@@ -41,26 +41,26 @@ class Group:
     def add_tenant(self, name: str, lora: LoraSpec, seed: int) -> None:
         self.each("add_tenant", name, lora, seed)
 
-    def fwd_bwd(self, batch, clip=None, method="forward_backward", tenant="t") -> dict[str, torch.Tensor]:
+    def fwd_bwd(self, tenant: str, batch, clip=None, method="forward_backward") -> dict[str, torch.Tensor]:
         """One pass of batch, sharded over the ranks; the ranks' outputs concatenated."""
         refs = [getattr(w, method).remote(tenant, part, clip) for w, part in zip(self.ranks, shard(batch, self.n))]
         outs = ray.get(refs)
         self.last_swap = max(o["swap_seconds"] for o in outs)
         return {k: torch.cat([o[k] for o in outs]) for k in ("row_loss", "logprobs", "elementwise", "clamped")}
 
-    def optim(self, params: OptimParams, tenant="t") -> float:
-        """One optimizer step of the tenant (the tests' one tenant "t" by default); the grad norm."""
+    def optim(self, tenant: str, params: OptimParams) -> float:
+        """One optimizer step of the tenant; the grad norm, which every rank must agree on."""
         outs = self.each("optim_step", tenant, params)
         norms = [o["grad_norm"] for o in outs]
         assert len(set(norms)) == 1, f"ranks disagree on the grad norm: {norms}"
         self.last_swap = max(o["swap_seconds"] for o in outs)
         return norms[0]
 
-    def lora(self, tenant="t") -> dict[str, torch.Tensor]:
+    def lora(self, tenant: str) -> dict[str, torch.Tensor]:
         """The tenant's LoRA weights, gathered (fp32)."""
         return self.each("lora_state", tenant)[0]
 
-    def optimizer_state(self, tenant="t"):
+    def optimizer_state(self, tenant: str):
         """(family, state) of the tenant's optimizer, gathered."""
         return self.each("_optimizer_state", tenant)[0]
 

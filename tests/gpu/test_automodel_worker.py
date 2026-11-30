@@ -70,16 +70,16 @@ def test_rank_count_micro_batching_and_coalescing_are_exact():
     for name, n, mbr, passes in (("a", 2, 2, [[x], [y]]), ("b", 4, 1, [[x, y]])):
         grp = group(n, mbr)
         try:
-            init = grp.lora()
+            init = grp.lora("t")
             losses, norms = [], []
             for _ in range(2):
                 step_losses = []
                 for reqs in passes:
                     batch = coalesce(reqs, n)
-                    step_losses += row_sums(batch, grp.fwd_bwd(batch)["row_loss"])
+                    step_losses += row_sums(batch, grp.fwd_bwd("t", batch)["row_loss"])
                 losses.append(step_losses)
-                norms.append(grp.optim(LINEAR))
-            runs[name] = (grp.trainable, init, losses, norms, grp.lora())
+                norms.append(grp.optim("t", LINEAR))
+            runs[name] = (grp.trainable, init, losses, norms, grp.lora("t"))
         finally:
             grp.kill()
     (ta, ia, la, na, fa), (tb, ib, lb, nb, fb) = runs["a"], runs["b"]
@@ -105,7 +105,7 @@ def test_loss_matches_unsharded_hf_reference_at_init():
     batch = coalesce([x], 2)
     grp = group(2, 2)
     try:
-        got = grp.fwd_bwd(batch, method="forward")
+        got = grp.fwd_bwd("t", batch, method="forward")
     finally:
         grp.kill()
     ref_model = AutoModelForCausalLM.from_pretrained(MODEL, torch_dtype=torch.bfloat16).cuda().eval()
@@ -126,16 +126,16 @@ def test_nonfinite_grad_norm_is_refused():
     batch = coalesce([x], 2)
     grp = group(2, 2)
     try:
-        before = grp.lora()
-        grp.fwd_bwd(with_weight(batch, 3e38))
+        before = grp.lora("t")
+        grp.fwd_bwd("t", with_weight(batch, 3e38))
         with pytest.raises(NonFiniteGradNorm):
-            grp.optim(ADAM)
-        after = grp.lora()
+            grp.optim("t", ADAM)
+        after = grp.lora("t")
         for k in before:
             assert torch.equal(before[k], after[k])
-        assert grp.optim(ADAM) == 0.0  # the grads were zeroed: nothing left to step on
-        grp.fwd_bwd(batch)
-        assert grp.optim(ADAM) > 0  # the group still trains after a refusal
+        assert grp.optim("t", ADAM) == 0.0  # the grads were zeroed: nothing left to step on
+        grp.fwd_bwd("t", batch)
+        assert grp.optim("t", ADAM) > 0  # the group still trains after a refusal
     finally:
         grp.kill()
 
@@ -153,11 +153,11 @@ def test_clip_scales_the_update():
     for clip_of in (None, 0.1):
         grp = group(2, 2)
         try:
-            s0 = grp.lora()
-            grp.fwd_bwd(batch)
+            s0 = grp.lora("t")
+            grp.fwd_bwd("t", batch)
             clip = 0.0 if clip_of is None else norms[0] * clip_of
-            norms.append(grp.optim(AdamParams(**LINEAR_KW, grad_clip_norm=clip)))
-            s1 = grp.lora()
+            norms.append(grp.optim("t", AdamParams(**LINEAR_KW, grad_clip_norm=clip)))
+            s1 = grp.lora("t")
         finally:
             grp.kill()
         b_names = [k for k in s0 if ".lora_B." in k]
@@ -173,9 +173,9 @@ def test_one_rank_group_runs():
     batch = coalesce([x], 1)
     grp = group(1, 2)
     try:
-        out = grp.fwd_bwd(batch)
+        out = grp.fwd_bwd("t", batch)
         assert torch.isfinite(out["row_loss"]).all()
-        assert grp.optim(ADAM) > 0
+        assert grp.optim("t", ADAM) > 0
     finally:
         grp.kill()
 
@@ -219,13 +219,13 @@ def test_checkpoint_round_trip_restores_weights_and_optimizer(tmp_path):
     root = tmp_path / "ckpt"
     grp = group(2, 2)
     try:
-        grp.fwd_bwd(batch)
-        grp.optim(ADAM)
+        grp.fwd_bwd("t", batch)
+        grp.optim("t", ADAM)
         grp.save_state("t", str(root))
-        s1 = grp.lora()
-        grp.fwd_bwd(batch)
-        grp.optim(ADAM)
-        s2 = grp.lora()                     # the uninterrupted second step
+        s1 = grp.lora("t")
+        grp.fwd_bwd("t", batch)
+        grp.optim("t", ADAM)
+        s2 = grp.lora("t")                     # the uninterrupted second step
     finally:
         grp.kill()
     adapter = ci.find_hf_adapter(str(root))
@@ -238,11 +238,11 @@ def test_checkpoint_round_trip_restores_weights_and_optimizer(tmp_path):
     grp = group(2, 2)
     try:
         grp.load_state("t", adapter, str(root / OPTIMIZER_DIRNAME))
-        r1 = grp.lora()
+        r1 = grp.lora("t")
         assert all(torch.equal(r1[k], s1[k]) for k in s1)
-        grp.fwd_bwd(batch)
-        grp.optim(ADAM)
-        r2 = grp.lora()
+        grp.fwd_bwd("t", batch)
+        grp.optim("t", ADAM)
+        r2 = grp.lora("t")
     finally:
         grp.kill()
     for k in s2:
@@ -251,9 +251,9 @@ def test_checkpoint_round_trip_restores_weights_and_optimizer(tmp_path):
     grp = group(2, 2)
     try:
         grp.load_state("t", adapter, None)
-        grp.fwd_bwd(batch)
-        grp.optim(ADAM)
-        w2 = grp.lora()
+        grp.fwd_bwd("t", batch)
+        grp.optim("t", ADAM)
+        w2 = grp.lora("t")
     finally:
         grp.kill()
     b_names = [k for k in s2 if ".lora_B." in k]
@@ -300,32 +300,32 @@ def test_tenant_interleaved_passes_equal_the_solo_run_and_leave_the_other_untouc
     bx, by = coalesce([x], 2), coalesce([y], 2)
     solo = group(2, 2, {"a": 1})
     try:
-        solo.fwd_bwd(bx, tenant="a")
-        solo.fwd_bwd(by, tenant="a")
-        norm_a = solo.optim(ADAM, "a")
+        solo.fwd_bwd("a", bx)
+        solo.fwd_bwd("a", by)
+        norm_a = solo.optim("a", ADAM)
         weights_a = solo.lora("a")
     finally:
         solo.kill()
     solo = group(2, 2, {"b": 2})
     try:
-        solo.fwd_bwd(bx, tenant="b")
-        norm_b = solo.optim(ADAM, "b")
+        solo.fwd_bwd("b", bx)
+        norm_b = solo.optim("b", ADAM)
     finally:
         solo.kill()
 
     shared = group(2, 2, {"a": 1, "b": 2})
     try:
         init_b = shared.lora("b")
-        shared.fwd_bwd(bx, tenant="a")
-        shared.fwd_bwd(bx, tenant="b")
-        shared.fwd_bwd(by, tenant="a")
-        assert shared.optim(ADAM, "a") == norm_a
+        shared.fwd_bwd("a", bx)
+        shared.fwd_bwd("b", bx)
+        shared.fwd_bwd("a", by)
+        assert shared.optim("a", ADAM) == norm_a
         assert equal_states(shared.lora("a"), weights_a)
         shared.save_state("b", str(tmp_path / "b"))
         saved = load_file(str(tmp_path / "b" / ci.HF_ADAPTER_DIRNAME / ci.ADAPTER_WEIGHTS_FILE))
         assert all(torch.equal(saved[peft_key(k)], init_b[k]) for k in init_b)
         assert load_file(str(tmp_path / "b" / OPTIMIZER_DIRNAME / OPTIMIZER_FILES["adamw"])) == {}, "b has not stepped"
-        assert shared.optim(ADAM, "b") == norm_b
+        assert shared.optim("b", ADAM) == norm_b
     finally:
         shared.kill()
 
@@ -341,16 +341,16 @@ def test_tenant_dropout_is_the_tenants_not_the_groups():
     bx = coalesce([x], 2)
     shared = group(2, 2, {"a": 1, "b": (2, replace(LORA, dropout=0.5))})
     try:
-        shared.fwd_bwd(bx, tenant="b")
-        shared.optim(ADAM, "b")
-        b1 = shared.fwd_bwd(bx, tenant="b")["row_loss"]
-        b2 = shared.fwd_bwd(bx, tenant="b")["row_loss"]
+        shared.fwd_bwd("b", bx)
+        shared.optim("b", ADAM)
+        b1 = shared.fwd_bwd("b", bx)["row_loss"]
+        b2 = shared.fwd_bwd("b", bx)["row_loss"]
         assert not torch.equal(b1, b2), "b trains with its dropout"
-        a1 = shared.fwd_bwd(bx, tenant="a")["row_loss"]
-        a2 = shared.fwd_bwd(bx, tenant="a")["row_loss"]
+        a1 = shared.fwd_bwd("a", bx)["row_loss"]
+        a2 = shared.fwd_bwd("a", bx)["row_loss"]
         assert torch.equal(a1, a2), "a trains without dropout, after b"
-        e1 = shared.fwd_bwd(bx, tenant="b", method="forward")["row_loss"]
-        e2 = shared.fwd_bwd(bx, tenant="b", method="forward")["row_loss"]
+        e1 = shared.fwd_bwd("b", bx, method="forward")["row_loss"]
+        e2 = shared.fwd_bwd("b", bx, method="forward")["row_loss"]
         assert torch.equal(e1, e2), "eval has no dropout"
     finally:
         shared.kill()
@@ -365,23 +365,23 @@ def test_tenant_eval_forward_in_between_leaves_the_step_and_the_scores_solo():
     bx = coalesce([x], 2)
     solo = group(2, 2, {"a": 1})
     try:
-        solo.fwd_bwd(bx, tenant="a")
-        norm_1 = solo.optim(ADAM, "a")
-        scores_a = solo.fwd_bwd(bx, method="forward", tenant="a")["row_loss"]
-        solo.fwd_bwd(bx, tenant="a")
-        norm_2 = solo.optim(ADAM, "a")
+        solo.fwd_bwd("a", bx)
+        norm_1 = solo.optim("a", ADAM)
+        scores_a = solo.fwd_bwd("a", bx, method="forward")["row_loss"]
+        solo.fwd_bwd("a", bx)
+        norm_2 = solo.optim("a", ADAM)
     finally:
         solo.kill()
     shared = group(2, 2, {"a": 1, "b": 2})
     try:
-        shared.fwd_bwd(bx, tenant="a")
-        assert shared.optim(ADAM, "a") == norm_1
-        scores_b = shared.fwd_bwd(bx, method="forward", tenant="b")["row_loss"]
+        shared.fwd_bwd("a", bx)
+        assert shared.optim("a", ADAM) == norm_1
+        scores_b = shared.fwd_bwd("b", bx, method="forward")["row_loss"]
         assert not torch.equal(scores_b, scores_a), "b is at init, a has stepped"
-        assert torch.equal(shared.fwd_bwd(bx, method="forward", tenant="a")["row_loss"], scores_a)
-        shared.fwd_bwd(bx, tenant="a")
-        shared.fwd_bwd(bx, method="forward", tenant="b")
-        assert shared.optim(ADAM, "a") == norm_2
+        assert torch.equal(shared.fwd_bwd("a", bx, method="forward")["row_loss"], scores_a)
+        shared.fwd_bwd("a", bx)
+        shared.fwd_bwd("b", bx, method="forward")
+        assert shared.optim("a", ADAM) == norm_2
     finally:
         shared.kill()
 
@@ -395,7 +395,7 @@ def test_tenant_export_and_save_read_the_slot_without_swap(tmp_path):
     bx = coalesce([x], 2)
     shared = group(2, 2, {"a": 1, "b": 2})   # b live
     try:
-        shared.fwd_bwd(bx, tenant="a")
+        shared.fwd_bwd("a", bx)
         assert shared.last_swap > 0, "a came from its slot"
         shared.export_adapter("b", str(tmp_path / "export"))
         shared.save_state("b", str(tmp_path / "save"))
@@ -403,9 +403,9 @@ def test_tenant_export_and_save_read_the_slot_without_swap(tmp_path):
         for path in (tmp_path / "export", tmp_path / "save" / ci.HF_ADAPTER_DIRNAME):
             written = load_file(str(path / ci.ADAPTER_WEIGHTS_FILE))
             assert all(torch.equal(written[peft_key(k)], weights_b[k]) for k in weights_b)
-        shared.fwd_bwd(bx, tenant="a")
+        shared.fwd_bwd("a", bx)
         assert shared.last_swap == 0, "a stayed live through b's export and save"
-        shared.optim(ADAM, "b")
+        shared.optim("b", ADAM)
         assert shared.last_swap > 0
     finally:
         shared.kill()
@@ -432,10 +432,10 @@ def test_dimuon_steps_lower_the_loss_and_keep_momentum_state():
     try:
         losses = []
         for _ in range(20):
-            losses.append(sum(row_sums(batch, grp.fwd_bwd(batch)["row_loss"])))
-            assert grp.optim(DIMUON) > 0
+            losses.append(sum(row_sums(batch, grp.fwd_bwd("t", batch)["row_loss"])))
+            assert grp.optim("t", DIMUON) > 0
         family, state = grp.optimizer_state("t")
-        names = set(grp.lora())
+        names = set(grp.lora("t"))
     finally:
         grp.kill()
     assert all(math.isfinite(v) for v in losses), losses
@@ -459,13 +459,13 @@ def test_dimuon_checkpoint_round_trip_and_family_mismatch(tmp_path):
     root = tmp_path / "ckpt"
     grp = group(2, 2, {"t": (SEED, LORA_DIMUON)})
     try:
-        grp.fwd_bwd(batch)
-        grp.optim(DIMUON)
+        grp.fwd_bwd("t", batch)
+        grp.optim("t", DIMUON)
         grp.save_state("t", str(root))
-        s1 = grp.lora()
-        grp.fwd_bwd(batch)
-        grp.optim(DIMUON)
-        s2 = grp.lora()                     # the uninterrupted second step
+        s1 = grp.lora("t")
+        grp.fwd_bwd("t", batch)
+        grp.optim("t", DIMUON)
+        s2 = grp.lora("t")                     # the uninterrupted second step
         adapter = ci.find_hf_adapter(str(root))
         assert adapter is not None
         opt_dir = root / OPTIMIZER_DIRNAME
@@ -479,8 +479,8 @@ def test_dimuon_checkpoint_round_trip_and_family_mismatch(tmp_path):
         assert all(torch.equal(u1[k], s1[k]) for k in s1)
         _, state = grp.optimizer_state("u")
         assert all(torch.equal(state[peft_key(k)]["momentum"], saved[f"{peft_key(k)}.momentum"]) for k in s1)
-        grp.fwd_bwd(batch, tenant="u")
-        grp.optim(DIMUON, "u")
+        grp.fwd_bwd("u", batch)
+        grp.optim("u", DIMUON)
         assert equal_states(grp.lora("u"), s2)
     finally:
         grp.kill()
@@ -488,10 +488,10 @@ def test_dimuon_checkpoint_round_trip_and_family_mismatch(tmp_path):
     grp = group(2, 2, {"t": (SEED, LORA_DIMUON)})   # a fresh group: another process, maybe other GPUs
     try:
         grp.load_state("t", adapter, str(opt_dir))
-        assert equal_states(grp.lora(), s1)
-        grp.fwd_bwd(batch)
-        grp.optim(DIMUON)
-        r2 = grp.lora()
+        assert equal_states(grp.lora("t"), s1)
+        grp.fwd_bwd("t", batch)
+        grp.optim("t", DIMUON)
+        r2 = grp.lora("t")
     finally:
         grp.kill()
     assert equal_states(r2, s2)
@@ -500,8 +500,8 @@ def test_dimuon_checkpoint_round_trip_and_family_mismatch(tmp_path):
     try:
         with pytest.raises(StateMismatch, match="dimuon.*adamw"):
             grp.load_state("a", adapter, str(opt_dir))
-        grp.fwd_bwd(batch, tenant="a")
-        grp.optim(ADAM, "a")
+        grp.fwd_bwd("a", batch)
+        grp.optim("a", ADAM)
         grp.save_state("a", str(tmp_path / "adamw"))
     finally:
         grp.kill()
@@ -520,30 +520,30 @@ def test_adamw_and_dimuon_tenants_share_a_group_and_step_as_solo():
     bx, by = coalesce([x], 2), coalesce([y], 2)
     solo = group(2, 2, {"a": 1})
     try:
-        solo.fwd_bwd(bx, tenant="a")
-        norm_a = solo.optim(ADAM, "a")
+        solo.fwd_bwd("a", bx)
+        norm_a = solo.optim("a", ADAM)
         weights_a = solo.lora("a")
     finally:
         solo.kill()
     solo = group(2, 2, {"b": (2, LORA_DIMUON)})
     try:
-        solo.fwd_bwd(by, tenant="b")
-        norm_b = solo.optim(DIMUON, "b")
+        solo.fwd_bwd("b", by)
+        norm_b = solo.optim("b", DIMUON)
         weights_b = solo.lora("b")
     finally:
         solo.kill()
 
     shared = group(2, 2, {"a": 1, "b": (2, LORA_DIMUON)})
     try:
-        shared.fwd_bwd(bx, tenant="a")
-        shared.fwd_bwd(by, tenant="b")
-        assert shared.optim(ADAM, "a") == norm_a
+        shared.fwd_bwd("a", bx)
+        shared.fwd_bwd("b", by)
+        assert shared.optim("a", ADAM) == norm_a
         assert equal_states(shared.lora("a"), weights_a)
-        assert shared.optim(DIMUON, "b") == norm_b
+        assert shared.optim("b", DIMUON) == norm_b
         assert equal_states(shared.lora("b"), weights_b)
         # a second round: the states swapped through the slots keep each family's own
-        shared.fwd_bwd(bx, tenant="a")
-        shared.fwd_bwd(by, tenant="b")
+        shared.fwd_bwd("a", bx)
+        shared.fwd_bwd("b", by)
         fam_a, st_a = shared.optimizer_state("a")
         fam_b, st_b = shared.optimizer_state("b")
         assert (fam_a, fam_b) == ("adamw", "dimuon")
