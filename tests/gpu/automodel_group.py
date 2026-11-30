@@ -20,8 +20,9 @@ class Group:
     {name: (seed, LoraSpec)} are added in order (the last one is live). Every op names its tenant.
 
     worker_cls may be an AutomodelWorker subclass with probe methods (call them through each).
-    Define it inside the test function: one defined at a test module's top level failed to import
-    in the Ray actor process.
+    Define it inside the test function: cloudpickle pickles a class it can import by name by
+    reference and one local to a function by value (cloudpickle's README), so the actor process
+    never imports the test module.
     """
 
     def __init__(self, model: str, lora: LoraSpec, config: AutomodelConfig,
