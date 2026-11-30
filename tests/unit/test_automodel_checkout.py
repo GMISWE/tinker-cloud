@@ -32,7 +32,7 @@ def _commit(repo: Path, name: str, text: str) -> str:
 
 
 @pytest.fixture
-def world(tmp_path):
+def image_and_fork(tmp_path):
     """(image checkout, fork, image commit, fork commit on top of it)."""
     upstream = tmp_path / "upstream"
     upstream.mkdir()
@@ -52,10 +52,10 @@ def _run(image: Path, fork: str, image_commit: str, commit: str, tmp_path: Path)
     return subprocess.run(["bash", str(SCRIPT), str(image), str(pin)], capture_output=True, text=True)
 
 
-def test_pinned_commit_is_checked_out_and_a_redeploy_with_head_moved_passes_again(world, tmp_path):
+def test_pinned_commit_is_checked_out_and_a_redeploy_with_head_moved_passes_again(image_and_fork, tmp_path):
     """HEAD and the tracked files become the pinned commit's, on a first deploy and on a redeploy. Guards a
     redeploy that compares the moved HEAD (not the recorded image commit) with IMAGE and fails."""
-    image, fork, image_commit, fork_commit = world
+    image, fork, image_commit, fork_commit = image_and_fork
     (image / "a.py").write_text("x = 3\n")   # a tracked file an earlier deploy left changed
     for _ in range(2):   # the second run finds HEAD at the fork commit and checks the recorded image commit
         out = _run(image, f"file://{fork}", image_commit, fork_commit, tmp_path)
@@ -66,9 +66,9 @@ def test_pinned_commit_is_checked_out_and_a_redeploy_with_head_moved_passes_agai
     assert (image / RECORD).read_text().strip() == image_commit
 
 
-def test_a_commit_that_cannot_be_fetched_fails_and_leaves_head(world, tmp_path):
+def test_a_commit_that_cannot_be_fetched_fails_and_leaves_head(image_and_fork, tmp_path):
     """A pin naming a commit the fork does not hold fails the deploy. Guards a fallback to the image's tree."""
-    image, fork, image_commit, _ = world
+    image, fork, image_commit, _ = image_and_fork
     elsewhere = tmp_path / "elsewhere"
     _git(tmp_path, "clone", "-q", str(fork), str(elsewhere))
     unpushed = _commit(elsewhere, "a.py", "x = 4\n")   # a commit the fork does not hold
@@ -78,9 +78,9 @@ def test_a_commit_that_cannot_be_fetched_fails_and_leaves_head(world, tmp_path):
     assert _git(image, "rev-parse", "HEAD") == image_commit
 
 
-def test_a_commit_not_descending_from_the_image_commit_fails_and_leaves_head(world, tmp_path):
+def test_a_commit_not_descending_from_the_image_commit_fails_and_leaves_head(image_and_fork, tmp_path):
     """A pinned commit off the image's history fails the deploy. Guards running a fork built on another base."""
-    image, fork, image_commit, _ = world
+    image, fork, image_commit, _ = image_and_fork
     _git(fork, "checkout", "-q", "--orphan", "other")
     other = _commit(fork, "b.py", "y = 1\n")
     out = _run(image, f"file://{fork}", image_commit, other, tmp_path)
@@ -89,10 +89,10 @@ def test_a_commit_not_descending_from_the_image_commit_fails_and_leaves_head(wor
     assert _git(image, "rev-parse", "HEAD") == image_commit
 
 
-def test_a_first_run_where_the_image_head_differs_from_the_pins_image_fails_and_leaves_head(world, tmp_path):
+def test_a_first_run_where_the_image_head_differs_from_the_pins_image_fails_and_leaves_head(image_and_fork, tmp_path):
     """A changed image, or a HEAD moved by hand, fails the first deploy and records nothing. Guards recording
     whatever HEAD the checkout has as the image's commit."""
-    image, fork, image_commit, fork_commit = world
+    image, fork, image_commit, fork_commit = image_and_fork
     moved = _commit(image, "c.py", "z = 1\n")   # a changed image, or a HEAD moved by hand
     out = _run(image, f"file://{fork}", image_commit, fork_commit, tmp_path)
     assert out.returncode != 0
