@@ -15,7 +15,6 @@ FlashAttention takes only fp16/bf16.
 import pytest
 
 pytest.importorskip("nemo_automodel", reason="needs the Automodel training env")
-import ray
 import torch
 
 if torch.cuda.device_count() < 4:
@@ -23,59 +22,27 @@ if torch.cuda.device_count() < 4:
 
 from tinkercloud.training.backends.automodel.adapter import OPTIMIZER_DIRNAME, OPTIMIZER_FILES, peft_key
 from tinkercloud.training.backends.automodel.config import AutomodelConfig
-from tinkercloud.training.backends.automodel.converter import coalesce, convert_request, row_sums, shard
+from tinkercloud.training.backends.automodel.converter import coalesce, convert_request, row_sums
 from tinkercloud.training.checkpoints import interchange as ci
 from tinkercloud.training.backends.automodel.lora import LoraSpec, lora_spec
 from tinkercloud.training.backends.automodel.worker import AutomodelWorker
 from tinkercloud.training.backends.automodel.errors import NonFiniteGradNorm
 from tinkercloud.training.models.requests import AdamParams, LoraConfig
 from tests.datums import random_ce_datum
+from tests.gpu.automodel_group import Group
 
 MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 LORA: LoraSpec = lora_spec(LoraConfig(rank=8, alpha=16), "adamw")
 SEED = 1234
 
 
-class Group:
-    """n ranks with the tenants {name: seed} or {name: (seed, LoraSpec)}
-    added in order (the last one is live); one tenant "t" with LORA by
-    default. Every op names its tenant."""
-    def __init__(self, n, micro_batch_rows, tenants=None):
-        cls = ray.remote(num_gpus=1, num_cpus=1)(AutomodelWorker)
-        self.n = n
-        config = AutomodelConfig(train_gpus=n, max_loras=1, max_lora_rank=8, max_cpu_loras=1,
-                                 micro_batch_rows=micro_batch_rows, activation_checkpointing=False)
-        self.ranks = [cls.remote(r, MODEL, LORA, config) for r in range(n)]
-        addr = ray.get(self.ranks[0].rendezvous_address.remote())
-        self.trainable = ray.get([w.setup.remote(addr) for w in self.ranks])[0]
-        for name, spec in (tenants or {"t": SEED}).items():
-            seed, lora = spec if isinstance(spec, tuple) else (spec, LORA)
-            self.call("add_tenant", before=(name, lora, seed))
-        self.last_swap = 0.0    # seconds the last pass or step spent swapping (the slowest rank)
-
-    def call(self, method, per_rank=(), *, before=(), after=()):
-        """method(*before, <this rank's entry of each per_rank sequence>, *after) on every rank."""
-        refs = [getattr(w, method).remote(*before, *[a[i] for a in per_rank], *after) for i, w in enumerate(self.ranks)]
-        return ray.get(refs)
-
-    def fwd_bwd(self, batch, clip=None, method="forward_backward", tenant="t"):
-        outs = self.call(method, (shard(batch, self.n),), before=(tenant,), after=(clip,))
-        self.last_swap = max(o["swap_seconds"] for o in outs)
-        return {k: torch.cat([o[k] for o in outs]) for k in ("row_loss", "logprobs", "elementwise", "clamped")}
-
-    def optim(self, adam, tenant="t"):
-        outs = self.call("optim_step", before=(tenant, adam))
-        norms = [o["grad_norm"] for o in outs]
-        assert len(set(norms)) == 1, f"ranks disagree on the grad norm: {norms}"
-        self.last_swap = max(o["swap_seconds"] for o in outs)
-        return norms[0]
-
-    def lora(self, tenant="t"):
-        return self.call("lora_state", before=(tenant,))[0]
-
-    def kill(self):
-        for w in self.ranks:
-            ray.kill(w)
+def group(n, micro_batch_rows, tenants=None) -> Group:
+    """n ranks on MODEL with the tenants {name: seed} or {name: (seed, LoraSpec)}
+    added in order (the last one is live); one tenant "t" with LORA by default."""
+    config = AutomodelConfig(train_gpus=n, max_loras=1, max_lora_rank=8, max_cpu_loras=1,
+                             micro_batch_rows=micro_batch_rows, activation_checkpointing=False)
+    specs = {name: spec if isinstance(spec, tuple) else (spec, LORA) for name, spec in (tenants or {"t": SEED}).items()}
+    return Group(MODEL, LORA, config, specs)
 
 
 def requests():
@@ -101,7 +68,7 @@ def test_rank_count_micro_batching_and_coalescing_are_exact():
     x, y = requests()
     runs = {}
     for name, n, mbr, passes in (("a", 2, 2, [[x], [y]]), ("b", 4, 1, [[x, y]])):
-        grp = Group(n, mbr)
+        grp = group(n, mbr)
         try:
             init = grp.lora()
             losses, norms = [], []
@@ -136,7 +103,7 @@ def test_loss_matches_unsharded_hf_reference_at_init():
 
     x, _ = requests()
     batch = coalesce([x], 2)
-    grp = Group(2, 2)
+    grp = group(2, 2)
     try:
         got = grp.fwd_bwd(batch, method="forward")
     finally:
@@ -157,7 +124,7 @@ def test_nonfinite_grad_norm_is_refused():
     trains on."""
     x, _ = requests()
     batch = coalesce([x], 2)
-    grp = Group(2, 2)
+    grp = group(2, 2)
     try:
         before = grp.lora()
         grp.fwd_bwd(with_weight(batch, 3e38))
@@ -184,7 +151,7 @@ def test_clip_scales_the_update():
     batch = coalesce([x], 2)
     deltas, norms = [], []
     for clip_of in (None, 0.1):
-        grp = Group(2, 2)
+        grp = group(2, 2)
         try:
             s0 = grp.lora()
             grp.fwd_bwd(batch)
@@ -204,7 +171,7 @@ def test_one_rank_group_runs():
     """Automodel leaves a 1-rank model without FSDP2 (no mixed-precision policy)."""
     x, _ = requests()
     batch = coalesce([x], 1)
-    grp = Group(1, 2)
+    grp = group(1, 2)
     try:
         out = grp.fwd_bwd(batch)
         assert torch.isfinite(out["row_loss"]).all()
@@ -222,19 +189,15 @@ def test_lora_parameters_train_in_float32():
         def lora_dtypes(self):
             return sorted({str(p.dtype) for _, p in self.lora_params})
 
-    cls = ray.remote(num_gpus=1, num_cpus=1)(Probe)
     seen = {}
     for n in (1, 2):
         config = AutomodelConfig(train_gpus=n, max_loras=1, max_lora_rank=8, max_cpu_loras=1, micro_batch_rows=2,
                                  activation_checkpointing=False)
-        ranks = [cls.remote(r, MODEL, LORA, config) for r in range(n)]
+        grp = Group(MODEL, LORA, config, {}, Probe)
         try:
-            addr = ray.get(ranks[0].rendezvous_address.remote())
-            ray.get([w.setup.remote(addr) for w in ranks])
-            seen[n] = ray.get([w.lora_dtypes.remote() for w in ranks])
+            seen[n] = grp.each("lora_dtypes")
         finally:
-            for w in ranks:
-                ray.kill(w)
+            grp.kill()
     assert all(d == ["torch.float32"] for ds in seen.values() for d in ds), seen
 
 
@@ -254,11 +217,11 @@ def test_checkpoint_round_trip_restores_weights_and_optimizer(tmp_path):
     x, _ = requests()
     batch = coalesce([x], 2)
     root = tmp_path / "ckpt"
-    grp = Group(2, 2)
+    grp = group(2, 2)
     try:
         grp.fwd_bwd(batch)
         grp.optim(ADAM)
-        grp.call("save_state", before=("t", str(root)))
+        grp.save_state("t", str(root))
         s1 = grp.lora()
         grp.fwd_bwd(batch)
         grp.optim(ADAM)
@@ -272,9 +235,9 @@ def test_checkpoint_round_trip_restores_weights_and_optimizer(tmp_path):
     assert all(saved[peft_key(k)].dtype == torch.float32 and torch.equal(saved[peft_key(k)], s1[k]) for k in s1)
     assert (root / OPTIMIZER_DIRNAME / OPTIMIZER_FILES["adamw"]).is_file()
 
-    grp = Group(2, 2)
+    grp = group(2, 2)
     try:
-        grp.call("load_state", before=("t", adapter, str(root / OPTIMIZER_DIRNAME)))
+        grp.load_state("t", adapter, str(root / OPTIMIZER_DIRNAME))
         r1 = grp.lora()
         assert all(torch.equal(r1[k], s1[k]) for k in s1)
         grp.fwd_bwd(batch)
@@ -285,9 +248,9 @@ def test_checkpoint_round_trip_restores_weights_and_optimizer(tmp_path):
     for k in s2:
         torch.testing.assert_close(r2[k], s2[k], atol=1e-6, rtol=0)
 
-    grp = Group(2, 2)
+    grp = group(2, 2)
     try:
-        grp.call("load_state", before=("t", adapter, None))
+        grp.load_state("t", adapter, None)
         grp.fwd_bwd(batch)
         grp.optim(ADAM)
         w2 = grp.lora()
@@ -307,17 +270,17 @@ def equal_states(a, b):
 def test_tenant_init_is_per_seed_and_equals_the_solo_init():
     """Two tenants with different seeds start from different A matrices, and
     each starts from exactly what a solo group with its seed builds."""
-    solo = Group(2, 2, {"a": 1})
+    solo = group(2, 2, {"a": 1})
     try:
         ia = solo.lora("a")
     finally:
         solo.kill()
-    solo = Group(2, 2, {"b": 2})
+    solo = group(2, 2, {"b": 2})
     try:
         ib = solo.lora("b")
     finally:
         solo.kill()
-    shared = Group(2, 2, {"a": 1, "b": 2})   # b is live, a waits in its slot
+    shared = group(2, 2, {"a": 1, "b": 2})   # b is live, a waits in its slot
     try:
         sa, sb = shared.lora("a"), shared.lora("b")
     finally:
@@ -335,7 +298,7 @@ def test_tenant_interleaved_passes_equal_the_solo_run_and_leave_the_other_untouc
 
     x, y = requests()
     bx, by = coalesce([x], 2), coalesce([y], 2)
-    solo = Group(2, 2, {"a": 1})
+    solo = group(2, 2, {"a": 1})
     try:
         solo.fwd_bwd(bx, tenant="a")
         solo.fwd_bwd(by, tenant="a")
@@ -343,14 +306,14 @@ def test_tenant_interleaved_passes_equal_the_solo_run_and_leave_the_other_untouc
         weights_a = solo.lora("a")
     finally:
         solo.kill()
-    solo = Group(2, 2, {"b": 2})
+    solo = group(2, 2, {"b": 2})
     try:
         solo.fwd_bwd(bx, tenant="b")
         norm_b = solo.optim(ADAM, "b")
     finally:
         solo.kill()
 
-    shared = Group(2, 2, {"a": 1, "b": 2})
+    shared = group(2, 2, {"a": 1, "b": 2})
     try:
         init_b = shared.lora("b")
         shared.fwd_bwd(bx, tenant="a")
@@ -358,7 +321,7 @@ def test_tenant_interleaved_passes_equal_the_solo_run_and_leave_the_other_untouc
         shared.fwd_bwd(by, tenant="a")
         assert shared.optim(ADAM, "a") == norm_a
         assert equal_states(shared.lora("a"), weights_a)
-        shared.call("save_state", before=("b", str(tmp_path / "b")))
+        shared.save_state("b", str(tmp_path / "b"))
         saved = load_file(str(tmp_path / "b" / ci.HF_ADAPTER_DIRNAME / ci.ADAPTER_WEIGHTS_FILE))
         assert all(torch.equal(saved[peft_key(k)], init_b[k]) for k in init_b)
         assert load_file(str(tmp_path / "b" / OPTIMIZER_DIRNAME / OPTIMIZER_FILES["adamw"])) == {}, "b has not stepped"
@@ -376,7 +339,7 @@ def test_tenant_dropout_is_the_tenants_not_the_groups():
 
     x, _ = requests()
     bx = coalesce([x], 2)
-    shared = Group(2, 2, {"a": 1, "b": (2, replace(LORA, dropout=0.5))})
+    shared = group(2, 2, {"a": 1, "b": (2, replace(LORA, dropout=0.5))})
     try:
         shared.fwd_bwd(bx, tenant="b")
         shared.optim(ADAM, "b")
@@ -400,7 +363,7 @@ def test_tenant_eval_forward_in_between_leaves_the_step_and_the_scores_solo():
     tenant scores as the base model.)"""
     x, _ = requests()
     bx = coalesce([x], 2)
-    solo = Group(2, 2, {"a": 1})
+    solo = group(2, 2, {"a": 1})
     try:
         solo.fwd_bwd(bx, tenant="a")
         norm_1 = solo.optim(ADAM, "a")
@@ -409,7 +372,7 @@ def test_tenant_eval_forward_in_between_leaves_the_step_and_the_scores_solo():
         norm_2 = solo.optim(ADAM, "a")
     finally:
         solo.kill()
-    shared = Group(2, 2, {"a": 1, "b": 2})
+    shared = group(2, 2, {"a": 1, "b": 2})
     try:
         shared.fwd_bwd(bx, tenant="a")
         assert shared.optim(ADAM, "a") == norm_1
@@ -430,12 +393,12 @@ def test_tenant_export_and_save_read_the_slot_without_swap(tmp_path):
 
     x, _ = requests()
     bx = coalesce([x], 2)
-    shared = Group(2, 2, {"a": 1, "b": 2})   # b live
+    shared = group(2, 2, {"a": 1, "b": 2})   # b live
     try:
         shared.fwd_bwd(bx, tenant="a")
         assert shared.last_swap > 0, "a came from its slot"
-        shared.call("export_adapter", before=("b", str(tmp_path / "export")))
-        shared.call("save_state", before=("b", str(tmp_path / "save")))
+        shared.export_adapter("b", str(tmp_path / "export"))
+        shared.save_state("b", str(tmp_path / "save"))
         weights_b = shared.lora("b")
         for path in (tmp_path / "export", tmp_path / "save" / ci.HF_ADAPTER_DIRNAME):
             written = load_file(str(path / ci.ADAPTER_WEIGHTS_FILE))
@@ -465,13 +428,13 @@ def test_dimuon_steps_lower_the_loss_and_keep_momentum_state():
     the state is one `momentum` per LoRA parameter, no Adam moment."""
     x, _ = requests()
     batch = coalesce([x], 2)
-    grp = Group(2, 2, {"t": (SEED, LORA_DIMUON)})
+    grp = group(2, 2, {"t": (SEED, LORA_DIMUON)})
     try:
         losses = []
         for _ in range(20):
             losses.append(sum(row_sums(batch, grp.fwd_bwd(batch)["row_loss"])))
             assert grp.optim(DIMUON) > 0
-        family, state = grp.call("_optimizer_state", before=("t",))[0]
+        family, state = grp.optimizer_state("t")
         names = set(grp.lora())
     finally:
         grp.kill()
@@ -494,11 +457,11 @@ def test_dimuon_checkpoint_round_trip_and_family_mismatch(tmp_path):
     x, _ = requests()
     batch = coalesce([x], 2)
     root = tmp_path / "ckpt"
-    grp = Group(2, 2, {"t": (SEED, LORA_DIMUON)})
+    grp = group(2, 2, {"t": (SEED, LORA_DIMUON)})
     try:
         grp.fwd_bwd(batch)
         grp.optim(DIMUON)
-        grp.call("save_state", before=("t", str(root)))
+        grp.save_state("t", str(root))
         s1 = grp.lora()
         grp.fwd_bwd(batch)
         grp.optim(DIMUON)
@@ -510,11 +473,11 @@ def test_dimuon_checkpoint_round_trip_and_family_mismatch(tmp_path):
         saved = load_file(str(opt_dir / OPTIMIZER_FILES["dimuon"]))
         assert set(saved) == {f"{peft_key(k)}.momentum" for k in s1}
         # a fresh tenant of the same group loads the checkpoint and takes the same step
-        grp.call("add_tenant", before=("u", LORA_DIMUON, SEED + 1))
-        grp.call("load_state", before=("u", adapter, str(opt_dir)))
+        grp.add_tenant("u", LORA_DIMUON, SEED + 1)
+        grp.load_state("u", adapter, str(opt_dir))
         u1 = grp.lora("u")
         assert all(torch.equal(u1[k], s1[k]) for k in s1)
-        _, state = grp.call("_optimizer_state", before=("u",))[0]
+        _, state = grp.optimizer_state("u")
         assert all(torch.equal(state[peft_key(k)]["momentum"], saved[f"{peft_key(k)}.momentum"]) for k in s1)
         grp.fwd_bwd(batch, tenant="u")
         grp.optim(DIMUON, "u")
@@ -522,9 +485,9 @@ def test_dimuon_checkpoint_round_trip_and_family_mismatch(tmp_path):
     finally:
         grp.kill()
 
-    grp = Group(2, 2, {"t": (SEED, LORA_DIMUON)})   # a fresh group: another process, maybe other GPUs
+    grp = group(2, 2, {"t": (SEED, LORA_DIMUON)})   # a fresh group: another process, maybe other GPUs
     try:
-        grp.call("load_state", before=("t", adapter, str(opt_dir)))
+        grp.load_state("t", adapter, str(opt_dir))
         assert equal_states(grp.lora(), s1)
         grp.fwd_bwd(batch)
         grp.optim(DIMUON)
@@ -533,19 +496,19 @@ def test_dimuon_checkpoint_round_trip_and_family_mismatch(tmp_path):
         grp.kill()
     assert equal_states(r2, s2)
 
-    grp = Group(2, 2, {"a": SEED})          # an AdamW tenant
+    grp = group(2, 2, {"a": SEED})          # an AdamW tenant
     try:
         with pytest.raises(StateMismatch, match="dimuon.*adamw"):
-            grp.call("load_state", before=("a", adapter, str(opt_dir)))
+            grp.load_state("a", adapter, str(opt_dir))
         grp.fwd_bwd(batch, tenant="a")
         grp.optim(ADAM, "a")
-        grp.call("save_state", before=("a", str(tmp_path / "adamw")))
+        grp.save_state("a", str(tmp_path / "adamw"))
     finally:
         grp.kill()
-    grp = Group(2, 2, {"t": (SEED, LORA_DIMUON)})
+    grp = group(2, 2, {"t": (SEED, LORA_DIMUON)})
     try:
         with pytest.raises(StateMismatch, match="adamw.*dimuon"):
-            grp.call("load_state", before=("t", adapter, str(tmp_path / "adamw" / OPTIMIZER_DIRNAME)))
+            grp.load_state("t", adapter, str(tmp_path / "adamw" / OPTIMIZER_DIRNAME))
     finally:
         grp.kill()
 
@@ -555,14 +518,14 @@ def test_adamw_and_dimuon_tenants_share_a_group_and_step_as_solo():
     own family and lands exactly where its solo run does."""
     x, y = requests()
     bx, by = coalesce([x], 2), coalesce([y], 2)
-    solo = Group(2, 2, {"a": 1})
+    solo = group(2, 2, {"a": 1})
     try:
         solo.fwd_bwd(bx, tenant="a")
         norm_a = solo.optim(ADAM, "a")
         weights_a = solo.lora("a")
     finally:
         solo.kill()
-    solo = Group(2, 2, {"b": (2, LORA_DIMUON)})
+    solo = group(2, 2, {"b": (2, LORA_DIMUON)})
     try:
         solo.fwd_bwd(by, tenant="b")
         norm_b = solo.optim(DIMUON, "b")
@@ -570,7 +533,7 @@ def test_adamw_and_dimuon_tenants_share_a_group_and_step_as_solo():
     finally:
         solo.kill()
 
-    shared = Group(2, 2, {"a": 1, "b": (2, LORA_DIMUON)})
+    shared = group(2, 2, {"a": 1, "b": (2, LORA_DIMUON)})
     try:
         shared.fwd_bwd(bx, tenant="a")
         shared.fwd_bwd(by, tenant="b")
@@ -581,8 +544,8 @@ def test_adamw_and_dimuon_tenants_share_a_group_and_step_as_solo():
         # a second round: the states swapped through the slots keep each family's own
         shared.fwd_bwd(bx, tenant="a")
         shared.fwd_bwd(by, tenant="b")
-        fam_a, st_a = shared.call("_optimizer_state", before=("a",))[0]
-        fam_b, st_b = shared.call("_optimizer_state", before=("b",))[0]
+        fam_a, st_a = shared.optimizer_state("a")
+        fam_b, st_b = shared.optimizer_state("b")
         assert (fam_a, fam_b) == ("adamw", "dimuon")
         assert all(set(st) == {"exp_avg", "exp_avg_sq", "step"} for st in st_a.values())
         assert all(set(st) == {"momentum"} for st in st_b.values())

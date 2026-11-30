@@ -81,8 +81,11 @@ if [ "$GPU_RUN" = 1 ]; then
   esac
 fi
 
+# every script a test names by its path from the root ("scripts/<path>"), so the test runs this tree's copy
+mapfile -t TEST_SCRIPTS < <(grep -rhoE --include='*.py' 'scripts/[A-Za-z0-9_./-]+[.](sh|py)' "$ROOT/tests" | sort -u \
+  | while read -r f; do [ -f "$ROOT/$f" ] && echo "$f"; done)
 tar -C "$ROOT" -czf "$TMP/code.tgz" --exclude='__pycache__' --exclude='*.pyc' --exclude='.pytest_cache' \
-    training tests gates pyproject.toml scripts/pod_rotate_server.sh
+    training tests gates pyproject.toml "${TEST_SCRIPTS[@]}"
 SHA="$(sha256sum "$TMP/code.tgz" | cut -d' ' -f1)"
 PUSHED=1
 for try in 1 2 3; do
