@@ -1,7 +1,7 @@
 """A group of AutomodelWorker ranks as Ray actors, driven as the backend drives them.
 
-Every worker op is a collective: it runs on every rank, or the group hangs. each runs one on every
-rank; fwd_bwd, optim, lora and optimizer_state also shard the batch, check the ranks agree, or take
+Every worker op is a collective: it runs on every rank, or the group hangs. The method each runs one on
+every rank; fwd_bwd, optim, lora and optimizer_state also shard the batch, check the ranks agree, or take
 rank 0's gathered copy. Imported by the GPU tests only.
 """
 

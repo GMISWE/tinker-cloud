@@ -57,7 +57,7 @@ def _step(activation_checkpointing: bool, batch) -> tuple[str, list[int], float]
     grp = Group(MODEL, LORA, config, {"t": (1234, LORA)}, PeakWorker)
     try:
         grp.each("reset_peak")
-        refs = [w.forward_backward.remote("t", s, None) for w, s in zip(grp.ranks, shard(batch, RANKS), strict=True)]
+        refs = [w.forward_backward.remote("t", s, None) for w, s in zip(grp.ranks, shard(batch, grp.n), strict=True)]
         # not grp.fwd_bwd: watch every ref and stop at the first error, so an OOM on one rank is seen
         pending = list(refs)
         while pending:
