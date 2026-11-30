@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Run the CPU-only pytest suites (tests/unit, and tests/conformance on the fake
-# backend) on a cluster pod against the LOCAL working tree, without touching the
-# deployed /app.
+# Run pytest suites on a cluster pod against the LOCAL working tree, without touching
+# the deployed /app. The default is the CPU-only suites (tests/unit, and
+# tests/conformance on the fake backend); tests/gpu args run the GPU suites.
 #
 #   scripts/pod_pytest.sh [pod] [pytest args...]
 #   scripts/pod_pytest.sh tinkercloud-nemorl tests/conformance tests/unit/core -q
 #
-# The tree is tarred (training/ tests/ gates/ pyproject.toml, and every scripts/ file a test names), pushed with
+# The tree is tarred (training/ tests/ gates/ pyproject.toml, and every script (.sh, .py) a test names by its scripts/ path), pushed with
 # sha256 verified on both sides, unpacked under /tmp/pytest-<user>-<run>/app (one directory
 # per run, removed after it, so two runs on one pod never share a tree) and
 # aliased as the `tinkercloud` package the tests import. Default args run
@@ -97,7 +97,7 @@ for try in 1 2 3; do
 done
 kx exec "$POD" -- bash -c "rm -rf '$REMOTE/app' && mkdir -p '$REMOTE/app' && tar -C '$REMOTE/app' -xzf '$REMOTE.tgz' && ln -sfn '$REMOTE/app' '$REMOTE/tinkercloud'"
 echo "==> $POD:$REMOTE/app (sha $SHA)"
-# only the fake backend and CPU suites run here; keep the pod's real backend env out
+# the tests pick their own backend and Ray head; keep the pod's real backend env out
 # NUM_GPUS: passed through, so the conformance server boots on a pod without GPUs (NUM_GPUS=1)
 # not retried: a non-zero exit here is pytest's verdict, not a dropped connection
 # SDK_PYTHONPATH: a candidate tinker SDK (src dir, plus its deps) to shadow the pod's installed one
