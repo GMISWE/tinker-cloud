@@ -95,6 +95,13 @@ def _error(status: int, message: str, path: str) -> Reply:
     return _json_reply(status, {"error": message, "status_code": status, "path": path})
 
 
+def _create_in_progress(model_id: str, path: str) -> Reply:
+    """A client's delete or unload of a model whose create has no answer: the engine may not have seen the id
+    yet, so its 404 would not mean "gone". The SDK retries a 409; the engine answers a delete during a
+    running create the same way."""
+    return _error(409, f"Model {model_id}: a create is in progress", path)
+
+
 async def _send_delete(store: SessionStore, model_id: str,
                        send: Callable[[], Awaitable[EngineResponse]]) -> Tuple[EngineResponse, bool]:
     """Send a delete of `model_id` and say whether the engine's answer means the model is gone: a 2xx, or a
@@ -172,8 +179,7 @@ class Gateway:
         if isinstance(decision, Reject):
             return _error(decision.status, decision.message, path)
         if decision.drop_model is not None and self.store.create_pending(decision.drop_model):
-            # the engine may not have seen the id yet, so its 404 would not mean "gone"; the SDK retries a 409
-            return _error(409, f"Model {decision.drop_model}: a create is in progress", path)
+            return _create_in_progress(decision.drop_model, path)
         if decision.record is not None:
             r = decision.record
             self.store.add_model(r.session_id, r.model_id, r.model_seq_id, r.base_model, decision.engine.name)
@@ -198,6 +204,8 @@ class Gateway:
                 self.store.settle_model(decision.record.model_id, accepted)
         if decision.drop_model is not None and gone:
             self.store.remove_model(decision.drop_model)
+        elif decision.drop_model is not None and resp.status == 404:   # a create for the id began after the send
+            return _create_in_progress(decision.drop_model, path)
         return Reply(resp.status, resp.headers, resp.body)
 
     # ------------------------------------------------------------ the gateway's own calls
