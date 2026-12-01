@@ -113,5 +113,39 @@ class TestPeftKeyNormalization:
             assert f.read() == published
 
 
+class TestReadAdapterConfig:
+    """A config that cannot be read answers None with a warning, because the load path refuses a checkpoint
+    with no readable config. An error that is not a file or decode problem is a bug in our code and must
+    surface: read as "no config", verl keeps the request's rank and alpha over the checkpoint's."""
+
+    def _config_path(self, tmp_path):
+        root = str(tmp_path / "ckpt")
+        _write_adapter(ci.hf_adapter_dir(root))
+        return root, os.path.join(ci.hf_adapter_dir(root), ci.ADAPTER_CONFIG_FILE)
+
+    def test_a_published_config_is_read(self, tmp_path):
+        root, _ = self._config_path(tmp_path)
+        assert ci.read_adapter_config(root) == {"peft_type": "LORA", "r": 32, "lora_alpha": 32}
+
+    @pytest.mark.parametrize("content", [b"{\"r\": 32,", b"\xff\xfe\x00"], ids=["truncated_json", "not_text"])
+    def test_a_config_that_cannot_be_parsed_reads_as_none_with_a_warning(self, tmp_path, caplog, content):
+        root, path = self._config_path(tmp_path)
+        with open(path, "wb") as f:
+            f.write(content)
+        with caplog.at_level("WARNING", logger=ci.logger.name):
+            assert ci.read_adapter_config(root) is None
+        assert "Unreadable" in caplog.text
+
+    def test_an_error_that_is_not_a_read_problem_surfaces(self, tmp_path, monkeypatch):
+        root, _ = self._config_path(tmp_path)
+
+        def broken_load(_):
+            raise RuntimeError("a bug in the loader")
+
+        monkeypatch.setattr(ci.json, "load", broken_load)
+        with pytest.raises(RuntimeError, match="a bug in the loader"):
+            ci.read_adapter_config(root)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

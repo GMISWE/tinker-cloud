@@ -151,7 +151,8 @@ def stage_hf_adapter(checkpoint_root: str, dest_dir: str) -> Optional[str]:
 
 
 def read_adapter_config(checkpoint_root: str) -> Optional[dict]:
-    """r/alpha/target_modules of the interchange adapter, if published."""
+    """r/alpha/target_modules of the interchange adapter, if published; None when there is none or the file
+    cannot be read or parsed (warned). Any other error propagates."""
     src = find_hf_adapter(checkpoint_root)
     if src is None:
         return None
@@ -161,6 +162,6 @@ def read_adapter_config(checkpoint_root: str) -> Optional[dict]:
     try:
         with open(path) as f:
             return json.load(f)
-    except Exception:  # noqa: BLE001  (#192)
+    except (OSError, ValueError):   # ValueError: not JSON, or not text (JSONDecodeError and UnicodeDecodeError)
         logger.warning("Unreadable %s", path, exc_info=True)
         return None
