@@ -119,18 +119,15 @@ async def create_model(
             await report_create_failed(http_request, model_id)
             raise
 
-    # Marked here, not when the task starts: the gateway recorded the model at submit, and a delete that
-    # reaches the engine before the task's first step would still get 404. A delete that reaches the
-    # engine before this request does (the create still in transit) still gets 404.
-    service.mark_creating(model_id)
-
-    # Create async task
-    task_manager.create_task(
+    # The gateway recorded the model at submit, so a delete while the create runs is refused, not answered
+    # 404. A delete that reaches the engine before this request does (the create still in transit) gets 404.
+    service.submit_create(
+        task_manager,
         request_id=request_id,
         operation="create_model",
         model_id=model_id,
         payload=request.dict(),
-        task_func=execute
+        task_func=execute,
     )
 
     return AsyncOperationResponse(
