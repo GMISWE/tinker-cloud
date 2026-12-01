@@ -11,5 +11,4 @@ training/storage	2	192
 tests/conformance	4	193
 tests/unit/backends	3	193
 tests/unit/core	3	193
-tests/unit/gateway	4	193
 tests/unit/services	1	193

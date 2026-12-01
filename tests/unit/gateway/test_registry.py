@@ -5,6 +5,7 @@ import time
 
 import httpx
 import orjson
+import pytest
 
 from training.gateway.app import engines_face
 from training.gateway.registry import Registry, RegistryConflict
@@ -48,12 +49,8 @@ def test_second_engine_is_refused_and_a_new_pid_replaces_the_old_row():
     registry = Registry()
     registry.on_drop(dropped.append)
     registry.register(**ROW)
-    try:
+    with pytest.raises(RegistryConflict, match="fake"):
         registry.register(**{**ROW, "name": "other"})
-    except RegistryConflict as exc:
-        assert "fake" in str(exc)  # noqa: PT017  (#193)
-    else:
-        raise AssertionError("a second engine registered")
     row = registry.register(**{**ROW, "pid": 8})
     assert row.pid == 8 and [r.pid for r in dropped] == [7]
     assert registry.only() == row
