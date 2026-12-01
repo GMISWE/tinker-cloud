@@ -14,6 +14,11 @@ function of the inputs:
 - weights     = a scalar `w` advanced by lr * pending_microbatches per step,
                 so a save/load round trip is checkable
 
+A model's training operations run on its own GroupScheduler (common/scheduler.py), one at a
+time in arrival order, as on nemo_rl: forward and forward_backward as passes; the optimizer
+step, the weight sync, a persisting save, a load and the delete as barriers. Sampling runs
+beside them, as on nemo_rl and verl.
+
 Set FAKE_BACKEND_TRACE=<path> to append one JSON line per backend call
 ({"op", "model_id", ...args}) — tests read this instead of poking internals.
 Set FAKE_BACKEND_GATE=<dir> to hold a model's create while <dir>/<model_id>.hold
@@ -32,6 +37,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..base import BackendError, BackendHandle, TrainingBackend
+from ..common.scheduler import GroupScheduler, PassKey, one_at_a_time, pass_key
 from ...checkpoints.interchange import ADAPTER_CONFIG_FILE, ADAPTER_WEIGHTS_FILE, hf_adapter_dir
 from ...utils.model_config import model_context_length, read_raw_hf_config
 from ..objectives import classification_spec
@@ -55,6 +61,13 @@ class FakeHandle(BackendHandle):
     pending: int = 0
     metrics: Dict[str, Any] = field(default_factory=dict)
     optimizer: Optional[str] = field(kw_only=True)   # None: a base-model sampler, which never trains
+    scheduler: GroupScheduler = field(init=False, repr=False)   # a base-model sampler has none
+
+
+@dataclass(frozen=True)
+class _PassInput:
+    data: List[Datum]
+    loss_fn_config: Optional[Dict[str, float]]
 
 
 def _tokens_of(model_input: ModelInput) -> List[int]:
@@ -147,17 +160,36 @@ class FakeBackend(TrainingBackend[FakeHandle]):
         h = FakeHandle(model_id=model_id, backend_type="fake", base_model=base_model,
                        lora_config=lora_config, hf_path=base_model, context_length=context_length,
                        max_topk_logprobs=FAKE_MAX_TOPK, optimizer=optimizer)
+        h.scheduler = GroupScheduler(model_id, one_at_a_time, lambda key, payloads: self._run_pass(h, key, payloads), "fake")
         self._models[model_id] = h
         self._trace("create_model", model_id, base_model=base_model, lora_config=lora_config,
                     native_root=native_root, optimizer=optimizer)
         return h
 
     async def delete_model(self, handle: FakeHandle) -> None:
-        if self._gate:
-            while (Path(self._gate) / f"{handle.model_id}.delete.hold").exists():
-                await asyncio.sleep(0.02)
-        self._models.pop(handle.model_id, None)
-        self._trace("delete_model", handle.model_id)
+        """The model's scheduler closes with the delete: what is queued behind it, and what is
+        submitted after it, gets the scheduler's closed error."""
+        await handle.scheduler.submit_barrier(lambda: self._delete_model(handle))
+
+    async def _delete_model(self, handle: FakeHandle) -> None:
+        try:
+            if self._gate:
+                while (Path(self._gate) / f"{handle.model_id}.delete.hold").exists():
+                    await asyncio.sleep(0.02)
+            self._models.pop(handle.model_id, None)
+            self._trace("delete_model", handle.model_id)
+        finally:
+            handle.scheduler.abandon("model deleted")
+
+    async def close(self) -> None:
+        for h in list(self._models.values()):
+            await h.scheduler.close("server shutdown")
+
+    async def _run_pass(self, handle: FakeHandle, key: PassKey, payloads: List[_PassInput]) -> List[Dict[str, Any]]:
+        """Runs a pass the scheduler hands over. Its admission joins nothing, so a run holds one request."""
+        if key.kind == "forward":
+            return [self._forward(handle, p.data, key.loss_fn, p.loss_fn_config) for p in payloads]
+        return [self._forward_backward(handle, p.data, key.loss_fn, p.loss_fn_config) for p in payloads]
 
     # --- training --------------------------------------------------------
     def _outputs(self, data: List[Datum]):
@@ -171,6 +203,11 @@ class FakeBackend(TrainingBackend[FakeHandle]):
 
     async def forward(self, handle: FakeHandle, data: List[Datum], loss_fn: str,
                       loss_fn_config: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
+        return await handle.scheduler.submit_pass(
+            pass_key(handle.model_id, "forward", loss_fn, loss_fn_config), _PassInput(data, loss_fn_config))
+
+    def _forward(self, handle: FakeHandle, data: List[Datum], loss_fn: str,
+                 loss_fn_config: Optional[Dict[str, float]]) -> Dict[str, Any]:
         h = self._handle(handle, "forward")
         if self._gate and (Path(self._gate) / f"{h.model_id}.forward.fail").exists():
             raise BackendError(f"forward of {h.model_id} failed by {self._gate}", backend="fake", operation="forward")
@@ -180,6 +217,11 @@ class FakeBackend(TrainingBackend[FakeHandle]):
 
     async def forward_backward(self, handle: FakeHandle, data: List[Datum], loss_fn: str,
                                loss_fn_config: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
+        return await handle.scheduler.submit_pass(
+            pass_key(handle.model_id, "forward_backward", loss_fn, loss_fn_config), _PassInput(data, loss_fn_config))
+
+    def _forward_backward(self, handle: FakeHandle, data: List[Datum], loss_fn: str,
+                          loss_fn_config: Optional[Dict[str, float]]) -> Dict[str, Any]:
         h = self._handle(handle, "forward_backward")
         outputs, loss = self._outputs(data)
         h.pending += 1
@@ -198,6 +240,9 @@ class FakeBackend(TrainingBackend[FakeHandle]):
     async def apply_optimizer_step(
         self, handle: FakeHandle, optim_params: OptimParams,
     ) -> Dict[str, Any]:
+        return await handle.scheduler.submit_barrier(lambda: self._apply_optimizer_step(handle, optim_params))
+
+    async def _apply_optimizer_step(self, handle: FakeHandle, optim_params: OptimParams) -> Dict[str, Any]:
         h = self._handle(handle, "apply_optimizer_step")
         lr = optim_params.learning_rate
         h.step_count += 1
@@ -220,6 +265,9 @@ class FakeBackend(TrainingBackend[FakeHandle]):
 
     # --- generation ------------------------------------------------------
     async def update_inference_weights(self, handle: FakeHandle) -> None:
+        await handle.scheduler.submit_barrier(lambda: self._update_inference_weights(handle))
+
+    async def _update_inference_weights(self, handle: FakeHandle) -> None:
         self._trace("update_inference_weights", handle.model_id)
 
     async def prepare_for_generation(self, handle: FakeHandle) -> None:
@@ -282,6 +330,12 @@ class FakeBackend(TrainingBackend[FakeHandle]):
     # --- checkpoints -----------------------------------------------------
     async def save_checkpoint(self, handle: FakeHandle, root: Path, step: Optional[int] = None,
                               persist: bool = True) -> None:
+        if not persist:   # a sampler save writes nothing, so it waits for no training operation, as on nemo_rl
+            await self._save_checkpoint(handle, root, step, persist)
+            return
+        await handle.scheduler.submit_barrier(lambda: self._save_checkpoint(handle, root, step, persist))
+
+    async def _save_checkpoint(self, handle: FakeHandle, root: Path, step: Optional[int], persist: bool) -> None:
         h = self._handle(handle, "save_checkpoint")
         if persist:
             # a name starting with "slow-" writes slowly, so the protocol suite
@@ -324,6 +378,9 @@ class FakeBackend(TrainingBackend[FakeHandle]):
 
     async def load_checkpoint(self, handle: FakeHandle, root: Path,
                               optimizer: bool = False) -> None:
+        await handle.scheduler.submit_barrier(lambda: self._load_checkpoint(handle, root, optimizer))
+
+    async def _load_checkpoint(self, handle: FakeHandle, root: Path, optimizer: bool) -> None:
         h = self._handle(handle, "load_checkpoint")
         if self._gate and (Path(self._gate) / f"{h.model_id}.load.fail").exists():
             raise BackendError(f"load into {h.model_id} failed by {self._gate}", backend="fake", operation="load_checkpoint")

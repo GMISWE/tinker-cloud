@@ -1,8 +1,15 @@
-"""FakeBackend: deterministic top-k sampling that validates against the result model."""
+"""FakeBackend: deterministic top-k sampling that validates against the result model, and a model's
+training operations on its scheduler."""
 import asyncio
+import json
 
+import pytest
+
+from tinkercloud.training.backends.base import BackendError
 from tinkercloud.training.backends.fake.backend import FakeBackend, logprobs_for, topk_for
+from tinkercloud.training.models.requests import AdamParams
 from tinkercloud.training.models.responses import validate_result
+from tests.datums import ce_datum
 
 
 PROMPT = [1, 2, 3, 4, 5]
@@ -33,3 +40,51 @@ def test_fake_topk_is_deterministic_and_validates():
     out = validate_result("asample", a)
     assert out["sequences"][0]["topk_sample_logprobs"] == a["sequences"][0]["topk_sample_logprobs"]
     assert out["topk_prompt_logprobs"] == a["topk_prompt_logprobs"]
+
+
+def test_a_models_training_operations_run_one_at_a_time_in_arrival_order(tmp_path, monkeypatch):
+    """Without the scheduler, the pass and the step behind a slow save run while it writes. A sampler
+    save (persist=False) writes nothing and waits for nothing."""
+    trace = tmp_path / "trace.jsonl"
+    monkeypatch.setenv("FAKE_BACKEND_TRACE", str(trace))
+    slow = tmp_path / "slow-c1"   # the fake writes a "slow-" save after save_delay_s
+    slow.mkdir()
+
+    async def main():
+        b = FakeBackend({"save_delay_s": 0.2})
+        h = await b.create_model("m", "r", "fake/tiny", 0, optimizer="adamw")
+        tasks = []
+        for op in (b.save_checkpoint(h, slow, step=1),
+                   b.forward_backward(h, [ce_datum([1, 2, 3])], "cross_entropy"),
+                   b.save_checkpoint(h, tmp_path / "sampler", persist=False),
+                   b.apply_optimizer_step(h, AdamParams(learning_rate=0.1))):
+            tasks.append(asyncio.ensure_future(op))
+            await asyncio.sleep(0)   # each reaches its submit before the next starts
+        await asyncio.gather(*tasks)
+    asyncio.run(main())
+    ops = [(e["op"], e.get("persist")) for e in map(json.loads, trace.read_text().splitlines())]
+    assert ops == [("create_model", None), ("save_checkpoint", False), ("save_checkpoint", True),
+                   ("forward_backward", None), ("apply_optimizer_step", None)]
+
+
+def test_a_deleted_model_refuses_what_waited_behind_the_delete_and_what_comes_after(tmp_path, monkeypatch):
+    """Without the scheduler, a pass sent while a delete runs ran beside it, on the model being deleted."""
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    monkeypatch.setenv("FAKE_BACKEND_GATE", str(gate))
+    (gate / "m.delete.hold").touch()
+
+    async def main():
+        b = FakeBackend()
+        h = await b.create_model("m", "r", "fake/tiny", 0, optimizer="adamw")
+        delete = asyncio.ensure_future(b.delete_model(h))
+        await asyncio.sleep(0)
+        behind = asyncio.ensure_future(b.forward(h, [ce_datum([1, 2])], "cross_entropy"))
+        await asyncio.sleep(0.05)
+        (gate / "m.delete.hold").unlink()
+        await delete
+        with pytest.raises(BackendError, match="is closed: model deleted"):
+            await behind
+        with pytest.raises(BackendError, match="is closed: model deleted"):
+            await b.forward_backward(h, [ce_datum([1, 2])], "cross_entropy")
+    asyncio.run(main())

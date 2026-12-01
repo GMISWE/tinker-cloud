@@ -138,26 +138,34 @@ class TestSigner:
 
 
 class TestExport:
-    def _model(self, b, tmp_path, rank):
-        return asyncio.run(b.create_model("m", "r", "fake/tiny", 0, lora_config={"rank": rank} if rank else None,
-                                          native_root=tmp_path / "native", optimizer="adamw"))
+    """One loop per test: a model's scheduler is a task on the loop that created the model."""
+
+    async def _model(self, b, tmp_path, rank):
+        return await b.create_model("m", "r", "fake/tiny", 0, lora_config={"rank": rank} if rank else None,
+                                    native_root=tmp_path / "native", optimizer="adamw")
 
     def test_lora_export_moves_the_adapter_to_the_root(self, tmp_path):
         b = FakeBackend()
-        h = self._model(b, tmp_path, rank=4)
-        h.w = 0.5
         root = tmp_path / "external_weights" / "hf1"
         root.mkdir(parents=True)
-        asyncio.run(b.export_external_weights(h, root, step=3))
+
+        async def main():
+            h = await self._model(b, tmp_path, rank=4)
+            h.w = 0.5
+            await b.export_external_weights(h, root, step=3)
+        asyncio.run(main())
         assert sorted(p.name for p in root.iterdir()) == ["adapter_config.json", "adapter_model.safetensors"]
         assert not (root / ".native").exists()
         assert (root / "adapter_model.safetensors").read_bytes() == b"fake-adapter w=0.5 v=0\n"
 
     def test_full_finetune_has_no_export_and_leaves_nothing(self, tmp_path):
         b = FakeBackend()
-        h = self._model(b, tmp_path, rank=0)
         root = tmp_path / "external_weights" / "hf1"
         root.mkdir(parents=True)
+
+        async def main():
+            h = await self._model(b, tmp_path, rank=0)
+            await b.export_external_weights(h, root, step=1)
         with pytest.raises(BackendError, match="no HF export"):
-            asyncio.run(b.export_external_weights(h, root, step=1))
+            asyncio.run(main())
         assert list(root.iterdir()) == []
