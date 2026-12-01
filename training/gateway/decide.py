@@ -12,6 +12,7 @@ from typing import AbstractSet, List, Optional, Tuple, Union
 from pydantic import ValidationError
 
 from ..models.requests import CreateModelRequest, LoadWeightsRequest
+from ..utils.auth import key_matches
 from ..utils.helpers import BASE_MODEL_HEADER, BASE_MODEL_SAMPLING_UNSUPPORTED, MODEL_ID_HEADER, PINNED_VERSION_HEADER, mint_id
 from . import routing
 from .registry import EngineRow, Registry
@@ -80,13 +81,13 @@ class Decider:
         key = _header(headers, self._key_header).decode("latin-1")
         if not key:
             return f"Missing API key (provide via {self._key_header.decode()} header)"
-        if key not in self._keys:
+        if not key_matches(key, self._keys):
             return "Invalid API key"
         return None
 
     def key_valid(self, headers: Headers) -> bool:
         """True when auth is off or the request carries one of the keys; no path is exempt."""
-        return self._keys is None or _header(headers, self._key_header).decode("latin-1") in self._keys
+        return self._keys is None or key_matches(_header(headers, self._key_header).decode("latin-1"), self._keys)
 
     def decide(self, path: str, query: bytes, headers: Headers, body: Optional[bytes]) -> Union[Route, Reject]:
         """`body` is the whole body when `routing.reads_body(path)`, else None (it streams past the decision)."""

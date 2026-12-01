@@ -1,12 +1,13 @@
 """utils.auth: the valid keys are AuthConfig.parsed_keys(), the one reading of the key setting that the
 engine and the gateway share; no part of a key reaches the logs."""
+import hmac
 import logging
 
 import pytest
 from fastapi import HTTPException
 
 from tinkercloud.training.config import AuthConfig
-from tinkercloud.training.utils.auth import APIKeyAuth
+from tinkercloud.training.utils.auth import APIKeyAuth, key_matches
 
 
 def test_the_key_setting_is_parsed_in_one_place():
@@ -22,3 +23,25 @@ def test_a_rejected_key_is_not_logged(caplog):
     with caplog.at_level(logging.WARNING), pytest.raises(HTTPException):
         auth.verify("tml-real-kez")
     assert "Invalid API key" in caplog.text and "tml-real" not in caplog.text
+
+
+def test_a_key_matches_only_a_configured_key_whole():
+    keys = {"tml-a", "tml-b", "tml-c"}
+    assert key_matches("tml-b", keys)                                       # right key, one of several
+    assert not key_matches("tml-d", keys)                                   # wrong key
+    assert not key_matches("tml-", keys) and not key_matches("tml-aa", keys)   # a prefix or an extension of a key
+    assert not key_matches("", keys)                                        # empty key
+    assert not key_matches("tml-a", frozenset())                            # no key configured
+    # hmac.compare_digest refuses a str that is not ASCII (TypeError, a 500); a non-ASCII key is just wrong
+    assert not key_matches("tml-\u00e4", keys)
+
+
+def test_the_engine_compares_every_configured_key_in_constant_time(monkeypatch):
+    """A set lookup (`key in valid_keys`) passes every other test here; it calls compare_digest for no key."""
+    compared = []
+    real = hmac.compare_digest
+    monkeypatch.setattr(hmac, "compare_digest", lambda a, b: compared.append(b) or real(a, b))
+    auth = APIKeyAuth(AuthConfig(api_key="tml-a,tml-b"))
+    assert auth.is_valid("tml-b")
+    assert not auth.is_valid("tml-x")
+    assert sorted(compared) == [b"tml-a", b"tml-a", b"tml-b", b"tml-b"]

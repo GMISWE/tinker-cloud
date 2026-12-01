@@ -1,5 +1,6 @@
 """The decision returns a destination or a status, never bytes, and never awaits."""
 import asyncio
+import hmac
 
 import orjson
 
@@ -64,3 +65,24 @@ def test_only_forward_opens_engine_connections():
     for word in ("aiohttp", "httpx", "socket", "open_unix_connection", "async def"):
         assert word not in src, word
     assert inspect.isclass(forward.Pool) and inspect.isclass(forward.AiohttpClient)
+
+
+def test_the_gateway_compares_every_configured_key_in_constant_time(monkeypatch):
+    """A set lookup (`key in keys`) passes every other test here; it calls compare_digest for no key."""
+    compared = []
+    real = hmac.compare_digest
+    monkeypatch.setattr(hmac, "compare_digest", lambda a, b: compared.append(b) or real(a, b))
+    registry, store = Registry(), SessionStore(None)
+    d = Decider({API_KEY, "tml-second"}, "X-API-Key", registry, SamplerCache(store), store)
+
+    def key(value: bytes):
+        return [(b"x-api-key", value)]
+
+    assert d.authorized("/api/v1/create_model", key(b"tml-second")) is None                  # right key, one of two
+    assert d.authorized("/api/v1/create_model", key(b"tml-wrong")) == "Invalid API key"
+    assert d.authorized("/api/v1/create_model", key("tml-\u00e4".encode())) == "Invalid API key"   # not ASCII: no 500
+    assert d.authorized("/api/v1/create_model", key(b"")).startswith("Missing API key")      # compares nothing
+    assert d.key_valid(key(API_KEY.encode()))
+    assert not d.key_valid(key(b"tml-wrong"))
+    assert not d.key_valid([])                                                               # no key header
+    assert len(compared) == 12 and set(compared) == {API_KEY.encode(), b"tml-second"}

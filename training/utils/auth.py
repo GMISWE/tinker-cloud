@@ -3,14 +3,24 @@ Authentication utilities for the training API.
 
 This module provides API key verification and authentication helpers.
 """
+import hmac
 import logging
-from typing import Optional
+from typing import AbstractSet, Optional
 
 from fastapi import HTTPException
 
 from ..config import AuthConfig
 
 logger = logging.getLogger(__name__)
+
+
+def key_matches(provided: str, keys: AbstractSet[str]) -> bool:
+    """Whether `provided` is one of `keys`. Every key is compared, each in constant time
+    (`hmac.compare_digest`), so how long the check takes does not depend on the content of `provided`."""
+    matched = False
+    for key in keys:
+        matched |= hmac.compare_digest(provided.encode(), key.encode())
+    return matched
 
 
 class APIKeyAuth:
@@ -66,7 +76,7 @@ class APIKeyAuth:
 
     def is_valid(self, provided_key: Optional[str]) -> bool:
         """The decision verify() makes, as a boolean that logs nothing (for routes that also serve keyless callers)."""
-        return not self.enabled or (bool(provided_key) and provided_key in self.valid_keys)
+        return not self.enabled or (bool(provided_key) and key_matches(provided_key, self.valid_keys))
 
     def add_key(self, api_key: str) -> None:
         """
