@@ -31,10 +31,9 @@ worker scales the loss by the rank count before backward; the average of the
 scaled shard gradients is then the gradient of the one sum over all rows.
 """
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Optional, Tuple, assert_never
 
 import torch
-from typing_extensions import assert_never
 
 from .converter import Batch, LossFn
 
