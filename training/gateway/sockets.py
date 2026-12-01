@@ -24,8 +24,11 @@ def bind_unix_socket(path: str, backlog: int = 4096) -> socket.socket:
     if parent:
         os.makedirs(parent, exist_ok=True)
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.bind(path)
-    os.chmod(path, 0o600)
+    umask = os.umask(0o177)   # bind creates the file 0600: a chmod after it leaves a window under the process umask
+    try:
+        sock.bind(path)
+    finally:
+        os.umask(umask)
     sock.listen(backlog)
     return sock
 
