@@ -35,7 +35,7 @@ E0 = comparators.REGISTRY["e0_bitwise"]
 
 
 def rows_for(values, arms=None):
-    arms = arms or [a for a, _ in DEFAULT_ARMS]
+    arms = [a for a, _ in DEFAULT_ARMS] if arms is None else arms
     segs = dict(DEFAULT_ARMS)
     return [
         {"arm": a, "segmentation": segs.get(a, [8]), "grad_norm": v}
