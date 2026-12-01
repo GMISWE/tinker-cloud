@@ -433,7 +433,7 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
             policy_config["generation"]["vllm_kwargs"]["moe_backend"] = "triton"
 
         # Loss function config: Tinker's importance_sampling (no clip, no KL);
-        # the ppo path swaps in the client's clip bounds per call.
+        # the ppo and cispo paths swap in the client's clip bounds per call.
         loss_fn_config = dict(TINKER_PG_LOSS_DEFAULTS)
 
         if rl_config:

@@ -41,6 +41,9 @@ logger = logging.getLogger(__name__)
 # before apply_optimizer_step() must be called. Prevents unbounded memory growth.
 DEFAULT_MAX_BUFFER_SIZE = 64
 
+# The losses whose step loss is ClippedPGLossFn with the call's clip range.
+_CLIPPED_LOSS_FNS = frozenset({"ppo", "cispo"})
+
 
 def _set_event() -> asyncio.Event:
     event = asyncio.Event()
@@ -94,8 +97,8 @@ class NemoRLHandle(BackendHandle):
 
 class NemoRLBackend(TrainingBackend[NemoRLHandle]):
     config: NemoRLConfig
-    # TinkerSumCELoss / TinkerSumPGLoss; cispo and dro have no NeMo RL loss.
-    SUPPORTED_LOSS_FNS = frozenset({"cross_entropy", "importance_sampling", "ppo"})
+    # TinkerSumCELoss / TinkerSumPGLoss (cispo is its use_cispo); dro has no NeMo RL loss.
+    SUPPORTED_LOSS_FNS = frozenset({"cross_entropy", "importance_sampling", *_CLIPPED_LOSS_FNS})
     SUPPORTED_OPTIMIZERS = frozenset({"adamw"})   # no Muon on this path
     """
     NeMo RL backend — uses Policy.train() push-mode API.
@@ -580,8 +583,8 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
             )
 
             metrics = dict(result.get("metrics", {}))
-            if handle.loss_fn_name == "ppo":
-                low, high = clip_thresholds("ppo", step_loss_config)
+            if handle.loss_fn_name in _CLIPPED_LOSS_FNS:
+                low, high = clip_thresholds(handle.loss_fn_name, step_loss_config)
                 metrics["clip_low_threshold"] = low
                 metrics["clip_high_threshold"] = high
 
@@ -1050,22 +1053,24 @@ def _buffer(handle: NemoRLHandle, key: PassKey, batched_data: Any) -> int:
 
 
 def _step_loss_fn(h: NemoRLHandle, step_loss_config: Optional[Dict[str, float]]):
-    """The loss object for this optimizer step. ppo always rebuilds the pure-sum
-    PG loss with the call's clip range (contract defaults 0.8/1.2 when the call
-    sends none); h.loss_fn is the unclipped importance_sampling loss."""
+    """The loss object for this optimizer step. ppo and cispo always rebuild the
+    pure-sum PG loss with the call's clip range (Tinker's per-loss defaults when
+    the call sends none); h.loss_fn is the unclipped importance_sampling loss."""
     if h.loss_fn_name == "cross_entropy":
         # Pure-sum CE (Tinker contract), not NeMo RL's mean-normalized NLLLossFn
         # (BUG-015). Ships to Ray workers by reference (training is pip
         # install -e'd, so importable in the shared venv on server + workers).
         from .losses import TinkerSumCELoss
         return TinkerSumCELoss()
-    if h.loss_fn_name == "ppo":
+    if h.loss_fn_name in _CLIPPED_LOSS_FNS:
         from .losses import TinkerSumPGLoss
-        low, high = clip_thresholds("ppo", step_loss_config)
+        low, high = clip_thresholds(h.loss_fn_name, step_loss_config)
         return TinkerSumPGLoss({
             **h.config["loss_fn"],
             "ratio_clip_min": 1.0 - low,
             "ratio_clip_max": high - 1.0,
+            # NeMo RL's CISPO: -A * sg(clip(r, 1 - ratio_clip_min, 1 + ratio_clip_max)) * logp
+            "use_cispo": h.loss_fn_name == "cispo",
         })
     return h.loss_fn  # TinkerSumPGLoss (importance_sampling, bounds that cannot bind)
 

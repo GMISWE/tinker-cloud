@@ -46,6 +46,7 @@ from ..objectives import classification_spec
 from .config import VerlConfig
 from .losses import padded_logprobs
 from ...models.requests import AdamParams, Datum, OptimParams
+from ...core.loss_registry import clip_thresholds
 from ...checkpoints.interchange import (
     HF_ADAPTER_DIRNAME,
     find_hf_adapter,
@@ -164,7 +165,7 @@ class VerlBackend(TrainingBackend[VerlHandle]):
     everything but an ephemeral sampler save."""
     config: VerlConfig
 
-    SUPPORTED_LOSS_FNS = frozenset({"cross_entropy", "importance_sampling", "ppo"})  # losses.LOSS_FNS
+    SUPPORTED_LOSS_FNS = frozenset({"cross_entropy", "importance_sampling", "ppo", "cispo"})  # losses.LOSS_FNS
 
     SUPPORTED_OPTIMIZERS = frozenset({"adamw"})   # no Muon on this path
     NK_TARGET_LOSS_FNS = frozenset({"cross_entropy"})
@@ -274,10 +275,12 @@ class VerlBackend(TrainingBackend[VerlHandle]):
         return await self._shared_scheduler().submit_pass(
             pass_key(handle.model_id, "forward_backward", loss_fn, loss_fn_config), _PassInput(handle, data))
 
-    async def _forward_backward(self, handle: VerlHandle, data: List[Datum], loss_fn: str) -> Dict[str, Any]:
+    async def _forward_backward(self, handle: VerlHandle, data: List[Datum], loss_fn: str,
+                                loss_fn_config: Dict[str, float]) -> Dict[str, Any]:
         async with self._pass(handle, "forward_backward"):
             try:
-                td = await asyncio.to_thread(self._to_tensordict, handle, data, loss_fn)
+                td = await asyncio.to_thread(self._to_tensordict, handle, data, loss_fn,
+                                             loss_fn_config=loss_fn_config)
                 async with self._worker_calls(handle, "forward_backward"):
                     await asyncio.to_thread(self._ensure_loss_fn, handle, loss_fn)
                     out = await asyncio.to_thread(_wg_call, handle.worker_group.forward_backward, td)
@@ -652,7 +655,7 @@ class VerlBackend(TrainingBackend[VerlHandle]):
         """Runs a pass the scheduler hands over. Its admission joins nothing, so a run holds one request."""
         if key.kind == "forward":
             return [await self._forward_only(p.handle, p.data) for p in payloads]
-        return [await self._forward_backward(p.handle, p.data, key.loss_fn) for p in payloads]
+        return [await self._forward_backward(p.handle, p.data, key.loss_fn, dict(key.loss_fn_config)) for p in payloads]
 
     async def close(self) -> None:
         await self._shared_scheduler().close("server shutdown")
@@ -787,7 +790,8 @@ class VerlBackend(TrainingBackend[VerlHandle]):
         _ = get_loss_fn(loss_fn)  # validate name eagerly
         h.loss_fn_name = loss_fn
 
-    def _to_tensordict(self, h: VerlHandle, data: List[Datum], loss_fn: str, infer: bool = False):
+    def _to_tensordict(self, h: VerlHandle, data: List[Datum], loss_fn: str, infer: bool = False,
+                       loss_fn_config: Optional[Dict[str, float]] = None):
         from tensordict import TensorDict
         from verl.utils import tensordict_utils as tu
         from verl.workers.utils.padding import left_right_2_no_padding
@@ -817,6 +821,9 @@ class VerlBackend(TrainingBackend[VerlHandle]):
         # temperature: engine divides logits by it (logprob provenance);
         # training-side logprobs are untempered in the Tinker contract
         tu.assign_non_tensor(td, global_token_num=global_token_num, temperature=1.0)
+        if loss_fn == "cispo":
+            # losses.cispo_loss reads the call's clip range from the batch
+            tu.assign_non_tensor(td, cispo_clip=clip_thresholds(loss_fn, loss_fn_config))
         if "target_tokens" in padded:
             if h.config["engine"]["ulysses_sequence_parallel_size"] > 1:
                 # each rank's logits then cover a slice of the sequence; the hook's targets do not follow it
