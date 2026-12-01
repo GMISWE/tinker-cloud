@@ -57,6 +57,25 @@ def test_a_client_delete_while_the_create_has_no_answer_is_refused_409_and_not_f
     run(main())
 
 
+def test_a_client_delete_whose_create_began_after_the_send_gets_409_not_the_engines_404(tmp_path):
+    """Another worker's create of the id began after the delete passed its check: relayed, the engine's 404
+    tells the client the model is gone while that create then makes it."""
+    async def main():
+        h = Harness(str(tmp_path))
+        try:
+            async with serve_uds(h.engine, h.engine_socket):
+                await h.register()
+                sid = await h.create_session()
+                h.engine.gone.add(MODEL)
+                h.engine.on_request = lambda _q: h.store.add_model(sid, MODEL, 0, "fake/tiny", "fake")
+                refused = await h.post_json("/api/v1/delete_model", {"model_id": MODEL})
+                assert refused.status_code == 409 and "a create is in progress" in refused.json()["error"], refused.text
+                assert h.store.session_of_model(MODEL) == sid
+        finally:
+            await h.close()
+    run(main())
+
+
 def test_a_reap_delete_sent_while_the_create_had_no_answer_keeps_the_record_after_it_settles(tmp_path):
     """The create is answered between the engine's 404 and the gateway's reading of it: read only after
     the answer, the 404 drops the row of a model that is about to exist."""

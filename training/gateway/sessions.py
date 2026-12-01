@@ -305,8 +305,8 @@ class SessionStore:
 
     def create_pending(self, model_id: str) -> bool:
         """Whether a running worker still waits on a create request for `model_id`: until it has an
-        answer the engine may not have seen the id. A read only, so a delete takes no write lock: a gone
-        worker's rows are dropped by `settle_model` and `claim_expired`."""
+        answer the engine may not have seen the id. A read only, so a delete takes no write lock; a gone
+        worker's rows count for nothing here, and are dropped where a refused create or a claim reads them."""
         workers = self._read("SELECT worker FROM model_requests WHERE model_id = ?", (model_id,))
         return any(_worker_alive(w) for (w,) in workers)
 
