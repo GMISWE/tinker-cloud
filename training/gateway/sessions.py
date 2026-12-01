@@ -3,7 +3,8 @@
 The workers are processes, so the file is the source of truth and each worker caches only
 samplers, which never change once written, and the stamps of the reap claims it took. A session
 row is claimed for expiry inside one transaction, so N workers running the reaper free each model
-once; a claim its worker did not settle is taken again once it is CLAIM_LEASE_S old.
+once; a claim its worker did not settle is taken again once it is CLAIM_LEASE_S old. A model whose
+create a running worker still waits on is not claimed until that create has its answer.
 """
 import contextlib
 import json
@@ -223,9 +224,13 @@ class SessionStore:
         return self.get_session(session_id)
 
     def claim_expired(self, timeout_s: float, lease_s: float = CLAIM_LEASE_S) -> List[Tuple[str, List[str]]]:
-        """Drop sessions silent for longer than `timeout_s` and claim their models for deletion.
-        An active model claim stays hidden from the other workers until a failed delete releases it,
-        or until it is `lease_s` old (its worker died or its delete is stuck): the model is claimed again."""
+        """Drop sessions silent for longer than `timeout_s`, queue every model row whose session is gone
+        (expired now, or deleted before a create's `add_model` wrote the row) and claim the queued models
+        for deletion. A model a running worker still waits on a create for is left queued, whatever
+        `lease_s`, with a warning each pass: until the create has its answer the engine may not have seen
+        the id, and its 404 would not mean "gone". An active model claim stays hidden from the other
+        workers until a failed delete releases it, or until it is `lease_s` old (its worker died or its
+        delete is stuck): the model is claimed again."""
         now = datetime.now(timezone.utc)
         stamp = now.isoformat()
         cutoff = (now - timedelta(seconds=timeout_s)).isoformat()
@@ -233,16 +238,21 @@ class SessionStore:
         claimed: Dict[str, List[str]] = {}
         with self._transaction():
             for (session_id,) in self._read("SELECT session_id FROM sessions WHERE last_heartbeat < ?", (cutoff,)):
-                models = [m[0] for m in self._read("SELECT model_id FROM session_models WHERE session_id = ?", (session_id,))]
-                for model_id in models:
-                    self._write("INSERT OR IGNORE INTO model_reaps (model_id, session_id) VALUES (?, ?)",
-                                (model_id, session_id))
                 self._write("DELETE FROM samplers WHERE session_id = ?", (session_id,))
-                self._write("DELETE FROM session_models WHERE session_id = ?", (session_id,))
                 self._write("DELETE FROM sessions WHERE session_id = ?", (session_id,))
+            # every model row whose session is gone: expired now, or deleted before a create's add_model wrote it
+            sessionless = "FROM session_models WHERE session_id NOT IN (SELECT session_id FROM sessions)"
+            for model_id, session_id in self._read(f"SELECT model_id, session_id {sessionless}"):
+                self._write("INSERT OR IGNORE INTO model_reaps (model_id, session_id) VALUES (?, ?)", (model_id, session_id))
+            self._write(f"DELETE {sessionless}")
             rows = self._read("SELECT session_id, model_id, claimed_at FROM model_reaps "
                               "WHERE claimed_at IS NULL OR claimed_at < ? ORDER BY session_id, model_id", (abandoned,))
             for session_id, model_id, claimed_at in rows:
+                holders = self._live_holders(model_id)
+                if holders:   # its create is still on its way to the engine, whose 404 would not mean "gone"
+                    logger.warning("Model %s is reaped, but its create from worker(s) %s has no answer yet; "
+                                   "its reap waits", model_id, ", ".join(holders))
+                    continue
                 if claimed_at is not None:
                     logger.warning("Model %s was claimed for deletion at %s and never settled (its worker died "
                                    "or its delete is stuck); claiming it again", model_id, claimed_at)
@@ -267,7 +277,8 @@ class SessionStore:
         create-via-load, or another load racing it, finds the row the first one wrote and leaves it as
         it is. settle_model ends each request. A create the engine fails later is dropped when the
         engine reports it (a report that itself fails leaves the row to its delete or the reaper); a
-        delete of a model the engine never had gets the engine's 404 and drops the row."""
+        delete of a model the engine never had gets the engine's 404 and drops the row, unless a running
+        worker waited on a create for it when the delete was sent or still does."""
         with self._transaction():
             self._write("INSERT INTO session_models (session_id, model_id, model_seq_id, base_model, created_at, engine, confirmed) "
                         "VALUES (?, ?, ?, ?, ?, ?, 0) ON CONFLICT (session_id, model_id) DO NOTHING",
@@ -289,12 +300,24 @@ class SessionStore:
             if accepted is True:
                 self._write("UPDATE session_models SET confirmed = 1 WHERE model_id = ?", (model_id,))
             elif accepted is False:
-                holders = [w for (w,) in self._read("SELECT worker FROM model_requests WHERE model_id = ?", (model_id,))]
-                for gone in [w for w in holders if not _worker_alive(w)]:
-                    self._write("DELETE FROM model_requests WHERE model_id = ? AND worker = ?", (model_id, gone))
-                    holders.remove(gone)
-                if not holders:
+                if not self._live_holders(model_id):
                     self._write("DELETE FROM session_models WHERE model_id = ? AND confirmed = 0", (model_id,))
+
+    def create_pending(self, model_id: str) -> bool:
+        """Whether a running worker still waits on a create request for `model_id`: until it has an
+        answer the engine may not have seen the id. A read only, so a delete takes no write lock: a gone
+        worker's rows are dropped by `settle_model` and `claim_expired`."""
+        workers = self._read("SELECT worker FROM model_requests WHERE model_id = ?", (model_id,))
+        return any(_worker_alive(w) for (w,) in workers)
+
+    def _live_holders(self, model_id: str) -> List[str]:
+        """The running workers still waiting on a create request for `model_id`; a gone worker's
+        requests are dropped here, since they hold nothing."""
+        holders = [w for (w,) in self._read("SELECT worker FROM model_requests WHERE model_id = ?", (model_id,))]
+        for gone in [w for w in holders if not _worker_alive(w)]:
+            self._write("DELETE FROM model_requests WHERE model_id = ? AND worker = ?", (model_id, gone))
+            holders.remove(gone)
+        return holders
 
     def remove_model(self, model_id: str) -> Optional[str]:
         """Drop the model and pending reap rows; the session that owned it, or None."""

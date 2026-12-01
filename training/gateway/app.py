@@ -7,11 +7,12 @@ heartbeat, unregister and the samplers an engine mints. Both faces share one `Ga
 """
 import asyncio
 import contextlib
+import functools
 import logging
 import re
 import time
 import uuid
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import orjson
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
@@ -94,6 +95,18 @@ def _error(status: int, message: str, path: str) -> Reply:
     return _json_reply(status, {"error": message, "status_code": status, "path": path})
 
 
+async def _send_delete(store: SessionStore, model_id: str,
+                       send: Callable[[], Awaitable[EngineResponse]]) -> Tuple[EngineResponse, bool]:
+    """Send a delete of `model_id` and say whether the engine's answer means the model is gone: a 2xx, or a
+    404 when no running worker waited on a create for it when the delete was sent nor does now (a create
+    answered in between may have reached the engine after the delete did)."""
+    pending_at_send = store.create_pending(model_id)
+    resp = await send()
+    if 200 <= resp.status < 300:
+        return resp, True
+    return resp, resp.status == 404 and not pending_at_send and not store.create_pending(model_id)
+
+
 class Gateway:
     """Everything the two faces share: the registry, the session store, the sampler cache, the
     engine pool, the decision, the reaper, and the gateway's own calls to an engine."""
@@ -162,8 +175,14 @@ class Gateway:
             r = decision.record
             self.store.add_model(r.session_id, r.model_id, r.model_seq_id, r.base_model, decision.engine.name)
         accepted: Optional[bool] = None   # the engine's answer to a create this request recorded; None: none came
+        gone = False                      # the engine's answer confirms the delete this request carried
+        send = functools.partial(forward, self.pool.client_for(decision.engine), method, path, query, headers,
+                                 decision.add_headers, body)
         try:
-            resp = await forward(self.pool.client_for(decision.engine), method, path, query, headers, decision.add_headers, body)
+            if decision.drop_model is None:
+                resp = await send()
+            else:
+                resp, gone = await _send_delete(self.store, decision.drop_model, send)
             accepted = 200 <= resp.status < 300
         except EngineUnreachable as exc:
             if _caused_by(exc, ClientDisconnect):
@@ -174,7 +193,7 @@ class Gateway:
         finally:
             if decision.record is not None:   # a refused create drops the row, unless another request made the model
                 self.store.settle_model(decision.record.model_id, accepted)
-        if decision.drop_model is not None and (200 <= resp.status < 300 or resp.status == 404):
+        if decision.drop_model is not None and gone:
             self.store.remove_model(decision.drop_model)
         return Reply(resp.status, resp.headers, resp.body)
 
@@ -200,10 +219,12 @@ class Gateway:
             logger.warning("Model %s has no registered engine; its delete will be retried", model_id)
         else:
             try:
-                resp = await self.engine_call(engine, "POST", "/api/v1/delete_model", {"model_id": model_id})
-                if 200 <= resp.status < 300 or resp.status == 404:
-                    delete_confirmed = True
-                else:
+                resp, delete_confirmed = await _send_delete(self.store, model_id, functools.partial(
+                    self.engine_call, engine, "POST", "/api/v1/delete_model", {"model_id": model_id}))
+                if not delete_confirmed and resp.status == 404:
+                    logger.warning("Engine %s answered 404 to the delete of %s while a create for it was pending "
+                                   "when the delete was sent or is now; it will be retried", engine.name, model_id)
+                elif not delete_confirmed:
                     logger.error("Engine %s answered %d to the delete of %s; it will be retried: %s",
                                  engine.name, resp.status, model_id, resp.body[:500])
             except asyncio.CancelledError:
