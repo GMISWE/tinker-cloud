@@ -9,6 +9,17 @@ backends. Context for contributors, human or AI, and the things reviews most oft
   `converter.py`, `config.py`); shared code under `training/backends/common/` names no backend.
 - **A new backend** implements `TrainingBackend` (`training/backends/base.py`) and registers in `BackendFactory`.
 
+## Trust boundary
+
+- **Which model ids a client names.** The engine's HTTP API listens on a unix socket only (`bind_unix_socket`
+  in `training/gateway/sockets.py`, in both entry points), so only a process that can open that socket calls it
+  without the gateway. Backend processes (vLLM, Ray) listen on TCP, admitted to the pods that carry the same
+  `tinkercloud.trust-domain` label (`scripts/lib/cluster.sh`). The gateway mints the id of each `create_model`
+  it accepts and drops an SDK's `X-Model-Id` header (`training/gateway/decide.py`, `REQUEST_DROP` in
+  `training/gateway/forward.py`): two such creates share an id only through a process that opens the engine's
+  socket. A create-via-load id (`_create_via_load` in `training/gateway/decide.py`) and every `model_id` in a
+  request body are the client's to name.
+
 ## The SDK's contract
 
 - **A shape the SDK reads is checked where the backend's result enters the server:** `validate_result` in
