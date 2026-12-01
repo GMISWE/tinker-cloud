@@ -9,10 +9,12 @@ import asyncio
 import logging
 import os
 import re
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import ray
 from ray.exceptions import RayError
@@ -168,6 +170,14 @@ def _distinct_placement_groups(pgs: Optional[Dict[str, Any]]) -> List[Any]:
         if pg is not None and all(pg is not d for d in distinct):
             distinct.append(pg)
     return distinct
+
+
+def _release_logged(failure: str, release: Callable[[Any], None], resource: Any) -> None:
+    """release(resource); a RayError from it is logged as `failure` and not raised."""
+    try:
+        release(resource)
+    except RayError:
+        logger.warning("teardown: %s", failure, exc_info=True)
 
 
 @dataclass
@@ -733,27 +743,25 @@ class MilesBackend(TrainingBackend[MilesHandle]):
 
     @staticmethod
     def _teardown_partial(cleanup: Dict[str, Any]) -> None:
-        """Best-effort release of partially-booted resources (create_model
-        failure path). PG removal also reaps actors placed in them."""
+        """Release what a failed create_model had booted: the train actors, the rollout manager, the
+        controller, then the placement groups (their removal also reaps actors placed in them). A release
+        that Ray refuses is logged and the rest still runs; any other error propagates after every
+        release was tried, as in _tear_down_group."""
         train_group = cleanup.get("train_group")
+        kill = partial(ray.kill, no_restart=True)
+        steps: List[Tuple[str, Callable[[Any], None], Any]] = []
         if train_group is not None:
             for actor in getattr(train_group, "_actor_handles", None) or []:
-                try:
-                    ray.kill(actor, no_restart=True)
-                except Exception:  # noqa: BLE001  (#189)
-                    logger.warning("teardown: train actor %r not killed", actor, exc_info=True)
+                steps.append((f"train actor {actor!r} not killed", kill, actor))
         for key in ("rollout_manager", "controller"):
             actor = cleanup.get(key)
             if actor is not None:
-                try:
-                    ray.kill(actor, no_restart=True)
-                except Exception:  # noqa: BLE001  (#189)
-                    logger.warning("teardown: %s not killed", key, exc_info=True)
+                steps.append((f"{key} not killed", kill, actor))
         for pg_obj in _distinct_placement_groups(cleanup.get("pgs")):   # absent: create failed before the pgs
-            try:
-                ray.util.remove_placement_group(pg_obj)
-            except Exception:  # noqa: BLE001  (#189)
-                logger.warning("teardown: placement group %r not removed", pg_obj, exc_info=True)
+            steps.append((f"placement group {pg_obj!r} not removed", ray.util.remove_placement_group, pg_obj))
+        with ExitStack() as release_all:
+            for failure, release, resource in reversed(steps):   # an ExitStack runs its callbacks last in, first out
+                release_all.callback(_release_logged, failure, release, resource)
         if cleanup:
             logger.info("create_model failure teardown: released %s", sorted(cleanup))
 
