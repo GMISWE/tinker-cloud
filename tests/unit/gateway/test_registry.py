@@ -39,7 +39,7 @@ def test_register_list_heartbeat_unregister():
             assert (await c.delete("/engines/fake")).status_code == 204
             assert (await c.get("/engines")).json() == {"engines": []}
             assert (await c.delete("/engines/fake")).status_code == 404
-            assert (await c.get("/engines/fake")).status_code == 404
+            assert (await c.get("/engines/fake")).status_code == 405   # the path is unregister's, a DELETE
     run(main())
 
 
@@ -91,13 +91,15 @@ def test_a_registration_reaches_another_worker_on_its_refresh(tmp_path):
     assert [r.pid for r in dropped] == [7, 9] and b.only() is None
 
 
-def test_bad_registration_is_400():
+def test_bad_registration_is_422():
+    """A malformed row is refused by the request model (422) before it reaches the registry."""
     async def main():
         async with _engines(Registry()) as c:
-            assert (await c.post("/engines/register", content=b"nope")).status_code == 400
-            assert (await c.post("/engines/register", json={"name": "fake"})).status_code == 400
-            assert (await c.post("/engines/register", json={**ROW, "gpus": "0,1"})).status_code == 400
-            assert (await c.post("/engines/register", json={**ROW, "gpus": ["0"]})).status_code == 400
+            assert (await c.post("/engines/register", content=b"nope")).status_code == 422
+            assert (await c.post("/engines/register", json={"name": "fake"})).status_code == 422
+            assert (await c.post("/engines/register", json={**ROW, "gpus": "0,1"})).status_code == 422
+            assert (await c.post("/engines/register", json={**ROW, "gpus": ["0"]})).status_code == 422
+            assert (await c.post("/engines/register", json={**ROW, "base_model_sampling": "no"})).status_code == 422
             r = await c.post("/engines/register", json={**ROW, "gpus": None})   # not stated
             assert r.status_code == 200 and (await c.get("/engines")).json()["engines"][0]["gpus"] is None
             assert (await c.delete("/engines/fake")).status_code == 204
