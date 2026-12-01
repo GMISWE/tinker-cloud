@@ -71,12 +71,8 @@ def cross_entropy_loss(config, model_output, data, dp_group=None):
     return loss, {"sum_weighted_logprob": -loss.detach().item() / max(_dp_size(data), 1)}
 
 
-def importance_sampling_loss(config, model_output, data, dp_group=None):
-    """RL: -sum(adv * exp(logp - logp_old)) * dp_size (Tinker importance_sampling).
-
-    old_log_probs are the client-supplied sampling logprobs; per-token IS ratio,
-    no clipping (clipping is client policy, not server policy).
-    """
+def _rl_inputs(model_output, data):
+    """(logp, the client's sampling logprobs, advantages, response mask), padded [B, Rmax]."""
     log_prob = padded_logprobs(model_output, data)
     old_log_prob = data["old_log_probs"]
     advantages = data["advantages"]
@@ -87,21 +83,44 @@ def importance_sampling_loss(config, model_output, data, dp_group=None):
     mask = data["response_mask"]
     if mask.is_nested:
         mask = mask.to_padded_tensor(0)
-    mask = mask.to(log_prob.dtype)
+    return log_prob, old_log_prob, advantages, mask.to(log_prob.dtype)
 
-    ratio = torch.exp((log_prob - old_log_prob) * mask)
-    loss = -(advantages * ratio * mask).sum() * _dp_size(data)
 
+def _ppo_kl(log_prob, old_log_prob, mask):
     with torch.no_grad():
         denom = mask.sum().clamp(min=1)
-        ppo_kl = ((old_log_prob - log_prob) * mask).sum() / denom
-    return loss, {"ppo_kl": ppo_kl.detach().item()}
+        return (((old_log_prob - log_prob) * mask).sum() / denom).item()
+
+
+def importance_sampling_loss(config, model_output, data, dp_group=None):
+    """RL: -sum(adv * exp(logp - logp_old)) * dp_size (Tinker importance_sampling).
+
+    old_log_probs are the client-supplied sampling logprobs; per-token IS ratio,
+    no clipping (clipping is client policy, not server policy).
+    """
+    log_prob, old_log_prob, advantages, mask = _rl_inputs(model_output, data)
+    ratio = torch.exp((log_prob - old_log_prob) * mask)
+    loss = -(advantages * ratio * mask).sum() * _dp_size(data)
+    return loss, {"ppo_kl": _ppo_kl(log_prob, old_log_prob, mask)}
+
+
+def cispo_loss(config, model_output, data, dp_group=None):
+    """RL: -sum(sg(clip(exp(logp - logp_old), low, high)) * logp * adv) * dp_size (Tinker cispo).
+
+    The ratio carries no gradient; (low, high) are the call's clip thresholds, which
+    the backend puts in the batch as `cispo_clip`."""
+    log_prob, old_log_prob, advantages, mask = _rl_inputs(model_output, data)
+    low, high = data["cispo_clip"]
+    ratio = torch.exp((log_prob - old_log_prob) * mask).clamp(low, high).detach()
+    loss = -(advantages * ratio * log_prob * mask).sum() * _dp_size(data)
+    return loss, {"ppo_kl": _ppo_kl(log_prob, old_log_prob, mask)}
 
 
 LOSS_FNS = {
     "cross_entropy": cross_entropy_loss,
     "importance_sampling": importance_sampling_loss,
     "ppo": importance_sampling_loss,
+    "cispo": cispo_loss,
 }
 
 
