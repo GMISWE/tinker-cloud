@@ -34,8 +34,9 @@ def test_a_dead_worker_s_unanswered_create_does_not_hold_the_reap(tmp_path):
     store.close()
 
 
-def test_a_client_delete_answered_404_while_the_create_has_no_answer_keeps_the_record(tmp_path):
-    """A client delete that overtakes its create would drop the row on the engine's 404."""
+def test_a_client_delete_while_the_create_has_no_answer_is_refused_409_and_not_forwarded(tmp_path):
+    """Forwarded, the delete overtakes its create and the engine's 404 leaves the client believing the model
+    gone while the create then makes it; the SDK retries a 409."""
     async def main():
         h = Harness(str(tmp_path))
         try:
@@ -44,7 +45,9 @@ def test_a_client_delete_answered_404_while_the_create_has_no_answer_keeps_the_r
                 sid = await h.create_session()
                 h.engine.gone.add(MODEL)
                 h.store.add_model(sid, MODEL, 0, "fake/tiny", "fake")   # a create this process forwarded, no answer yet
-                assert (await h.post_json("/api/v1/delete_model", {"model_id": MODEL})).status_code == 404
+                refused = await h.post_json("/api/v1/delete_model", {"model_id": MODEL})
+                assert refused.status_code == 409 and "a create is in progress" in refused.json()["error"], refused.text
+                assert [q for q in h.engine.requests if q["path"] == "/api/v1/delete_model"] == []
                 assert h.store.session_of_model(MODEL) == sid
                 h.store.settle_model(MODEL, True)
                 assert (await h.post_json("/api/v1/delete_model", {"model_id": MODEL})).status_code == 404
@@ -54,7 +57,7 @@ def test_a_client_delete_answered_404_while_the_create_has_no_answer_keeps_the_r
     run(main())
 
 
-def test_a_client_delete_sent_while_the_create_had_no_answer_keeps_the_record_after_it_settles(tmp_path):
+def test_a_reap_delete_sent_while_the_create_had_no_answer_keeps_the_record_after_it_settles(tmp_path):
     """The create is answered between the engine's 404 and the gateway's reading of it: read only after
     the answer, the 404 drops the row of a model that is about to exist."""
     async def main():
@@ -66,7 +69,8 @@ def test_a_client_delete_sent_while_the_create_had_no_answer_keeps_the_record_af
                 h.engine.gone.add(MODEL)
                 h.store.add_model(sid, MODEL, 0, "fake/tiny", "fake")
                 h.engine.on_request = lambda _q: h.store.settle_model(MODEL, True)   # answered before the 404 arrives
-                assert (await h.post_json("/api/v1/delete_model", {"model_id": MODEL})).status_code == 404
+                await h.gateway.free_model(MODEL, "test")
+                assert [q for q in h.engine.requests if q["path"] == "/api/v1/delete_model"] != []
                 assert h.store.session_of_model(MODEL) == sid
         finally:
             await h.close()

@@ -171,6 +171,9 @@ class Gateway:
             decision = self.decider.decide(path, query, headers, body if isinstance(body, bytes) else None)
         if isinstance(decision, Reject):
             return _error(decision.status, decision.message, path)
+        if decision.drop_model is not None and self.store.create_pending(decision.drop_model):
+            # the engine may not have seen the id yet, so its 404 would not mean "gone"; the SDK retries a 409
+            return _error(409, f"Model {decision.drop_model}: a create is in progress", path)
         if decision.record is not None:
             r = decision.record
             self.store.add_model(r.session_id, r.model_id, r.model_seq_id, r.base_model, decision.engine.name)
