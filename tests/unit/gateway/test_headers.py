@@ -103,8 +103,8 @@ def test_an_engines_ephemeral_sampler_is_recorded_through_the_engines_face(tmp_p
                 r = await h.engines.post("/engines/fake/samplers", json={**doc, "model_id": "model_fake_ffffffffffffffff"})
                 assert r.status_code == 404   # a model no session owns
                 assert (await h.engines.post("/engines/ghost/samplers", json=doc)).status_code == 404
-                assert (await h.engines.post("/engines/fake/samplers", content=b"{}")).status_code == 400
-                assert (await h.engines.post("/engines/fake/samplers", json={**doc, "base_model": None})).status_code == 400
+                assert (await h.engines.post("/engines/fake/samplers", content=b"{}")).status_code == 422
+                assert (await h.engines.post("/engines/fake/samplers", json={**doc, "base_model": None})).status_code == 422
         finally:
             await h.close()
     run(main())

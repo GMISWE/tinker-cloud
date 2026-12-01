@@ -2,14 +2,14 @@
 
 The SDK face is a FastAPI app. It answers the session, sampler and health routes itself and
 forwards everything else: `Decider.decide` picks the engine and the headers (the decision),
-`forward.forward` moves the bytes. The engines face is plain ASGI and takes register,
-heartbeat, unregister and the samplers an engine mints. Both faces share one `Gateway`.
+`forward.forward` moves the bytes. The engines face is a second FastAPI app, with one pydantic
+request model per route, and takes register, heartbeat, unregister and the samplers an engine
+mints. Both faces share one `Gateway`.
 """
 import asyncio
 import contextlib
 import functools
 import logging
-import re
 import time
 import uuid
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
@@ -17,6 +17,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 import orjson
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, StrictBool, StrictInt
 from starlette.requests import ClientDisconnect
 
 from ..config import TrainingConfig
@@ -70,14 +71,9 @@ class _Everything:
 
 
 _EVERY_MODEL = _Everything()
-_ENGINE_PATH = re.compile(r"^/engines/([a-z0-9_]+)(/heartbeat|/samplers|/models/([^/]+))?$")
 
 ReadBody = Callable[[], Awaitable[bytes]]
 StreamBody = Callable[[], Any]
-
-
-class ClientDisconnected(Exception):
-    """The SDK went away before its request body was complete; nothing is forwarded or answered."""
 
 
 class Reply:
@@ -499,16 +495,23 @@ def _response(reply: Reply) -> Response:
 
 # ------------------------------------------------------------ the engines face
 
-async def _read_all(receive) -> bytes:
-    chunks: List[bytes] = []
-    while True:
-        message = await receive()
-        if message["type"] == "http.disconnect":
-            raise ClientDisconnected()
-        chunks.append(message.get("body", b""))
-        if not message.get("more_body", False):
-            break
-    return b"".join(chunks)
+class EngineRegistration(BaseModel):
+    """POST /engines/register: the row `RegisterClient` sends (engine/register.py)."""
+    name: str
+    backend: str
+    gpus: Optional[List[StrictInt]]   # None: the engine did not state them
+    socket: str
+    pid: int
+    base_model_sampling: StrictBool
+
+
+class SamplerCreated(BaseModel):
+    """POST /engines/<name>/samplers: an ephemeral sampler an engine minted (`RegisterClient.sampler_created`)."""
+    sampler_id: str
+    model_id: str
+    pinned_version: Optional[StrictInt]
+    model_path: Optional[str]
+    base_model: str   # a sampler without a base model is no sampler
 
 
 async def _send_reply(send, reply: Reply) -> None:
@@ -516,114 +519,75 @@ async def _send_reply(send, reply: Reply) -> None:
     await send({"type": "http.response.body", "body": reply.body})
 
 
-def engines_face(registry: Registry):
+def _engine_error(request: Request, status: int, message: str) -> Response:
+    return _response(_error(status, message, request.scope["path"]))
+
+
+def engines_face(registry: Registry) -> FastAPI:
     """register, heartbeat, unregister, list: what an engine needs from the registry alone."""
-    async def app(scope, receive, send) -> None:
-        method, path = scope["method"], scope["path"]
+    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+
+    @app.get("/engines")
+    async def list_engines():
+        now = time.time()
+        return {"engines": [r.as_dict(now) for r in registry.rows()]}
+
+    @app.post("/engines/register")
+    async def register(row: EngineRegistration, request: Request):
         try:
-            body = await _read_all(receive)
-        except ClientDisconnected:
-            return
-        if method == "GET" and path == "/engines":
-            now = time.time()
-            reply = _json_reply(200, {"engines": [r.as_dict(now) for r in registry.rows()]})
-        elif method == "POST" and path == "/engines/register":
-            reply = _register(registry, body, path)
-        else:
-            m = _ENGINE_PATH.match(path)
-            if m is None:
-                reply = _error(404, f"no such route: {method} {path}", path)
-            elif method == "POST" and m.group(2) == "/heartbeat":
-                reply = _json_reply(200, {}) if registry.heartbeat(m.group(1)) else _error(404, f"engine {m.group(1)!r} is not registered", path)
-            elif method == "DELETE" and not m.group(2):
-                reply = Reply(204, [], b"") if registry.unregister(m.group(1)) else _error(404, f"engine {m.group(1)!r} is not registered", path)
-            else:
-                reply = _error(404, f"no such route: {method} {path}", path)
-        await _send_reply(send, reply)
-    return app
+            registry.register(**row.model_dump())
+        except RegistryConflict as exc:
+            return _engine_error(request, 409, str(exc))
+        return {"state": "UP"}
 
+    @app.post("/engines/{name}/heartbeat")
+    async def heartbeat(name: str, request: Request):
+        if not registry.heartbeat(name):
+            return _engine_error(request, 404, f"engine {name!r} is not registered")
+        return {}
 
-def _store_route(path: str) -> bool:
-    """`/engines/<n>/samplers` and `/engines/<n>/models/<id>` write the gateway's store; the rest is the registry's."""
-    m = _ENGINE_PATH.match(path)
-    return m is not None and (m.group(2) == "/samplers" or m.group(3) is not None)
+    @app.delete("/engines/{name}")
+    async def unregister(name: str, request: Request):
+        if not registry.unregister(name):
+            return _engine_error(request, 404, f"engine {name!r} is not registered")
+        return Response(status_code=204)
 
-
-def store_face(gateway: Gateway):
-    """`samplers` (an engine's ephemeral sampler, recorded before its future completes) and `models/<id>`
-    (a create that failed: the row goes)."""
-    async def app(scope, receive, send) -> None:
-        method, path = scope["method"], scope["path"]
-        try:
-            body = await _read_all(receive)
-        except ClientDisconnected:
-            return
-        m = _ENGINE_PATH.match(path)
-        if m is not None and method == "POST" and m.group(2) == "/samplers":
-            reply = _sampler_created(gateway, m.group(1), body, path)
-        elif m is not None and method == "DELETE" and m.group(3) is not None:
-            reply = Reply(204, [], b"") if gateway.store.remove_model(m.group(3)) else _error(404, f"model {m.group(3)!r} is not recorded", path)
-        else:
-            reply = _error(404, f"no such route: {method} {path}", path)
-        await _send_reply(send, reply)
     return app
 
 
 def gateway_engines_face(registry: Registry, gateway: Gateway):
-    """The engines listener: store routes to the store face, everything else to the registration face."""
-    registration, store = engines_face(registry), store_face(gateway)
+    """The engines listener: the registration routes, and the two that write the gateway's store:
+    `samplers` (an engine's ephemeral sampler, recorded before its future completes) and
+    `models/<id>` (a create that failed: the row goes)."""
+    app = engines_face(registry)
 
-    async def app(scope, receive, send) -> None:
+    @app.post("/engines/{engine}/samplers")
+    async def sampler_created(engine: str, sampler: SamplerCreated, request: Request):
+        """The gateway records the sampler under its model's session so sampling requests can name it."""
+        if gateway.registry.get(engine) is None:
+            return _engine_error(request, 404, f"engine {engine!r} is not registered")
+        session_id = gateway.store.session_of_model(sampler.model_id)
+        if session_id is None:
+            return _engine_error(request, 404, f"model {sampler.model_id!r} is not recorded under any session")
+        row = gateway.store.add_sampler(sampler.sampler_id, session_id, sampler.model_id, sampler.base_model,
+                                        sampler.model_path, sampler.pinned_version)
+        gateway.samplers.put(row)
+        return {"session_id": session_id}
+
+    @app.delete("/engines/{engine}/models/{model_id}")
+    async def model_failed(engine: str, model_id: str, request: Request):
+        if not gateway.store.remove_model(model_id):
+            return _engine_error(request, 404, f"model {model_id!r} is not recorded")
+        return Response(status_code=204)
+
+    async def keyed(scope, receive, send) -> None:
         # an engine holds the same API key as its SDK clients; without it nobody registers,
         # unregisters or records anything here, whatever the socket's permissions
         if not gateway.decider.key_valid(scope["headers"]):
             await _send_reply(send, _error(401, "an engine request needs the API key", scope["path"]))
             return
-        await (store if _store_route(scope["path"]) else registration)(scope, receive, send)
-    return app
-
-
-def _register(registry: Registry, body: bytes, path: str) -> Reply:
-    try:
-        row = orjson.loads(body)
-        gpus = row["gpus"]
-        if gpus is not None and not (isinstance(gpus, list) and all(isinstance(g, int) for g in gpus)):
-            raise TypeError("gpus must be a list of ints or null")
-        base_model_sampling = row["base_model_sampling"]
-        if not isinstance(base_model_sampling, bool):
-            raise TypeError("base_model_sampling must be a bool")
-        registry.register(name=row["name"], backend=row["backend"], gpus=gpus,
-                          socket=row["socket"], pid=int(row["pid"]), base_model_sampling=base_model_sampling)
-    except (orjson.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
-        return _error(400, f"bad registration: {type(exc).__name__}: {exc}", path)
-    except RegistryConflict as exc:
-        return _error(409, str(exc), path)
-    return _json_reply(200, {"state": "UP"})
-
-
-def _sampler_created(gateway: Gateway, engine: str, body: bytes, path: str) -> Reply:
-    """An engine minted a sampler for one of its models (save_weights_for_sampler); the gateway
-    records it under the model's session so sampling requests can name it."""
-    if gateway.registry.get(engine) is None:
-        return _error(404, f"engine {engine!r} is not registered", path)
-    try:
-        doc = orjson.loads(body)
-        sampler_id, model_id, pinned = doc["sampler_id"], doc["model_id"], doc["pinned_version"]
-        model_path, base_model = doc["model_path"], doc["base_model"]
-        if not isinstance(sampler_id, str) or not isinstance(model_id, str) or not isinstance(base_model, str):
-            raise TypeError("sampler_id, model_id and base_model must be strings")   # a sampler without a base model is no sampler
-        if pinned is not None and not isinstance(pinned, int):
-            raise TypeError("pinned_version must be an int or null")
-        if model_path is not None and not isinstance(model_path, str):
-            raise TypeError("model_path must be a str or null")
-    except (orjson.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
-        return _error(400, f"bad sampler: {type(exc).__name__}: {exc}", path)
-    session_id = gateway.store.session_of_model(model_id)
-    if session_id is None:
-        return _error(404, f"model {model_id!r} is not recorded under any session", path)
-    sampler = gateway.store.add_sampler(sampler_id, session_id, model_id, base_model, model_path, pinned)
-    gateway.samplers.put(sampler)
-    return _json_reply(200, {"session_id": session_id})
+        await app(scope, receive, send)
+    return keyed
 
 
 # ------------------------------------------------------------ one app, two listeners
