@@ -447,7 +447,7 @@ class MilesBackend(TrainingBackend[MilesHandle]):
         except Exception as e:
             try:
                 await pool.scheduler.submit_barrier(_rollback)
-            except Exception:  # noqa: BLE001  (#189)
+            except (RayError, BackendError):   # BackendError: the pool closed before the rollback ran
                 logger.warning(
                     "[%s] Pool join rollback failed for adapter %s",
                     request_id, adapter_name, exc_info=True,
