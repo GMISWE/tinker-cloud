@@ -1,0 +1,65 @@
+name: Bug report
+description: The server answers wrongly, fails, or does not do what its docs say.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        One problem per issue. If you would like to fix it yourself, say so here; a fix that needs a
+        behaviour decision (what should the API answer?) is settled on the issue first.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: The request, what the server answered (status code and body), and the error in the server log, if any.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+      description: What it should have answered instead, and what says so (the Tinker docs, the SDK, a docstring, a test).
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: How to reproduce
+      description: The smallest script or request that shows it. Most problems reproduce on the `fake` backend, with no GPU.
+      render: python
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: tinker-cloud commit
+      description: "`git rev-parse --short HEAD` in your checkout, or the deployed commit."
+      placeholder: a6c6046
+    validations:
+      required: true
+  - type: input
+    id: sdk-version
+    attributes:
+      label: tinker SDK version
+      description: "`pip show tinker`, and whether it is the PyPI package or `GMISWE/tinker_gmi`. Leave empty for raw HTTP."
+      placeholder: 0.38.0 from PyPI
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Backend
+      options:
+        - fake
+        - automodel
+        - megatron_bridge
+        - miles
+        - nemo_rl
+        - verl
+        - not specific to a backend
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Server log
+      description: The lines around the error. Remove API keys and signed URLs first.
+      render: text

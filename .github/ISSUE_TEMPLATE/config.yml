@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Questions
+    url: https://github.com/GMISWE/tinker-cloud/discussions
+    about: Ask how to run, deploy or use the server in Discussions. Issues are for bugs and feature requests.
+  - name: Roadmap, and where help is welcome
+    url: https://github.com/GMISWE/tinker-cloud/issues/161
+    about: What the maintainers are building, and which items are open to outside contributors.
