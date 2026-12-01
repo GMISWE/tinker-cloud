@@ -116,6 +116,7 @@ def test_a_failed_reap_is_durable_and_not_claimed_twice(tmp_path):
     session_id = first.create_session([], {}, "t", None)
     model_id = "model_fake_0123456789abcdef"
     first.add_model(session_id, model_id, 0, "fake/tiny", "fake")
+    first.settle_model(model_id, True)   # the engine accepted the create before the session expired
     claimed = [(session_id, [model_id])]
     assert first.claim_expired(-1) == claimed
     assert second.claim_expired(-1) == []
@@ -138,6 +139,7 @@ def test_a_claim_its_worker_never_settled_is_taken_again_once_stale(tmp_path):
     session_id = killed.create_session([], {}, "t", None)
     model_id = "model_fake_0123456789abcdef"
     killed.add_model(session_id, model_id, 0, "fake/tiny", "fake")
+    killed.settle_model(model_id, True)   # the engine accepted the create before the session expired
     claimed = [(session_id, [model_id])]
     assert killed.claim_expired(-1) == claimed
     killed.close()   # no remove_model, no retry_reap: the worker is gone
@@ -159,6 +161,7 @@ def test_a_late_failure_releases_only_its_own_claim(tmp_path):
     session_id = a.create_session([], {}, "t", None)
     model_id = "model_fake_0123456789abcdef"
     a.add_model(session_id, model_id, 0, "fake/tiny", "fake")
+    a.settle_model(model_id, True)   # the engine accepted the create before the session expired
     claimed = [(session_id, [model_id])]
     assert a.claim_expired(-1) == claimed
     assert b.claim_expired(-1, lease_s=0) == claimed   # A's delete is still running when the lease runs out

@@ -1,0 +1,96 @@
+"""A reap waits while a running worker's create request for the model has no answer: the engine has
+not seen the id yet, and its 404 to the reap's delete would read as "gone" while the create is still
+on its way. A dead worker's request holds nothing."""
+import logging
+
+from training.gateway.sessions import SessionStore
+
+from .support import Harness, run, serve_uds
+from .test_model_requests import MODEL, _send, _worker
+
+
+def test_a_model_whose_create_has_no_answer_is_not_claimed_until_it_has(tmp_path):
+    """Claimed at once, the reap's delete overtakes the create, gets 404, drops the row, and the create
+    then makes a model nothing frees."""
+    store = SessionStore(tmp_path / "sessions.db")
+    sid = store.create_session([], {}, "t", None)
+    store.add_model(sid, MODEL, 0, "fake/tiny", "fake")   # this process forwarded the create; no answer yet
+    assert store.claim_expired(-1) == []
+    assert store.claim_expired(-1, lease_s=0) == []        # no lease ends the wait
+    store.settle_model(MODEL, True)
+    assert store.claim_expired(-1) == [(sid, [MODEL])]
+    store.close()
+
+
+def test_a_dead_worker_s_unanswered_create_does_not_hold_the_reap(tmp_path):
+    """A liveness check that counts every pending row, the dead worker's too, never reaps this model."""
+    path = tmp_path / "sessions.db"
+    store = SessionStore(path)
+    sid = store.create_session([], {}, "t", None)
+    dead = _worker(path, sid)
+    _send(dead, "exit")
+    assert dead.wait(timeout=30) == 0
+    assert store.claim_expired(-1) == [(sid, [MODEL])]
+    store.close()
+
+
+def test_a_client_delete_answered_404_while_the_create_has_no_answer_keeps_the_record(tmp_path):
+    """A client delete that overtakes its create would drop the row on the engine's 404."""
+    async def main():
+        h = Harness(str(tmp_path))
+        try:
+            async with serve_uds(h.engine, h.engine_socket):
+                await h.register()
+                sid = await h.create_session()
+                h.engine.gone.add(MODEL)
+                h.store.add_model(sid, MODEL, 0, "fake/tiny", "fake")   # a create this process forwarded, no answer yet
+                assert (await h.post_json("/api/v1/delete_model", {"model_id": MODEL})).status_code == 404
+                assert h.store.session_of_model(MODEL) == sid
+                h.store.settle_model(MODEL, True)
+                assert (await h.post_json("/api/v1/delete_model", {"model_id": MODEL})).status_code == 404
+                assert h.store.session_of_model(MODEL) is None
+        finally:
+            await h.close()
+    run(main())
+
+
+def test_a_client_delete_sent_while_the_create_had_no_answer_keeps_the_record_after_it_settles(tmp_path):
+    """The create is answered between the engine's 404 and the gateway's reading of it: read only after
+    the answer, the 404 drops the row of a model that is about to exist."""
+    async def main():
+        h = Harness(str(tmp_path))
+        try:
+            async with serve_uds(h.engine, h.engine_socket):
+                await h.register()
+                sid = await h.create_session()
+                h.engine.gone.add(MODEL)
+                h.store.add_model(sid, MODEL, 0, "fake/tiny", "fake")
+                h.engine.on_request = lambda _q: h.store.settle_model(MODEL, True)   # answered before the 404 arrives
+                assert (await h.post_json("/api/v1/delete_model", {"model_id": MODEL})).status_code == 404
+                assert h.store.session_of_model(MODEL) == sid
+        finally:
+            await h.close()
+    run(main())
+
+
+def test_a_model_recorded_after_its_session_was_reaped_is_reaped(tmp_path):
+    """decide saw the session, another worker's claim deleted it, then add_model wrote the row: with no
+    session the row is never reaped."""
+    store = SessionStore(tmp_path / "sessions.db")
+    sid = store.create_session([], {}, "t", None)
+    assert store.claim_expired(-1) == []                   # the session goes, with no model yet
+    store.add_model(sid, MODEL, 0, "fake/tiny", "fake")   # the late write
+    store.settle_model(MODEL, True)
+    assert store.claim_expired(3600) == [(sid, [MODEL])]   # no session is expired now; the row is still reaped
+    store.close()
+
+
+def test_a_reap_that_waits_on_a_create_says_so(tmp_path, caplog):
+    """A hung forward logs nothing else: no deadline ends it."""
+    store = SessionStore(tmp_path / "sessions.db")
+    sid = store.create_session([], {}, "t", None)
+    store.add_model(sid, MODEL, 0, "fake/tiny", "fake")
+    with caplog.at_level(logging.WARNING, logger="training.gateway.sessions"):
+        store.claim_expired(-1)
+    assert any(MODEL in r.getMessage() and "waits" in r.getMessage() for r in caplog.records)
+    store.close()
