@@ -9,7 +9,7 @@ Handles:
 All model lifecycle operations delegate to the TrainingBackend instance.
 """
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 from ..backends.base import BackendHandle, TrainingBackend
@@ -42,7 +42,9 @@ class ModelService:
         self.store = store
         self.sample_futures = sample_futures
         self._deleting: Set[str] = set()   # model ids whose backend delete is running
-        self._creating: Set[str] = set()   # model ids whose create task is queued or running (submit_create)
+        # model id -> when this engine accepted its create (ISO 8601, UTC), while the create task is queued or
+        # running (submit_create); the model's creation time is this, not the create's end
+        self._creating: Dict[str, str] = {}
 
     def require_optimizer(self, optimizer_config: OptimizerConfig) -> None:
         """Raises ValueError (a 400) naming the backend when it does not serve
@@ -69,19 +71,23 @@ class ModelService:
 
         The mark goes on after the submit, so a submit that raises leaves none, and a resend that
         `create_task` answers with an earlier request adds none (that request's task owns its own).
-        It still precedes the task's first step: this method does not await."""
+        It still precedes the task's first step: this method does not await. The mark carries the time
+        of this call, which create_model records as the model's creation time: a create can wait for
+        GPUs and take minutes, and the time it was accepted is what the gateway compares."""
+        accepted_at = datetime.now(timezone.utc).isoformat()
+
         async def creating() -> Dict[str, Any]:
             try:
                 return await task_func()
             finally:
-                self._creating.discard(model_id)
+                del self._creating[model_id]
 
         owner = task_manager.create_task(
             request_id=request_id, operation=operation, model_id=model_id,
             payload=payload, task_func=creating, seq_id=seq_id,
         )
         if owner == request_id:
-            self._creating.add(model_id)
+            self._creating[model_id] = accepted_at
         return owner
 
     async def create_model(
@@ -100,7 +106,8 @@ class ModelService:
         Create a new training model via the backend abstraction.
 
         `optimizer_config` passed `require_optimizer`; its record form is
-        stored with the model.
+        stored with the model. Runs inside the task `submit_create` queued for
+        `model_id`: the model's creation time is that submit's.
 
         Returns:
             Dict with model_id, base_model, lora_config, status
@@ -170,7 +177,7 @@ class ModelService:
                 "base_model": base_model,
                 "lora_config": lora_config,
                 "optimizer_config": optimizer_record,
-                "created_at": datetime.now().isoformat(),
+                "created_at": self._creating[model_id],   # create_model runs only inside submit_create's task
             }
             training_clients[model_id] = client_info
             if endpoint is not None:

@@ -60,6 +60,10 @@ logger = logging.getLogger(__name__)
 HEALTH_TIMEOUT_S = 1.5   # the 503 for an engine that hangs lands inside the 2 s the face promises
 
 
+class EngineUnhealthy(Exception):
+    """The engine did not answer its /health with 200 in time; the message names the engine and why."""
+
+
 class _Everything:
     def __contains__(self, _item: object) -> bool:
         return True
@@ -137,10 +141,11 @@ class Gateway:
         self._tasks.append(asyncio.create_task(self._refresh_forever(), name="registry-refresh"))
         cfg = self.config
         if cfg.session_timeout_s >= 0:
-            # every model of a claimed session is freed: the claim already took its rows, so "live" is everything
+            # every claimed model is freed: the claim already took its rows, so "live" is everything; after
+            # each tick the engine's models no row names are queued, for a later tick to claim
             self._tasks.append(asyncio.create_task(self.reaper.run_forever(
-                cfg.session_reap_interval_s, lambda: self.store.claim_expired(cfg.session_timeout_s), lambda: _EVERY_MODEL),
-                name="session-reaper"))
+                cfg.session_reap_interval_s, lambda: self.store.claim_expired(cfg.session_timeout_s), lambda: _EVERY_MODEL,
+                self.queue_orphans), name="session-reaper"))
             logger.info("Session reaper enabled: timeout=%ss interval=%ss", cfg.session_timeout_s, cfg.session_reap_interval_s)
 
     async def stop(self) -> None:
@@ -248,9 +253,38 @@ class Gateway:
         else:
             self.store.retry_reap(model_id)
 
+    async def _engine_health(self, engine: EngineRow) -> HealthResponse:
+        """The engine's /health with the gateway's key, its body checked once here; EngineUnhealthy when it
+        does not answer 200 within HEALTH_TIMEOUT_S."""
+        try:
+            resp = await asyncio.wait_for(self.engine_call(engine, "GET", "/health", None), HEALTH_TIMEOUT_S)
+        except (EngineUnreachable, asyncio.TimeoutError) as exc:
+            raise EngineUnhealthy(f"engine {engine.name} unreachable: {exc}") from exc
+        if resp.status != 200:
+            raise EngineUnhealthy(f"engine {engine.name} answered {resp.status} to /health")
+        return HealthResponse.model_validate(orjson.loads(resp.body))
+
+    async def queue_orphans(self) -> None:
+        """Queue for deletion the engine's models that no row names (SessionStore.queue_orphans). The
+        engine's list is read before the store's rows: a model created after the read is not in it."""
+        engine = self.registry.only()   # the registry admits one engine
+        if engine is None:
+            return
+        try:
+            created_at = (await self._engine_health(engine)).model_created_at
+        except EngineUnhealthy as exc:
+            logger.warning("%s; its models are checked for a row on the next pass", exc)
+            return
+        if created_at is None:
+            raise RuntimeError(f"engine {engine.name} sent no model_created_at to the gateway's key")
+        orphans = self.store.queue_orphans(engine.name, created_at)
+        if orphans:
+            logger.warning("Engine %s holds %d model(s) no gateway row names; queued for deletion: %s",
+                           engine.name, len(orphans), ", ".join(orphans))
+
     async def health(self, path: str, show_models: bool) -> Reply:
         """The engine's own health, with the engines the gateway knows; 503 while none answers.
-        Live model ids go only to a caller holding the key (`show_models`)."""
+        Live model ids and their creation times go only to a caller holding the key (`show_models`)."""
         engine = self.registry.only()
         if engine is None:
             self.registry.refresh()
@@ -258,15 +292,13 @@ class Gateway:
         if engine is None:
             return _error(503, "no engine registered", path)
         try:
-            resp = await asyncio.wait_for(self.engine_call(engine, "GET", "/health", None), HEALTH_TIMEOUT_S)
-        except (EngineUnreachable, asyncio.TimeoutError) as exc:
-            return _error(503, f"engine {engine.name} unreachable: {exc}", path)
-        if resp.status != 200:
-            return _error(503, f"engine {engine.name} answered {resp.status} to /health", path)
-        health = HealthResponse.model_validate(orjson.loads(resp.body))   # the engine's body, checked once here
+            health = await self._engine_health(engine)
+        except EngineUnhealthy as exc:
+            return _error(503, str(exc), path)
         health.engines = [{"name": engine.name, "state": "UP"}]
         if not show_models:
             health.model_ids = None
+            health.model_created_at = None
         return _json_reply(200, health.model_dump())
 
 

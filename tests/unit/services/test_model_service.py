@@ -2,6 +2,7 @@
 and a delete that arrives while the create runs is refused, not answered as an unknown model."""
 import asyncio
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -29,7 +30,8 @@ class _Unreadable(MetadataStorage):
     load_training_run = list_training_runs = load_checkpoint = list_checkpoints = _refuse
 
 
-def _create(service, metadata_storage, clients, runs):
+def _create_model(service, metadata_storage, clients, runs):
+    """create_model for model \"m\": the body of the task submit_create queues."""
     return service.create_model(
         model_id="m", request_id="r", base_model="fake/tiny", lora_config=None, parallelism_config=None,
         metadata_storage=metadata_storage, training_clients=clients, training_runs_metadata=runs,
@@ -52,6 +54,13 @@ def _scheduling(tasks):
         tasks.append(asyncio.create_task(task_func()))
         return request_id
     return create_task
+
+
+async def _create(service, metadata_storage, clients, runs):
+    """A create of model "m" as a route makes it: create_model inside the task submit_create queues."""
+    tasks = []
+    _submit(service, _scheduling(tasks), lambda: _create_model(service, metadata_storage, clients, runs))
+    return await tasks[0]
 
 
 def _backend_serving(endpoints):
@@ -77,6 +86,31 @@ def test_a_create_that_works_registers_the_model(make_service, tmp_path):
     asyncio.run(_create(service, storage, clients, runs))
     assert set(clients) == {"m"} and set(runs) == {"m"} and set(service.backend._models) == {"m"}
     assert storage.load_training_run("m") is not None
+
+
+def test_the_creation_time_is_utc_and_taken_when_accepted(make_service, tmp_path, monkeypatch):
+    """The gateway compares this time with its store's birth, in UTC: stamped when the create ends, a
+    create that a lost store forwarded and that ends after the new store's birth reads as the new
+    store's orphan and is deleted; a naive local time cannot be compared at all."""
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    (gate / "m.hold").touch()
+    monkeypatch.setenv("FAKE_BACKEND_GATE", str(gate))
+    service, clients, runs = make_service(), {}, {}
+    storage = MetadataStorage(tmp_path / "meta")
+
+    async def scenario():
+        tasks = []
+        _submit(service, _scheduling(tasks), lambda: _create_model(service, storage, clients, runs))
+        submitted = datetime.now(timezone.utc)
+        await asyncio.sleep(0.1)   # inside the backend's create, held
+        (gate / "m.hold").unlink()
+        await tasks[0]
+        return submitted
+
+    submitted = asyncio.run(scenario())
+    created = datetime.fromisoformat(clients["m"]["created_at"])
+    assert created.utcoffset() == timedelta(0) and created <= submitted
 
 
 def test_metadata_that_cannot_be_saved_releases_the_backend_model(make_service, tmp_path, monkeypatch):
@@ -128,7 +162,7 @@ def test_a_delete_while_the_create_runs_is_refused_and_the_model_is_freed_after(
 
     async def scenario():
         tasks = []
-        _submit(service, _scheduling(tasks), lambda: _create(service, storage, clients, runs))
+        _submit(service, _scheduling(tasks), lambda: _create_model(service, storage, clients, runs))
         creating, = tasks
         with pytest.raises(CreateInProgress):   # the create has not taken its first step
             await service.delete_model("m", clients, storage)
@@ -153,7 +187,7 @@ def test_a_create_that_failed_is_an_unknown_model_to_delete(make_service, tmp_pa
     storage = MetadataStorage(tmp_path / "meta")
     queued = []
     _submit(service, lambda *, request_id, task_func, **_: queued.append(task_func) or request_id,
-            lambda: _create(service, storage, clients, runs))
+            lambda: _create_model(service, storage, clients, runs))
     with pytest.raises(BackendError, match="failed by"):
         asyncio.run(queued[0]())
     with pytest.raises(KeyError):
@@ -195,7 +229,7 @@ def test_a_delete_after_the_create_but_before_the_task_ends_is_refused(make_serv
         created, loaded = asyncio.Event(), asyncio.Event()
 
         async def create_then_load():
-            await _create(service, storage, clients, runs)
+            await _create_model(service, storage, clients, runs)
             created.set()
             await loaded.wait()   # stands in for the load into the new model
 
