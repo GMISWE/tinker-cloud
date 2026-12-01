@@ -49,7 +49,7 @@ EXPECTED = {
 
 
 def rows_for(values, arms=None):
-    arms = arms or [a for a, _ in default_arms(8)]
+    arms = [a for a, _ in default_arms(8)] if arms is None else arms
     orders = dict(default_arms(8))
     return [
         {"arm": a, "order": orders.get(a, list(range(8))), "grad_norm": v}

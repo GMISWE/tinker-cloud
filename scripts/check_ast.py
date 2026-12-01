@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Two rules ruff does not have, decided on the syntax tree. scripts/check_tree.sh runs this.
+"""Three rules ruff does not have, decided on the syntax tree. scripts/check_tree.sh runs this.
 
     scripts/check_ast.py FILE...    one line per finding, in ruff's concise form; exit 1 if any,
                                     2 on an error of this script (a file it cannot read or parse)
@@ -11,8 +11,11 @@ TREE001  a `mark.xfail` without `raises=`: any error then passes as the expected
 TREE002  an import guard: a `try` with an import statement in its body (the bodies of nested
          functions and classes apart) and a handler for ImportError that does not end in `raise`,
          or the same import under `suppress(ImportError)`. Reported on the `except` or `with` line.
+TREE003  `x or <filled>`, where `x` is a parameter of the function that defaults to None and <filled>
+         is a non-empty literal, a non-zero number or a comprehension: an explicit empty or zero `x`
+         (`{}`, `[]`, `""`, `0`) silently becomes the default. Write `<filled> if x is None else x`.
 
-A `# noqa` that names one of the two on a line that does not break it is a finding as well
+A `# noqa` that names one of these on a line that does not break it is a finding as well
 (`unused-noqa`): ruff's RUF100 does not look at a code ruff does not own.
 """
 import ast
@@ -26,9 +29,12 @@ import traceback
 RULES = {
     "TREE001": "`xfail` mark without `raises=`",
     "TREE002": "import guard: a handler for ImportError that does not end in `raise`",
+    "TREE003": "`param or <filled>` on a None-default parameter: an empty argument becomes the default",
 }
+FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 MISSING_MODULE = {"ImportError", "ModuleNotFoundError"}
-OWN_SCOPE = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+OWN_SCOPE = FUNCTIONS + (ast.ClassDef, ast.Lambda)
 # A comment that holds the word, in any case, names every rule code found anywhere in it. That is
 # looser than ruff reads a directive. The form a real violation must carry is strict and lives in
 # check_tree.sh, beside the issue number it checks.
@@ -42,19 +48,43 @@ def last_names(expr):
     return {i.id if isinstance(i, ast.Name) else i.attr for i in items if isinstance(i, (ast.Name, ast.Attribute))}
 
 
-def holds_import(statements):
+def own_nodes(statements):
+    """The nodes of a body, the bodies of nested functions and classes apart."""
     pending = list(statements)
     while pending:
         node = pending.pop()
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            return True
+        yield node
         if not isinstance(node, OWN_SCOPE):
             pending.extend(ast.iter_child_nodes(node))
-    return False
+
+
+def holds_import(statements):
+    return any(isinstance(n, (ast.Import, ast.ImportFrom)) for n in own_nodes(statements))
+
+
+def none_default_params(fn):
+    """The names of a function's parameters whose default is the literal None."""
+    a = fn.args
+    positional = a.posonlyargs + a.args
+    pairs = list(zip(positional[len(positional) - len(a.defaults):], a.defaults)) + list(zip(a.kwonlyargs, a.kw_defaults))
+    return {p.arg for p, d in pairs if isinstance(d, ast.Constant) and d.value is None}
+
+
+def filled(expr):
+    """A literal that holds something (a non-empty container or string, a non-zero number), or a
+    comprehension: a value an empty or zero argument must not become."""
+    if isinstance(expr, COMPREHENSIONS):
+        return True
+    if isinstance(expr, ast.Dict):
+        return bool(expr.keys)
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return bool(expr.elts)
+    return (isinstance(expr, ast.Constant) and isinstance(expr.value, (str, bytes, int, float))
+            and not isinstance(expr.value, bool) and bool(expr.value))
 
 
 def violations(tree):
-    """(line, column, rule) for each violation of the two rules."""
+    """(line, column, rule) for each violation of the rules."""
     found = []
     with_raises = {
         id(n.func) for n in ast.walk(tree)
@@ -74,6 +104,11 @@ def violations(tree):
             calls = [item.context_expr for item in node.items if isinstance(item.context_expr, ast.Call)]
             if any(last_names(c.func) == {"suppress"} and any(last_names(a) & MISSING_MODULE for a in c.args) for c in calls):
                 found.append((node.lineno, node.col_offset + 1, "TREE002"))   # one statement, one violation
+        if isinstance(node, FUNCTIONS) and (params := none_default_params(node)):
+            for n in own_nodes(node.body):
+                if (isinstance(n, ast.BoolOp) and isinstance(n.op, ast.Or) and len(n.values) == 2
+                        and isinstance(n.values[0], ast.Name) and n.values[0].id in params and filled(n.values[1])):
+                    found.append((n.lineno, n.col_offset + 1, "TREE003"))
     return found
 
 
