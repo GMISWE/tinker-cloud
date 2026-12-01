@@ -9,13 +9,13 @@ from tinkercloud.training.config import AuthConfig
 from tinkercloud.training.core.runtime_state import TrainingRuntimeState
 from tinkercloud.training.routers import sampling
 from tinkercloud.training.storage.sample_futures import SampleFutureStore
+from tinkercloud.training.utils import helpers
 from tinkercloud.training.utils.auth import APIKeyAuth
-from tinkercloud.training.utils.helpers import set_engine_name
 
 
 @pytest.fixture
-def client():
-    set_engine_name("fake")
+def client(monkeypatch):
+    monkeypatch.setattr(helpers, "_ENGINE_NAME", "fake")
     app = FastAPI()
     app.include_router(sampling.router)
     app.state.auth = APIKeyAuth(AuthConfig(api_key="k"))
@@ -36,4 +36,4 @@ def test_a_prompt_with_no_tokens_is_a_400_and_registers_no_sample(client, prompt
     })
     assert response.status_code == 400
     assert "prompt" in response.json()["detail"]
-    assert sample_futures.get("anything") is None
+    assert sample_futures.register("r2", "asample", None, "s", 0) == "r2"
