@@ -5,7 +5,6 @@ training/backends/common	2	191
 training/backends/miles	6	189
 training/checkpoints	1	192
 training/core	3	192
-training/gateway	1	192
 training/routers	3	192
 training/storage	2	192
 tests/conformance	4	193

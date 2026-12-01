@@ -82,12 +82,14 @@ def supervise(config: TrainingConfig, sockets: List) -> int:
     for _ in range(config.gateway.workers):
         pid = os.fork()
         if pid == 0:
+            status = 1
             try:
                 serve(config, sockets)
-            except BaseException:   # the child never returns into the parent's loop: its status and traceback are what it leaves  # noqa: BLE001  (#192)
-                traceback.print_exc()
-                os._exit(1)
-            os._exit(0)
+                status = 0
+            finally:   # whatever serve does, the child leaves here and never returns into the parent's loop
+                if status:
+                    traceback.print_exc()   # inside finally this prints the exception that is leaving, if any
+                os._exit(status)
         children.append(pid)
 
     def relay(signum, _) -> None:
