@@ -11,7 +11,7 @@ build-backend = "setuptools.build_meta"
 name = "tinkercloud-training"
 version = "0.1.0"
 description = "TinkerCloud multi-backend post-training server"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 # No dependencies declared on purpose: install with --no-deps, the runtime
 # image already provides everything. This entry only creates the import path.
 
@@ -63,7 +63,7 @@ external = ["TREE"]
 include = ["training/backends"]
 # the vLLM endpoint plugin runs in the vLLM env (msgspec, vllm); its tests run in the image build
 exclude = ["training/backends/common/sampling/vllm_plugin"]
-pythonVersion = "3.10"
+pythonVersion = "3.12"
 typeCheckingMode = "basic"
 reportMissingImports = false
 reportMissingModuleSource = false
