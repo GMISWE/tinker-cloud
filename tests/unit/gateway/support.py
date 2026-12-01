@@ -41,6 +41,7 @@ class RecordingEngine:
     def __init__(self) -> None:
         self.requests: List[Dict[str, Any]] = []
         self.model_ids: List[str] = []
+        self.created_at: Dict[str, str] = {}   # what /health reports as model_created_at
         self.target: Dict[str, Any] = {"model_id": MODEL, "pinned_version": 3, "base_model": "fake/tiny"}
         self.gone: set = set()
         self.answers: Dict[str, int] = {}   # path -> status to answer with an error body, whatever the route
@@ -80,9 +81,11 @@ class RecordingEngine:
             await send({"type": "http.response.body", "body": b""})
         elif path in ("/health", "/api/v1/health"):
             # as the engine does: the ids only to the key, so a gateway call that loses its key sees null
-            model_ids = list(self.model_ids) if headers.get("x-api-key") == API_KEY else None
+            keyed = headers.get("x-api-key") == API_KEY
             await _json(send, 200, {"status": "healthy", "version": "t", "ray_initialized": False,
-                                    "active_training_clients": len(self.model_ids), "model_ids": model_ids, "futures_count": 0})
+                                    "active_training_clients": len(self.model_ids),
+                                    "model_ids": list(self.model_ids) if keyed else None,
+                                    "model_created_at": dict(self.created_at) if keyed else None, "futures_count": 0})
         elif path == "/api/v1/resolve_sampler_target":
             await _json(send, 200, self.target)
         elif path == "/api/v1/create_model":

@@ -18,7 +18,7 @@ def test_a_model_whose_create_has_no_answer_is_not_claimed_until_it_has(tmp_path
     assert store.claim_expired(-1) == []
     assert store.claim_expired(-1, lease_s=0) == []        # no lease ends the wait
     store.settle_model(MODEL, True)
-    assert store.claim_expired(-1) == [(sid, [MODEL])]
+    assert store.claim_expired(-1) == [(f"session {sid} expired", [MODEL])]
     store.close()
 
 
@@ -30,7 +30,7 @@ def test_a_dead_worker_s_unanswered_create_does_not_hold_the_reap(tmp_path):
     dead = _worker(path, sid)
     _send(dead, "exit")
     assert dead.wait(timeout=30) == 0
-    assert store.claim_expired(-1) == [(sid, [MODEL])]
+    assert store.claim_expired(-1) == [(f"session {sid} expired", [MODEL])]
     store.close()
 
 
@@ -104,7 +104,7 @@ def test_a_model_recorded_after_its_session_was_reaped_is_reaped(tmp_path):
     assert store.claim_expired(-1) == []                   # the session goes, with no model yet
     store.add_model(sid, MODEL, 0, "fake/tiny", "fake")   # the late write
     store.settle_model(MODEL, True)
-    assert store.claim_expired(3600) == [(sid, [MODEL])]   # no session is expired now; the row is still reaped
+    assert store.claim_expired(3600) == [(f"session {sid} expired", [MODEL])]   # no session is expired now; the row is still reaped
     store.close()
 
 
