@@ -23,7 +23,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install ruff==0.15.11 pyright==1.1.405
+      # pyyaml: scripts/lib/slurm.sh reads the Slurm cluster file with it (slurm_test.sh)
+      - run: pip install ruff==0.15.11 pyright==1.1.405 pyyaml==6.0.2
       - run: ruff check training/ tests/
       # Type check of the backend seam (pyproject [tool.pyright]); engine
       # packages are not installed here, so only our own types are checked.
@@ -33,6 +34,7 @@ jobs:
       # that script's own cases, on seeded trees; they read the output of the ruff pinned above
       - run: scripts/check_tree_test.sh
       - run: scripts/lib/cluster_wait_test.sh
+      - run: scripts/lib/slurm_test.sh
       # the runner ships shellcheck; `source=` directives resolve from the repo root
       - run: shellcheck -S warning $(git ls-files '*.sh')
 
