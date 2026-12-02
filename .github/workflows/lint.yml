@@ -43,7 +43,7 @@ jobs:
   tests:
     # The unit suite. `import training` pulls the
     # FastAPI app and Ray; the checkpoint interchange tests need CPU torch.
-    # tests/conformance needs the tinker SDK, which is not installable here.
+    # tests/conformance runs in its own job below: it needs the tinker SDK.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -57,3 +57,37 @@ jobs:
       # the tests import the tree as the `tinkercloud` package (as pod_pytest.sh aliases it)
       - run: mkdir -p /tmp/ns && ln -s "$PWD" /tmp/ns/tinkercloud
       - run: PYTHONPATH=/tmp/ns python -m pytest tests/unit -q -p no:cacheprovider --durations=10
+
+  conformance:
+    # The conformance suite against the lower bound of the declared SDK range (tests/conformance/SDK_MIN) and the
+    # newest upstream release. It starts a real server on the fake backend, with no GPU and no Ray.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        sdk: [lower-bound, newest]
+    env:
+      # the fake backend takes any GPU count; a runner without GPUs detects none
+      NUM_GPUS: "1"
+      # SDK 0.40 and later ship a tinker_public.proto that differs from the copy in training/proto. The C
+      # protobuf runtime refuses both in one process; the pure Python one takes them. The server needs neither.
+      PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION: python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      # server deps as in the tests job above; keep in step
+      - run: pip install pytest pytest-timeout uvicorn==0.38.0 fastapi==0.141.1 pydantic==2.12.3 httpx==0.27.2 aiohttp==3.14.3 safetensors numpy orjson ray torch huggingface_hub==1.9.2
+                 --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+      - name: install the SDK release under test
+        run: |
+          if [ "${{ matrix.sdk }}" = lower-bound ]; then
+            pip install "tinker==$(cat tests/conformance/SDK_MIN)"
+          else
+            pip install tinker
+          fi
+          python -c "import tinker; print('tinker', tinker.__version__)"
+      - run: mkdir -p /tmp/ns && ln -s "$PWD" /tmp/ns/tinkercloud
+      - run: PYTHONPATH=/tmp/ns python -m pytest tests/conformance -q -p no:cacheprovider --durations=10
