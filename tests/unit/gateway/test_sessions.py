@@ -114,15 +114,15 @@ def test_many_workers_open_one_new_store_file_at_once(tmp_path):
     import threading
     from concurrent.futures import ThreadPoolExecutor
     path = tmp_path / "sessions.db"
-    go = threading.Barrier(8)
+    workers = 8
+    go = threading.Barrier(workers, timeout=30)   # a pool smaller than this times out, and the assert below reports it
 
     def open_store():
         go.wait()
         SessionStore(path).close()
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        opened = [pool.submit(open_store) for _ in range(8)]
-        for one in opened:
-            one.result()   # re-raises the failure under test in this thread
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        opened = [pool.submit(open_store) for _ in range(workers)]
+    assert [one.exception() for one in opened] == [None] * workers
     store = SessionStore(path)
     sid = store.create_session([], {}, "t", None)
     assert store.get_session(sid) is not None

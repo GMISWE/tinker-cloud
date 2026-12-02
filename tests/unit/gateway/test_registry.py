@@ -1,6 +1,7 @@
 """Register, heartbeat, unregister on the engines face; the SDK face answers 503 while no engine is registered;
 a registration is shared through the file with another worker's registry."""
 import asyncio
+import re
 import time
 
 import httpx
@@ -49,7 +50,7 @@ def test_second_engine_is_refused_and_a_new_pid_replaces_the_old_row():
     registry = Registry()
     registry.on_drop(dropped.append)
     registry.register(**ROW)
-    with pytest.raises(RegistryConflict, match="fake"):
+    with pytest.raises(RegistryConflict, match=re.escape("engine 'fake' is registered")):
         registry.register(**{**ROW, "name": "other"})
     row = registry.register(**{**ROW, "pid": 8})
     assert row.pid == 8 and [r.pid for r in dropped] == [7]
@@ -96,7 +97,7 @@ def test_bad_registration_is_422():
             assert (await c.post("/engines/register", json={"name": "fake"})).status_code == 422
             assert (await c.post("/engines/register", json={**ROW, "gpus": "0,1"})).status_code == 422
             assert (await c.post("/engines/register", json={**ROW, "gpus": ["0"]})).status_code == 422
-            assert (await c.post("/engines/register", json={**ROW, "base_model_sampling": "no"})).status_code == 422
+            assert (await c.post("/engines/register", json={**ROW, "base_model_sampling": "no"})).status_code == 422   # a lax bool would read "no" as False
             r = await c.post("/engines/register", json={**ROW, "gpus": None})   # not stated
             assert r.status_code == 200 and (await c.get("/engines")).json()["engines"][0]["gpus"] is None
             assert (await c.delete("/engines/fake")).status_code == 204

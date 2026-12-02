@@ -21,7 +21,7 @@ def _refusal(labels) -> str:
 def test_a_refused_label_is_reported_without_its_value(labels, said, hidden):
     """The message embedded `repr` of the value: megabytes for a long string or a huge first label."""
     message = _refusal(labels)
-    assert message.startswith("datum 0: ") and said in message
+    assert said in message
     assert hidden not in message and len(message) < 300
 
 

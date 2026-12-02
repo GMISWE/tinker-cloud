@@ -1,4 +1,6 @@
 """Automodel converter: per-request validation, coalescing, rank shards, row splits."""
+import re
+
 import pytest
 import torch
 
@@ -71,7 +73,7 @@ def test_rl_inputs_are_read():
     (ce_chunked([1, 2], [2, 3], [1]), "cross_entropy", "weights has 1 entries for 2 tokens"),
 ])
 def test_invalid_datum_names_index_and_reason(datum, loss_fn, message):
-    with pytest.raises(ValueError, match="datum 1: .*" + message.replace("(", r"\(")):
+    with pytest.raises(ValueError, match="datum 1: .*" + re.escape(message)):
         convert_request([ce_chunked([1], [1], [1]) if loss_fn == "cross_entropy" else
                          rl_datum([1], [1], [0], [0]), datum], loss_fn)
 
