@@ -32,7 +32,7 @@ def test_the_server_prints_the_line_the_rotate_script_waits_for(tmp_path):
     port = _free_port()
     env = {**os.environ, "PYTHONPATH": str(REPO), "METADATA_DIR": str(tmp_path / "meta"),
            "TINKERCLOUD_CHECKPOINT_BASE": str(tmp_path / "ckpt"), "TINKER_API_KEY": "k", "SESSION_TIMEOUT_S": "-1",
-           "RAY_DISABLE_AUTO_INIT": "1", "NUM_GPUS": "1"}
+           "RAY_DISABLE_AUTO_INIT": "1"}
     log = tmp_path / "server.log"
     proc = subprocess.Popen([sys.executable, "-m", "training", "--backend", "fake", "--host", "127.0.0.1",
                              "--port", str(port)], cwd=str(REPO), env=env, stdout=open(log, "w"),
