@@ -106,7 +106,7 @@ done
 kx exec "$POD" -- bash -c "rm -rf '$REMOTE/app' && mkdir -p '$REMOTE/app' && tar -C '$REMOTE/app' -xzf '$REMOTE.tgz' && ln -sfn '$REMOTE/app' '$REMOTE/tinkercloud'"
 echo "==> $POD:$REMOTE/app (sha $SHA)"
 # the tests pick their own backend and Ray head; keep the pod's real backend env out
-# NUM_GPUS: passed through, so the conformance server boots on a pod without GPUs (NUM_GPUS=1)
+# NUM_GPUS: passed through for the GPU suites; the fake-backend suites (unit, conformance) need none
 # not retried: a non-zero exit here is pytest's verdict, not a dropped connection
 # SDK_PYTHONPATH: a candidate tinker SDK (src dir, plus its deps) to shadow the pod's installed one
 RC=0

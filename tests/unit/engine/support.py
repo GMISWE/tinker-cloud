@@ -20,7 +20,7 @@ SOURCE = "model_t_0123456789abcdef"
 def env(tmp: Path) -> dict:
     return {**os.environ, "PYTHONPATH": str(REPO), "METADATA_DIR": str(tmp / "meta"),
             "TINKERCLOUD_CHECKPOINT_BASE": str(tmp / "ckpt"), "TINKER_API_KEY": "k", "SESSION_TIMEOUT_S": "-1",
-            "RAY_DISABLE_AUTO_INIT": "1", "NUM_GPUS": "1",   # the fake backend takes any count; a runner without GPUs detects none
+            "RAY_DISABLE_AUTO_INIT": "1",
             "FAKE_BACKEND_TRACE": str(tmp / "trace.jsonl"), "FAKE_BACKEND_GATE": str(tmp / "gate")}
 
 

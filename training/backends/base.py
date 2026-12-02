@@ -84,6 +84,10 @@ class TrainingBackend(ABC, Generic[H]):
 
     # False for in-process backends (no Ray actors); the server then skips ray.init.
     needs_ray: bool = True
+    # False for a backend that runs no GPU work (the fake one): ModelService then detects no GPUs at create and
+    # passes num_gpus=0 (an explicit parallelism num_gpus still wins). Every real backend keeps True, and a create
+    # on a machine with no GPU source is refused for it.
+    needs_gpus: bool = True
     # The backend's declared env knobs (logged at startup); None: it has none.
     config: Optional[EnvConfig] = None
     # Loss names (core.loss_registry) this backend can train; TrainingService
