@@ -77,6 +77,47 @@ printf -- '- login\n' > "$T/list.yaml"
 out=$(load "$T/list.yaml"); rc=$?
 expect cluster-not-a-mapping "$([ $rc != 0 ] && [[ "$out" == *"not a mapping"* ]]; echo $?)" "rc=$rc $out"
 
+# catches: a missing or unreadable file, which ended the deploy in a Python traceback
+out=$(load "$T/absent.yaml"); rc=$?
+expect cluster-file-unreadable "$([ $rc != 0 ] && [[ "$out" == "ERROR: cannot read the cluster file: "*"absent.yaml"* ]] && [[ "$out" != *Traceback* ]]; echo $?)" "rc=$rc $out"
+
+# catches: a file that is not YAML, which ended the deploy in a Python traceback
+printf '"login: ssh\n' > "$T/bad.yaml"
+out=$(load "$T/bad.yaml"); rc=$?
+rc_bad=$rc; out_bad=$out
+# ... or nests deeper than Python's recursion limit, which PyYAML's composer raises as RecursionError; and the
+# duplicate check looping on a mapping that merges itself
+python3 -c "print('login: ' + '[' * 1000 + ']' * 1000)" > "$T/deep.yaml"; printf '&a {login: s, <<: *a}\n' > "$T/cycle.yaml"
+out=$(load "$T/deep.yaml"); rc=$?
+expect cluster-not-yaml "$([ $rc_bad != 0 ] && [[ "$out_bad" == "ERROR: $T/bad.yaml is not YAML"* ]] && [[ "$out_bad" != *Traceback* ]] \
+  && [ $rc != 0 ] && [[ "$out" == "ERROR: $T/deep.yaml nests too deep"* ]] && [[ "$out" != *Traceback* ]] \
+  && [[ "$(load "$T/cycle.yaml")" == "ERROR: $T/cycle.yaml needs data_dir"* ]]; echo $?)" \
+  "bad: rc=$rc_bad ${out_bad:0:100}; deep: rc=$rc ${out:0:100}"
+
+# catches: a key given twice, of which YAML keeps the last without a word
+f=$(cluster_file "login=ssh login2"); out=$(load "$f"); rc=$?
+rc_own=$rc; out_own=$out
+# ... in a mapping the file merges, which YAML flattens without a word
+f=$(cluster_file); printf '<<: {partition: gpu, partition: cpu}\n' >> "$f"; out_merged=$(load "$f"); rc_merged=$?
+# and not two keys that differ as written but compare equal in Python (1 == True), which are unknown keys instead
+f=$(cluster_file '1=a' 'true=b'); out_equal=$(load "$f")
+# and not an override in an anchored mapping that another merges, which construction flattens before reading it
+f=$(cluster_file); printf 'x: &b {<<: {partition: gpu}, partition: cpu}\n<<: *b\n' >> "$f"; out_anchor=$(load "$f")
+expect cluster-duplicate-key "$([ $rc_own != 0 ] && [[ "$out_own" == *"keys given twice ['login'] (lines [1, 5])"* ]] && [ $rc_merged != 0 ] \
+  && [[ "$out_merged" == *"keys given twice ['partition']"* ]] && [[ "$out_equal" == *"unknown keys"* ]] \
+  && [[ "$out_anchor" == *"unknown keys ['x']"* ]]; echo $?)" \
+  "own: rc=$rc_own $out_own; merged: rc=$rc_merged $out_merged; 1/true: $out_equal; anchored: $out_anchor"
+
+# catches: the duplicate check refusing a merge key, or counting a merged key the file then overrides
+f=$(cluster_file 'partition=cpu'); printf '<<: {partition: gpu, account: a1}\n' >> "$f"
+out=$(load "$f"); rc=$?
+expect cluster-merge-key "$([ $rc = 0 ] && grep -qx SLURM_PARTITION=cpu <<< "$out" && grep -qx SLURM_ACCOUNT=a1 <<< "$out"; echo $?)" "rc=$rc $out"
+
+# catches: a byte that is not UTF-8, which ended the deploy in a Python traceback (UnicodeDecodeError)
+printf 'login: ssh \xff\n' > "$T/bytes.yaml"
+out=$(load "$T/bytes.yaml"); rc=$?
+expect cluster-bad-bytes "$([ $rc != 0 ] && [[ "$out" == "ERROR: $T/bytes.yaml is not YAML"* ]] && [[ "$out" != *Traceback* ]]; echo $?)" "rc=$rc ${out:0:120}"
+
 # --- the batch script ----------------------------------------------------------------------------------------
 POD=tc-test GPUS=4 IMAGE=registry.example.com/team/image:tag
 TARGET_ENV=(PYTHONUNBUFFERED=1 "TINKERCLOUD_BACKEND=automodel")
