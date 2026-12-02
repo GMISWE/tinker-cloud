@@ -173,7 +173,7 @@ def test_the_error_does_not_echo_a_long_label_list_back_to_the_client():
     with pytest.raises(ValueError, match=r"datum 0: .* got 5000 value\(s\)") as caught:
         conv.forward_backward_to_backend([bad], CLASSIFICATION_CE, {"num_labels": 2})
     msg = str(caught.value)
-    assert "datum 0" in msg and "5000" in msg and len(msg) < 300   # the count says what was wrong; the values stay out
+    assert len(msg) < 300   # the values stay out of the message
 
 
 # --- generation methods not supported --------------------------------------

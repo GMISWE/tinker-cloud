@@ -4,6 +4,7 @@ op uses to take the engine; the op waits for admitted samples before sleeping; a
 import asyncio
 import importlib.util
 import logging
+import re
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -489,5 +490,5 @@ def test_learning_rate_rpc_failure_is_a_backend_error():
     class _Policy:
         worker_group = _WorkerGroup()
 
-    with pytest.raises(BackendError, match="could not set learning rate 0.5"):
+    with pytest.raises(BackendError, match=re.escape("could not set learning rate 0.5")):
         _set_learning_rate(_Policy(), 0.5)
