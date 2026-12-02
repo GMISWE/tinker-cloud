@@ -13,10 +13,11 @@
 
 LAUNCH_DIR=/tmp/tinkercloud-launch   # in the container; the launcher makes it, so it marks the launcher up
 
-# slurm_cluster_load <file>: reads the cluster file into SLURM_* variables; refuses an unknown key, a missing
-# or empty required key, a value that is not a one-line string, and a file that is not a mapping. A value YAML reads
-# as anything else is refused, not converted: unquoted, `1:00:00` is the integer 3600 (YAML 1.1 base 60),
-# which sbatch would read as 3600 minutes.
+# slurm_cluster_load <file>: reads the cluster file into SLURM_* variables; refuses a file it cannot read or that is
+# not YAML, a file that is not a mapping, a key given twice in a mapping (a merged one included), an unknown
+# key, a missing or empty required key, and a value that is not a one-line string. A value YAML reads as anything
+# else is refused, not converted: unquoted, `1:00:00` is the integer 3600 (YAML 1.1 base 60), which sbatch would
+# read as 3600 minutes.
 slurm_cluster_load() {
   local assignments
   assignments=$(python3 - "$1" <<'EOF'
@@ -34,8 +35,47 @@ KEYS = {  # key: (variable, required, meaning)
     "registry_credentials": ("SLURM_REGISTRY_CREDENTIALS", False, "a local enroot credentials file (netrc) for the image's registry; absent, the import reads the user's own enroot config on the node"),
 }
 path = sys.argv[1]
-with open(path) as f:
-    cluster = yaml.safe_load(f)
+
+
+def refuse_twice(node, seen):
+    """Exits when a mapping anywhere in the composed file, a mapping that `<<` merges included, gives a key twice,
+    which safe_load resolves silently to the last value. It reads the nodes as written, before construction merges
+    them: a merge's own precedence (a mapping's own key over a merged one, an earlier merge source over a later)
+    is no key given twice. Keys compare by tag and text, so `1` and `true` stay two keys. Each node is read once,
+    so a mapping that merges itself is read once."""
+    if id(node) in seen:
+        return
+    seen.add(id(node))
+    if isinstance(node, yaml.MappingNode):
+        written = [(key.tag, key.value if isinstance(key, yaml.ScalarNode) else repr(key.value)) for key, _ in node.value]
+        twice = sorted({text for tag, text in written if written.count((tag, text)) > 1})
+        if twice:
+            lines = sorted(key.start_mark.line + 1 for key, _ in node.value if key.value in twice)
+            sys.exit(f"ERROR: {path}: keys given twice {twice} (lines {lines})")
+        children = [child for pair in node.value for child in pair]
+    elif isinstance(node, yaml.SequenceNode):
+        children = node.value
+    else:
+        children = []
+    for child in children:
+        refuse_twice(child, seen)
+
+
+class Loader(yaml.SafeLoader):
+    def construct_document(self, node):
+        refuse_twice(node, set())
+        return super().construct_document(node)
+
+
+try:
+    with open(path, "rb") as f:  # bytes: PyYAML decodes them, and a bad byte is a YAMLError
+        cluster = yaml.load(f, Loader=Loader)
+except OSError as e:
+    sys.exit(f"ERROR: cannot read the cluster file: {e}")
+except yaml.YAMLError as e:
+    sys.exit(f"ERROR: {path} is not YAML: {e}")
+except RecursionError:  # PyYAML's composer recurses once per level of nesting
+    sys.exit(f"ERROR: {path} nests too deep to be a cluster file")
 if not isinstance(cluster, dict):
     sys.exit(f"ERROR: {path} is not a mapping of settings")
 unknown = sorted(set(cluster) - set(KEYS))
