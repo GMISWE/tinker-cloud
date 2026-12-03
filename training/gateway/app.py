@@ -242,19 +242,16 @@ class Gateway:
 
     async def free_model(self, model_id: str, reason: str) -> None:
         """Delete a model on its engine and acknowledge the reap; never raises (FreeFn's contract)."""
-        name = self.decider.model_engine_name(model_id)   # where every request carrying the id went (Decider.decide)
-        if name is not None:
-            engine = self.registry.get(name)
-            if engine is None or not engine.up:   # another worker may have seen the engine register again
-                try:
-                    self.registry.refresh()
-                except RegistryUnavailable as exc:
-                    logger.warning("Registry unreadable; model %s delete will be retried: %s", model_id, exc)
-                    self.store.retry_reap(model_id)
-                    return
+        try:   # both reads may re-read engines.db
+            name = self.decider.model_engine_name(model_id)   # where every request carrying the id went (Decider.decide)
+            engine = self.registry.get(name) if name is not None else None
+            if name is not None and (engine is None or not engine.up):
+                self.registry.refresh()   # another worker may have seen the engine register again
                 engine = self.registry.get(name)
-        else:
-            engine = None
+        except RegistryUnavailable as exc:
+            logger.warning("Registry unreadable; model %s delete will be retried: %s", model_id, exc)
+            self.store.retry_reap(model_id)
+            return
         logger.info("Freeing model %s (%s)", model_id, reason)
         delete_confirmed = False
         if engine is not None and not engine.up:

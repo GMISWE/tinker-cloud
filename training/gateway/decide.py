@@ -125,13 +125,13 @@ class Decider:
 
     def model_engine_name(self, model_id: str) -> Optional[str]:
         """The engine `model_id` lives on: the one its id names, or for a create-via-load id the one recorded
-        at submit, else in a one-engine deployment that engine (a model an earlier release dropped has no
-        record); None for neither."""
+        at submit; else, in a one-engine deployment, that engine (a model an earlier release made or dropped
+        has an id that names none and may have no record); None otherwise."""
         name = engine_name_of(model_id)
         if name is None and is_create_via_load_id(model_id):
             name = self._sessions.engine_of_model(model_id)
-            if name is None and one_engine(self._engines):
-                name = self._only_engine_name()
+        if name is None and one_engine(self._engines):
+            name = self._only_engine_name()
         return name
 
     def engine_of_model(self, model_id: str) -> Union[EngineRow, Reject]:
