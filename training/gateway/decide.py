@@ -14,7 +14,7 @@ from typing import AbstractSet, List, Optional, Tuple, Union
 from pydantic import ValidationError
 
 from ..models.requests import CreateModelRequest, LoadWeightsRequest
-from ..config import EnginesTable
+from ..config import EnginesTable, one_engine
 from ..utils.helpers import (BASE_MODEL_HEADER, BASE_MODEL_SAMPLING_UNSUPPORTED, MODEL_ID_HEADER, PINNED_VERSION_HEADER,
                              create_via_load_id, engine_name_of, is_create_via_load_id, mint_id)
 from . import routing
@@ -33,7 +33,8 @@ LOAD_WEIGHTS = "/api/v1/load_weights"
 SAMPLE_OPS = frozenset({"/api/v1/asample", "/api/v1/sample", "/api/v1/create_sampling_client"})
 RETRIEVE_FUTURES = "/api/v1/retrieve_futures"
 DROP_MODEL_OPS = frozenset({"/api/v1/delete_model", "/api/v1/unload_model"})
-# views over every engine's records: with two engines or more, one engine's answer would miss the others' records
+# views over every engine's records: with a table of two engines or more, one engine's answer would miss the others'
+# records, whether or not the others have registered
 CROSS_ENGINE_ROUTES = frozenset({"/api/v1/training_runs", "/api/v1/checkpoints",
                                  "/api/v1/billing/usage/checkpoints/current", "/api/v1/cleanup_futures"})
 _MODEL_ID_HEADER = MODEL_ID_HEADER.lower().encode()
@@ -124,18 +125,33 @@ class Decider:
 
     def model_engine_name(self, model_id: str) -> Optional[str]:
         """The engine `model_id` lives on: the one its id names, or for a create-via-load id the one recorded
-        at submit; None for neither."""
+        at submit, else in a one-engine deployment that engine (a model an earlier release dropped has no
+        record); None for neither."""
         name = engine_name_of(model_id)
         if name is None and is_create_via_load_id(model_id):
             name = self._sessions.engine_of_model(model_id)
+            if name is None and one_engine(self._engines):
+                name = self._only_engine_name()
         return name
 
     def engine_of_model(self, model_id: str) -> Union[EngineRow, Reject]:
         """The UP engine that holds `model_id`. A model on a DOWN engine is gone: 404."""
         name = self.model_engine_name(model_id)
         if name is None:
+            if one_engine(self._engines):   # the table is unset and no engine is registered
+                return Reject(503, "no engine registered")
             return Reject(404, f"model {model_id!r} names no engine and is not recorded")
         return self._model_engine(name, model_id)
+
+    def _only_engine_name(self) -> Optional[str]:
+        """The one engine's name: the table's entry, or with the table unset the one registered (registration
+        admits one name then); None while none is."""
+        if self._engines is not None:
+            return self._engines.entries[0].name
+        if not self._registry.rows():
+            self._registry.refresh()   # another worker may hold the registration
+        rows = self._registry.rows()
+        return rows[0].name if rows else None
 
     def _model_engine(self, name: str, id_: str) -> Union[EngineRow, Reject]:
         engine = self._registry.get(name)
@@ -195,9 +211,9 @@ class Decider:
                 and isinstance(doc.get("base_model"), str):
             engine = self.base_model_engine(doc["base_model"])
             return engine if isinstance(engine, Reject) else (engine, [])
-        if path in CROSS_ENGINE_ROUTES and len(self._registry.rows()) > 1:
-            return Reject(501, f"{path} is not served while two or more engines are registered: one engine's answer "
-                                f"would miss the others' records")
+        if path in CROSS_ENGINE_ROUTES and not one_engine(self._engines):
+            return Reject(501, f"{path} is not served while two or more engines are registered in the engines "
+                                f"table: one engine's answer would miss the others' records")
         engine = self._registry.first_up()
         if engine is None:
             return Reject(503, "no engine registered" if not self._registry.rows() else "no engine is up")

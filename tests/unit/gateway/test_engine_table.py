@@ -21,7 +21,7 @@ from training.gateway.registry import Registry, RegistryConflict, RegistryUnavai
 from training.gateway.sessions import SessionStore
 from training.models.responses import CAPABILITIES_VERSION, SERVER_FEATURES
 
-from .support import Harness, RecordingEngine, run, serve_uds
+from .support import ONE_ENGINE, Harness, RecordingEngine, run, serve_uds
 
 TABLE = EnginesTable(entries=[EngineEntry(name="a", backend="fake", base_models=["fake/a"]),
                               EngineEntry(name="b", backend="fake", base_models=["fake/b"])])
@@ -185,22 +185,33 @@ def test_capabilities_are_the_gateways_from_the_registrations_filtered_by_the_ta
     run(main())
 
 
-def test_the_views_over_every_engines_records_are_501_with_two_engines_and_forwarded_with_one(tmp_path):
-    """Catches a list answered by one engine alone: the SDK cannot tell it is missing the other's records."""
+def test_the_views_over_every_engines_records_are_501_with_a_table_of_two_and_forwarded_with_one(tmp_path):
+    """Catches a list answered by one engine alone: the SDK cannot tell it is missing the other's records. With
+    b DOWN, and with b not registered at all (a start, or a stop), a's answer would still miss b's."""
     async def main():
         t = Two(str(tmp_path))
         async with t.serving() as h:
-            for state in ("both up", "b down"):
+            for state in ("both up", "b down", "b not registered"):
+                if state == "b not registered":
+                    assert (await h.control.delete("/engines/b", params={"socket": t.sock["b"]})).status_code == 204
                 for method, path in CROSS:
                     r = await (h.get(path) if method == "GET" else h.post_json(path, {}))
                     assert r.status_code == 501 and "two or more engines" in r.json()["error"], (state, path, r.text)
-                t.down("b")
+                if state == "both up":
+                    t.down("b")
             assert t.a.requests == [] and t.b.requests == []
-            assert (await h.control.delete("/engines/b", params={"socket": t.sock["b"]})).status_code == 204
-            for method, path in CROSS:
-                r = await (h.get(path) if method == "GET" else h.post_json(path, {}))
-                assert r.status_code == 200, (path, r.text)
-            assert _paths(t.a) == [p for _, p in CROSS]
+        for engines in (ONE_ENGINE, None):
+            (tmp_path / f"one-{engines is None}").mkdir()
+            h = Harness(str(tmp_path / f"one-{engines is None}"), engines=engines)
+            try:
+                async with serve_uds(h.engine, h.engine_socket):
+                    assert (await h.register()).status_code == 200
+                    for method, path in CROSS:
+                        r = await (h.get(path) if method == "GET" else h.post_json(path, {}))
+                        assert r.status_code == 200, (engines, path, r.text)
+                    assert [q["path"] for q in h.engine.requests] == [p for _, p in CROSS]
+            finally:
+                await h.close()
     run(main())
 
 
@@ -575,4 +586,31 @@ def test_a_stopped_engines_runs_count_no_checkpoints_and_a_busy_registry_is_503(
             h.registry.refresh = busy
             r = await h.get("/api/v1/get_server_capabilities")
             assert r.status_code == 503 and "engine registry busy" in r.json()["error"], r.text
+    run(main())
+
+
+def test_an_unrecorded_create_via_load_id_goes_to_the_one_engine(tmp_path):
+    """Catches a one-engine upgrade answering 404 for the checkpoints of a model an earlier release reaped (no
+    record names its engine; before the upgrade they went to the only engine), and a 404 (final for the SDK)
+    in place of 503 while that engine has not registered yet."""
+    async def main():
+        path = {"tinker_path": "tinker://s0:train:3/weights/w"}
+        for engines in (ONE_ENGINE, None):
+            (tmp_path / f"one-{engines is None}").mkdir()
+            h = Harness(str(tmp_path / f"one-{engines is None}"), engines=engines)
+            try:
+                r = await h.post_json("/api/v1/weights_info", path)
+                assert r.status_code == 503 and r.json()["error"] == "no engine registered", (engines, r.text)
+                async with serve_uds(h.engine, h.engine_socket):
+                    assert (await h.register()).status_code == 200
+                    r = await h.post_json("/api/v1/weights_info", path)
+                    assert r.status_code == 200 and h.engine.requests[-1]["path"] == "/api/v1/weights_info", r.text
+            finally:
+                await h.close()
+        t = Two(str(tmp_path / "two"))
+        (tmp_path / "two").mkdir()
+        async with t.serving() as h:
+            r = await h.post_json("/api/v1/weights_info", path)
+            assert r.status_code == 404 and "s0:train:3" in r.json()["error"], r.text
+            assert t.a.requests == [] and t.b.requests == []
     run(main())
