@@ -1,7 +1,7 @@
-"""The gateway process: `python -m training.gateway [--host H] [--port P] [--engines-socket S] [--workers N] [--client aiohttp|httpx]`.
+"""The gateway process: `python -m training.gateway [--host H] [--port P] [--control-socket S] [--workers N] [--client aiohttp|httpx]`.
 
-One uvicorn server per worker on two shared listeners: the SDK's TCP port and the engines'
-unix socket. With N workers the parent binds the sockets, forks N children that each serve
+One uvicorn server per worker on two shared listeners: the SDK's TCP port and the
+control unix socket. With N workers the parent binds the sockets, forks N children that each serve
 them, forwards SIGTERM and SIGINT to the children, and exits when they have.
 """
 import argparse
@@ -32,7 +32,7 @@ def main(argv=None) -> None:
     parser = argparse.ArgumentParser(prog="python -m training.gateway", description="TinkerCloud gateway")
     parser.add_argument("--host", default=None, help="bind host (default: TRAINING_HOST or 0.0.0.0)")
     parser.add_argument("--port", type=int, default=None, help="bind port (default: TRAINING_PORT or 8000)")
-    parser.add_argument("--engines-socket", default=None, help="unix socket engines register on (default: TINKERCLOUD_ENGINES_SOCKET)")
+    parser.add_argument("--control-socket", default=None, help="unix socket engines register on (default: TINKERCLOUD_CONTROL_SOCKET)")
     parser.add_argument("--workers", type=_positive, default=None, help="worker processes (default: TINKERCLOUD_GATEWAY_WORKERS or 1)")
     parser.add_argument("--client", choices=["aiohttp", "httpx"], default=None, help="engine-facing HTTP client (httpx: the measurement baseline)")
     parser.add_argument("--pool", type=_positive, default=None, help="max connections to one engine, per worker")
@@ -43,9 +43,9 @@ def main(argv=None) -> None:
         config.server.host = args.host
     if args.port is not None:
         config.server.port = args.port
-    if args.engines_socket is not None:
-        config.gateway.engines_socket = args.engines_socket
-    config.gateway.engines_socket = os.path.abspath(config.gateway.engines_socket)   # the listener is told apart by its path
+    if args.control_socket is not None:
+        config.gateway.control_socket = args.control_socket
+    config.gateway.control_socket = os.path.abspath(config.gateway.control_socket)   # the listener is told apart by its path
     if args.workers is not None:
         config.gateway.workers = args.workers
     if args.client is not None:
@@ -55,15 +55,15 @@ def main(argv=None) -> None:
     set_config(config)
 
     try:
-        engines = bind_unix_socket(config.gateway.engines_socket)
+        control = bind_unix_socket(config.gateway.control_socket)
     except SocketBusy as exc:
         print(f"gateway: {exc}", file=sys.stderr)
         sys.exit(1)
     sdk = bind_tcp_socket(config.server.host, config.server.port)
     if config.gateway.workers == 1:
-        serve(config, [sdk, engines])
+        serve(config, [sdk, control])
         return
-    sys.exit(supervise(config, [sdk, engines]))
+    sys.exit(supervise(config, [sdk, control]))
 
 
 def serve(config: TrainingConfig, sockets: List) -> None:

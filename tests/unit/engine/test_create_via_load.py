@@ -47,7 +47,7 @@ def test_a_retried_create_via_load_is_the_first_requests_future(tmp_path):
 
 
 class _Gateway(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    """The gateway's engines face as the engine sees it: every call answered 200, each `model_failed`
+    """The gateway's control face as the engine sees it: every call answered 200, each `model_failed`
     (DELETE /engines/<name>/models/<id>) recorded, and the reply to the first one held while `hold` is set."""
     daemon_threads = True
 

@@ -95,7 +95,7 @@ def test_sigterm_at_the_first_healthy_answer_still_unregisters(tmp_path):
         port = s.getsockname()[1]
     gw_sock = tmp_path / "gw.sock"
     gateway = subprocess.Popen([sys.executable, "-m", "training.gateway", "--host", "127.0.0.1", "--port", str(port),
-                                "--engines-socket", str(gw_sock)], cwd=str(REPO), env=_env(tmp_path, port),
+                                "--control-socket", str(gw_sock)], cwd=str(REPO), env=_env(tmp_path, port),
                                stdout=open(tmp_path / "gateway.log", "w"), stderr=subprocess.STDOUT)
     try:
         deadline = time.time() + 60
@@ -106,7 +106,7 @@ def test_sigterm_at_the_first_healthy_answer_still_unregisters(tmp_path):
         for trial in range(3):
             sock = tmp_path / f"e{trial}.sock"
             proc = subprocess.Popen([sys.executable, "-m", "training.engine", "--name", "t", "--backend", "fake",
-                                     "--socket", str(sock), "--gateway-socket", str(gw_sock)],
+                                     "--socket", str(sock), "--control-socket", str(gw_sock)],
                                     cwd=str(REPO), env=_env(tmp_path, port), stdout=open(tmp_path / f"e{trial}.log", "w"),
                                     stderr=subprocess.STDOUT)
             try:

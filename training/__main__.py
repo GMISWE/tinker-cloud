@@ -17,7 +17,7 @@ import sys
 import uvicorn
 
 from .backends.factory import SUPPORTED_BACKENDS
-from .config import TrainingConfig, get_config, set_config
+from .config import CONTROL_SOCKET_ENV, TrainingConfig, get_config, set_config
 from .engine.__main__ import serve as serve_engine
 from .gateway.__main__ import KEEPALIVE_S
 from .gateway.app import build_app
@@ -43,35 +43,32 @@ def main(argv=None) -> None:
     metadata_dir.mkdir(parents=True, exist_ok=True)
     config.engine.name = config.engine.name or config.backend.backend_type
     config.engine.socket = os.path.abspath(config.engine.socket or str(metadata_dir / "engine.sock"))
-    env_engines_socket = os.getenv("TINKERCLOUD_ENGINES_SOCKET")   # the gateway's own setting; the engine's --gateway-socket names the same listener
-    if env_engines_socket and config.engine.gateway_socket and os.path.abspath(env_engines_socket) != os.path.abspath(config.engine.gateway_socket):
-        raise ValueError(f"one engines listener: TINKERCLOUD_ENGINES_SOCKET {env_engines_socket} and the engine's gateway socket {config.engine.gateway_socket} differ")
-    config.gateway.engines_socket = os.path.abspath(config.engine.gateway_socket or env_engines_socket or str(metadata_dir / "gateway.sock"))
-    config.engine.gateway_socket = config.gateway.engines_socket
+    config.gateway.control_socket = os.path.abspath(os.getenv(CONTROL_SOCKET_ENV) or str(metadata_dir / "control.sock"))
+    config.engine.control_socket = config.gateway.control_socket
     if config.gateway.workers != 1:   # one process, one worker: a count meant for `python -m training.gateway` is a mistake here
         raise ValueError(f"the single process runs one gateway worker; TINKERCLOUD_GATEWAY_WORKERS={config.gateway.workers} is not honoured")
     set_config(config)
 
     try:
-        engines = bind_unix_socket(config.gateway.engines_socket)
-        engine = bind_unix_socket(config.engine.socket)
+        control = bind_unix_socket(config.gateway.control_socket)
+        engine_socket = bind_unix_socket(config.engine.socket)
     except SocketBusy as exc:
         print(f"training: {exc}", file=sys.stderr)
         sys.exit(1)
     sdk = bind_tcp_socket(config.server.host, config.server.port)
-    asyncio.run(serve_single(config, sdk, engines, engine))
+    asyncio.run(serve_single(config, sdk, control, engine_socket))
 
 
-async def serve_single(config: TrainingConfig, sdk, engines, engine) -> None:
+async def serve_single(config: TrainingConfig, sdk, control, engine_socket) -> None:
     """The gateway and the engine in one event loop; a signal stops the engine first (it unregisters),
     then the gateway."""
     gateway = uvicorn.Server(uvicorn.Config(
         build_app(config), log_level=config.server.log_level.lower(), access_log=config.server.access_log,
         timeout_keep_alive=KEEPALIVE_S,
     ))
-    serving = asyncio.create_task(gateway.serve(sockets=[sdk, engines]))
+    serving = asyncio.create_task(gateway.serve(sockets=[sdk, control]))
     try:
-        await serve_engine(config, engine, also_stop=[gateway])
+        await serve_engine(config, engine_socket, also_stop=[gateway])
     finally:
         gateway.should_exit = True
         await serving

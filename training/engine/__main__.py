@@ -1,4 +1,4 @@
-"""One engine: `python -m training.engine --name N --backend B [--socket P] [--gateway-socket G] [--num-gpus K]`.
+"""One engine: `python -m training.engine --name N --backend B [--socket P] [--control-socket G] [--num-gpus K]`.
 
 The engine serves on its unix socket only, starts its own Ray head when the backend
 needs Ray, and registers with the gateway once the socket accepts.
@@ -44,7 +44,7 @@ def main(argv=None) -> None:
     parser.add_argument("--backend", choices=list(SUPPORTED_BACKENDS), default=None,
                         help="training backend (default: TINKERCLOUD_BACKEND, else miles)")
     parser.add_argument("--socket", default=None, help=f"unix socket to serve on (default: {SOCKET_DIR}/<name>.sock)")
-    parser.add_argument("--gateway-socket", default=None, help="gateway's engines socket to register with (default: none)")
+    parser.add_argument("--control-socket", default=None, help="gateway's control socket to register with (default: none)")
     parser.add_argument("--heartbeat-interval", type=float, default=None, help="seconds between heartbeats")
     parser.add_argument("--num-gpus", type=int, default=None, help="GPUs the in-process Ray head owns (default: Ray detects)")
     parser.add_argument("--gpus", type=_gpus, default=None,
@@ -57,7 +57,7 @@ def main(argv=None) -> None:
         config.backend.backend_type = args.backend
     config.engine.name = args.name
     config.engine.socket = args.socket or config.engine.socket or f"{SOCKET_DIR}/{args.name}.sock"
-    config.engine.gateway_socket = args.gateway_socket or config.engine.gateway_socket
+    config.engine.control_socket = args.control_socket or config.engine.control_socket
     if args.heartbeat_interval is not None:
         config.engine.heartbeat_interval_s = args.heartbeat_interval
     config.engine.ray_local = True
@@ -82,7 +82,7 @@ async def serve(config: TrainingConfig, sock, also_stop: Sequence[uvicorn.Server
         raise RuntimeError("an engine needs a name and a socket")
     app = create_app(config)
     register: Optional[RegisterClient] = None
-    if config.engine.gateway_socket:
+    if config.engine.control_socket:
         register = RegisterClient(config.engine, config.auth, config.backend.backend_type)
     app.state.gateway_client = register   # the routers announce the samplers they mint through it
     server = uvicorn.Server(uvicorn.Config(

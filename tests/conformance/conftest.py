@@ -70,16 +70,16 @@ class Server:
                 cwd=str(REPO_ROOT), env=env, stdout=self.log, stderr=subprocess.STDOUT,
             )
             return
-        engine_sock, gateway_sock = tmp / "fake.sock", tmp / "gateway.sock"
+        engine_sock, control_sock = tmp / "fake.sock", tmp / "control.sock"
         self.engine_log = open(self.engine_log_path, "w")
         self.engine = subprocess.Popen(
             [sys.executable, "-m", "training.engine", "--name", "fake", "--backend", "fake",
-             "--socket", str(engine_sock), "--gateway-socket", str(gateway_sock), "--heartbeat-interval", "1"],
+             "--socket", str(engine_sock), "--control-socket", str(control_sock), "--heartbeat-interval", "1"],
             cwd=str(REPO_ROOT), env=env, stdout=self.engine_log, stderr=subprocess.STDOUT,
         )
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "training.gateway", "--host", "127.0.0.1", "--port", str(self.port),
-             "--engines-socket", str(gateway_sock), "--workers", "2"],
+             "--control-socket", str(control_sock), "--workers", "2"],
             cwd=str(REPO_ROOT), env=env, stdout=self.log, stderr=subprocess.STDOUT,
         )
 

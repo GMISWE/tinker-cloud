@@ -1,4 +1,4 @@
-"""Register, heartbeat, unregister on the engines face; the SDK face answers 503 while no engine is registered;
+"""Register, heartbeat, unregister on the control face; the SDK face answers 503 while no engine is registered;
 a registration is shared through the file with another worker's registry."""
 import asyncio
 import re
@@ -8,14 +8,14 @@ import httpx
 import orjson
 import pytest
 
-from training.gateway.app import engines_face
+from training.gateway.app import control_face
 from training.gateway.registry import Registry, RegistryConflict
 
 from .support import Harness, run, serve_uds
 
 
 def _engines(registry: Registry) -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=engines_face(registry)), base_url="http://gateway")
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=control_face(registry)), base_url="http://gateway")
 
 
 ROW = {"name": "fake", "backend": "fake", "gpus": [0, 1], "socket": "/tmp/fake.sock", "pid": 7, "base_model_sampling": False}
@@ -121,7 +121,7 @@ def test_sdk_face_is_503_until_an_engine_registers_and_again_after_it_leaves(tmp
                 r = await h.post("/api/v1/create_model", orjson.dumps({"session_id": "s"}))
                 assert r.status_code == 200 and time.monotonic() - t0 < 1.0
                 assert (await h.sdk.get("/health")).status_code == 200
-                assert (await h.engines.delete("/engines/fake")).status_code == 204
+                assert (await h.control.delete("/engines/fake")).status_code == 204
                 t0 = time.monotonic()
                 r = await h.post("/api/v1/create_model", orjson.dumps({"session_id": "s"}))
                 assert r.status_code == 503 and time.monotonic() - t0 < 1.0

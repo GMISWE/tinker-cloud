@@ -142,7 +142,7 @@ class Harness:
         self.app = build_app(self.cfg, self.registry, self.store)
         self.gateway = self.app.state.gateway
         self.sdk = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://gateway", timeout=30)
-        self.engines = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app.state.engines), base_url="http://gateway",
+        self.control = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app.state.control), base_url="http://gateway",
                                          headers={"X-API-Key": API_KEY})   # engines hold the key too
         self.engine = RecordingEngine()
         self.engine_socket = os.path.join(tmp, "fake.sock")
@@ -150,7 +150,7 @@ class Harness:
     # the fake engine on its own socket ("" = engine_socket)
     async def register(self, name: str = "fake", socket: str = "", pid: int = 4242,
                        base_model_sampling: bool = False) -> httpx.Response:   # as the fake without base_models
-        return await self.engines.post("/engines/register", json={
+        return await self.control.post("/engines/register", json={
             "name": name, "backend": "fake", "gpus": [], "socket": socket or self.engine_socket, "pid": pid,
             "base_model_sampling": base_model_sampling})
 
@@ -172,7 +172,7 @@ class Harness:
 
     async def close(self) -> None:
         await self.sdk.aclose()
-        await self.engines.aclose()
+        await self.control.aclose()
         await self.gateway.stop()
 
 
