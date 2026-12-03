@@ -35,6 +35,7 @@ jobs:
       - run: scripts/check_tree_test.sh
       - run: scripts/lib/cluster_wait_test.sh
       - run: scripts/lib/slurm_test.sh
+      - run: scripts/lib/run_tree_test.sh
       # the runner ships shellcheck; `source=` directives resolve from the repo root
       - run: shellcheck -S warning $(git ls-files '*.sh')
 
