@@ -1,10 +1,11 @@
-"""One engine: `python -m training.engine --name N --backend B [--socket P] [--control-socket C] [--num-gpus K]`.
+"""One engine: `python -m training.engine --name N --backend B [--socket-dir D] [--control-socket C] [--num-gpus K]`.
 
 The engine serves on its unix socket only, starts its own Ray head when the backend
 needs Ray, and registers with the gateway once the socket accepts.
 """
 import argparse
 import asyncio
+import os
 import sys
 from typing import TYPE_CHECKING, Optional
 
@@ -12,7 +13,8 @@ from ..api import create_app
 from ..backends.factory import SUPPORTED_BACKENDS
 from ..config import TrainingConfig, get_config, set_config
 from ..gateway.signal_free_server import on_stop_signals, signal_free_server
-from ..gateway.sockets import SocketBusy, bind_unix_socket
+from ..gateway.sockets import SocketBusy, bind_engine_socket
+from ..storage.engine_dir import EngineDir, EngineDirRefused
 from ..utils.helpers import valid_engine_name
 from .register import RegisterClient
 
@@ -42,7 +44,8 @@ def main(argv=None) -> None:
                         help="engine name (lowercase letters, digits, underscores); every request and model id carries it")
     parser.add_argument("--backend", choices=list(SUPPORTED_BACKENDS), default=None,
                         help="training backend (default: TINKERCLOUD_BACKEND, else miles)")
-    parser.add_argument("--socket", default=None, help=f"unix socket to serve on (default: {SOCKET_DIR}/<name>.sock)")
+    parser.add_argument("--socket-dir", default=SOCKET_DIR,
+                        help=f"directory of the unix socket this start serves on, <name>.<random>.sock (default: {SOCKET_DIR})")
     parser.add_argument("--control-socket", default=None, help="the gateway's control socket to register with (default: TINKERCLOUD_CONTROL_SOCKET, else none)")
     parser.add_argument("--heartbeat-interval", type=float, default=None, help="seconds between heartbeats")
     parser.add_argument("--num-gpus", type=int, default=None, help="GPUs the in-process Ray head owns (default: Ray detects)")
@@ -55,7 +58,6 @@ def main(argv=None) -> None:
     if args.backend:
         config.backend.backend_type = args.backend
     config.engine.name = args.name
-    config.engine.socket = args.socket or config.engine.socket or f"{SOCKET_DIR}/{args.name}.sock"
     config.engine.control_socket = args.control_socket or config.engine.control_socket
     if args.heartbeat_interval is not None:
         config.engine.heartbeat_interval_s = args.heartbeat_interval
@@ -66,11 +68,16 @@ def main(argv=None) -> None:
     set_config(config)
 
     try:
-        sock = bind_unix_socket(config.engine.socket)
-    except SocketBusy as exc:
+        own = EngineDir(config.storage, args.name, config.one_engine())   # before the socket: a refused start never registers
+        sock = bind_engine_socket(os.path.abspath(args.socket_dir), args.name)
+    except (EngineDirRefused, SocketBusy) as exc:
         print(f"engine {args.name}: {exc}", file=sys.stderr)
         sys.exit(1)
-    asyncio.run(serve(config, sock))
+    config.engine.socket = sock.getsockname()
+    try:
+        asyncio.run(serve(config, sock))
+    finally:
+        own.close()
 
 
 async def serve(config: TrainingConfig, sock, also_stop: Optional["GatewayServers"] = None) -> None:
@@ -110,7 +117,8 @@ async def serve(config: TrainingConfig, sock, also_stop: Optional["GatewayServer
         await serving
         return
     if register is not None and not stopping:   # the socket accepts: now the gateway may route to us
-        register.start(app.state.backend.serves_base_model_sampling)
+        register.start(app.state.backend.serves_base_model_sampling,
+                       [m.model_dump() for m in config.supported_models])
     await serving
     if register is not None:
         await register.close()

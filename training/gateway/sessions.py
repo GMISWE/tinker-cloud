@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from ..utils.helpers import engine_name_of
 from .dbfile import opened_alone
 
 logger = logging.getLogger(__name__)
@@ -154,6 +155,8 @@ class SessionStore:
         # confirmed: the engine accepted a request that creates the model (a row from before the column
         # is an accepted model). A file written by an earlier release also has an unused `pending` column.
         self._add_missing_columns("session_models", {"engine": "TEXT", "confirmed": "INTEGER NOT NULL DEFAULT 1"})
+        # the engine a queued model lives on: a create-via-load id names none, and its row is gone once queued
+        self._add_missing_columns("reaps", {"engine": "TEXT"})
         c.execute("CREATE INDEX IF NOT EXISTS idx_samplers_session ON samplers(session_id)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_sessions_heartbeat ON sessions(last_heartbeat)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_session_models_seq ON session_models(session_id, model_seq_id)")
@@ -267,9 +270,9 @@ class SessionStore:
                 self._write("DELETE FROM sessions WHERE session_id = ?", (session_id,))
             # every model row whose session is gone: expired now, or deleted before a create's add_model wrote it
             sessionless = "FROM session_models WHERE session_id NOT IN (SELECT session_id FROM sessions)"
-            for model_id, session_id in self._read(f"SELECT model_id, session_id {sessionless}"):
-                self._write("INSERT OR IGNORE INTO reaps (model_id, reason) VALUES (?, ?)",
-                            (model_id, _expired(session_id)))
+            for model_id, session_id, engine in self._read(f"SELECT model_id, session_id, engine {sessionless}"):
+                self._write("INSERT OR IGNORE INTO reaps (model_id, reason, engine) VALUES (?, ?, ?)",
+                            (model_id, _expired(session_id), engine))
             self._write(f"DELETE {sessionless}")
             rows = self._read("SELECT reason, model_id, claimed_at FROM reaps "
                               "WHERE claimed_at IS NULL OR claimed_at < ? ORDER BY reason, model_id", (abandoned,))
@@ -307,8 +310,8 @@ class SessionStore:
         known = {r[0] for r in self._read("SELECT model_id FROM session_models UNION SELECT model_id FROM reaps")}
         orphans = sorted(m for m, t in created_at.items() if m not in known and datetime.fromisoformat(t) > born)
         for model_id in orphans:
-            self._write("INSERT OR IGNORE INTO reaps (model_id, reason) VALUES (?, ?)",
-                        (model_id, f"no gateway row on engine {engine}"))
+            self._write("INSERT OR IGNORE INTO reaps (model_id, reason, engine) VALUES (?, ?, ?)",
+                        (model_id, f"no gateway row on engine {engine}", engine))
         return orphans
 
     # ------------------------------------------------------------------ models
@@ -376,12 +379,31 @@ class SessionStore:
         return rows[0][0] if rows else None
 
     def engine_of_model(self, model_id: str) -> Optional[str]:
-        """The engine the model's row names; None without a row, or for a row from before the column."""
-        rows = self._read("SELECT engine FROM session_models WHERE model_id = ?", (model_id,))
+        """The engine the model's row names, or its reap's once queued; None without either, or for a row
+        from before the column."""
+        rows = self._read("SELECT engine FROM session_models WHERE model_id = ? UNION ALL "
+                          "SELECT engine FROM reaps WHERE model_id = ?", (model_id, model_id))
         return rows[0][0] if rows else None
 
     def model_ids(self) -> List[str]:
         return [r[0] for r in self._read("SELECT model_id FROM session_models")]
+
+    def unassigned_models(self) -> List[str]:
+        """Model ids recorded or queued without an engine, whose id names none either: a create-via-load id
+        an earlier release recorded before the store named engines."""
+        rows = self._read("SELECT model_id FROM session_models WHERE engine IS NULL UNION "
+                          "SELECT model_id FROM reaps WHERE engine IS NULL")
+        return sorted(r[0] for r in rows if engine_name_of(r[0]) is None)
+
+    def fill_engine(self, engine: str) -> int:
+        """Record `engine` for every `unassigned_models` id: in a one-engine deployment they live on it."""
+        ids = self.unassigned_models()
+        for model_id in ids:
+            self._write("UPDATE session_models SET engine = ? WHERE model_id = ? AND engine IS NULL", (engine, model_id))
+            self._write("UPDATE reaps SET engine = ? WHERE model_id = ? AND engine IS NULL", (engine, model_id))
+        if ids:
+            logger.info("Recorded engine %s for %d model(s) an earlier release left without one", engine, len(ids))
+        return len(ids)
 
     # ---------------------------------------------------------------- samplers
 

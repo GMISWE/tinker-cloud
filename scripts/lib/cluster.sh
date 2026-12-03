@@ -198,10 +198,23 @@ server_boot() {
     "cd /app && setsid nohup python3 -m training > $log 2>&1 < /dev/null &" \
     "sleep 2; echo LAUNCHED"
 }
-# The pod command that prints the API server's /health status code (curl prints 000 and fails
-# when nothing answers).
+# The pod command that prints 200 when the server is ready: /health answers 200 and lists at least one
+# engine, every one UP. The gateway answers 200 with no engine registered, so the status alone says
+# nothing about the engines. Otherwise it prints the status (000: nothing answers) or the engines' states.
+# The program goes inside single quotes, so it holds none.
+_HEALTH_READY=$(cat <<'PY'
+import json, sys
+body, _, code = sys.stdin.read().rpartition(" ")
+if code != "200":
+    print(code)
+    sys.exit()
+engines = json.loads(body)["engines"]
+up = bool(engines) and all(e["state"] == "UP" for e in engines)
+print(200 if up else "engines:" + ",".join(e["name"] + "=" + e["state"] for e in engines))
+PY
+)
 # shellcheck disable=SC2034  # read by the scripts that source this file
-SERVER_HEALTH="curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://localhost:$API_PORT/health"
+SERVER_HEALTH="curl -s -w ' %{http_code}' --max-time 3 http://localhost:$API_PORT/health | python3 -c '$_HEALTH_READY'"
 
 # The pod side of this pod's Ray head: `ray_head state`, `ray_head ensure <gpus>` or
 # `ray_head recycle <gpus>`; `ray_head stop` stops whatever head runs and starts none.

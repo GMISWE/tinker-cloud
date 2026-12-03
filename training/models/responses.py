@@ -42,6 +42,12 @@ class ModelInfo(BaseModel):
     supports_lora: bool = Field(default=True, description="Whether LoRA is supported")
 
 
+# what the server's own routes report, the engine's and the gateway's alike
+HEALTH_VERSION = "3.1.0"
+CAPABILITIES_VERSION = "3.1.0"
+SERVER_FEATURES = ["gradient_accumulation", "lora", "checkpointing"]
+
+
 class ServerCapabilities(BaseModel):
     """Server capabilities and supported models."""
 
@@ -61,7 +67,7 @@ class HealthResponse(BaseModel):
     model_ids: Optional[List[str]] = Field(default=None, description="List of active model IDs; null unless the caller sent a valid API key")
     model_created_at: Optional[Dict[str, str]] = Field(default=None, description="Each live model id -> when the engine accepted its create (ISO 8601, UTC); null unless the caller sent a valid API key")
     futures_count: Optional[int] = Field(default=None, description="Number of pending async operations")
-    engines: Optional[List[Dict[str, Any]]] = Field(default=None, description="Gateway only: the engines it knows, {name, state}")
+    engines: Optional[List[Dict[str, Any]]] = Field(default=None, description="Gateway only: every registered engine, {name, state: UP or DOWN}, with `error` when an UP engine did not answer its /health in time")
 
 
 class ResolveSamplerTargetResponse(BaseModel):

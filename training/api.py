@@ -26,7 +26,7 @@ from .config import get_config, TrainingConfig
 from .utils import APIKeyAuth
 from .core.runtime_state import TrainingRuntimeState
 from .gateway.reaper import ModelReaper
-from .utils.helpers import set_engine_name
+from .utils.helpers import engine_name, set_engine_name
 # Configure logging
 logger = logging.getLogger(__name__)
 
@@ -88,12 +88,13 @@ def create_app(config: Optional[TrainingConfig] = None) -> FastAPI:
         logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
         logging.getLogger("uvicorn.error").setLevel(logging.INFO)
 
-        # Storage roots (a fresh pod has none of them; SQLite does not create directories)
-        for d in (config_obj.storage.metadata_dir, config_obj.storage.training_runs_dir,
-                  config_obj.storage.checkpoints_dir):
-            d.mkdir(parents=True, exist_ok=True)
-        futures_storage = FuturesStorage(config_obj.storage.futures_db_path)
-        metadata_storage = MetadataStorage(config_obj.storage.metadata_dir)
+        # this engine's own state (StorageConfig.engine_dir); a fresh pod has none of it and SQLite does not
+        # create directories. MetadataStorage makes its record directories under it.
+        engine_dir = config_obj.storage.engine_dir(engine_name())
+        engine_dir.mkdir(parents=True, exist_ok=True)
+        futures_db = engine_dir / config_obj.storage.futures_db_name
+        futures_storage = FuturesStorage(futures_db)
+        metadata_storage = MetadataStorage(engine_dir)
         config_obj.storage.checkpoint_base.mkdir(parents=True, exist_ok=True)
         checkpoint_store = CheckpointStore(config_obj.storage.checkpoint_base, metadata_storage)
         metadata_storage.sweep_temp_files()   # before any writer runs
@@ -103,7 +104,7 @@ def create_app(config: Optional[TrainingConfig] = None) -> FastAPI:
         application.state.checkpoint_sweeper = asyncio.create_task(checkpoint_store.sweep_forever())
         logger.info("Checkpoint base: %s", config_obj.storage.checkpoint_base)
 
-        logger.info("Initialized storage modules - DB: %s", config_obj.storage.futures_db_path)
+        logger.info("Initialized storage modules - DB: %s", futures_db)
 
         # Clean up stale futures from previous runs (all async tasks are lost on restart)
         removed_count = futures_storage.purge_all()

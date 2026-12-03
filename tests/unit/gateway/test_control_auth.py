@@ -13,7 +13,8 @@ from training.gateway.sockets import bind_unix_socket
 
 from .support import API_KEY, config, run
 
-ROW = {"name": "fake", "backend": "fake", "gpus": [], "socket": "/tmp/fake.sock", "pid": 1, "base_model_sampling": False}
+ROW = {"name": "fake", "backend": "fake", "gpus": [], "socket": "/tmp/fake.sock", "pid": 1, "base_model_sampling": False,
+       "supported_models": []}
 
 
 def test_the_engines_listener_refuses_a_request_without_the_api_key():

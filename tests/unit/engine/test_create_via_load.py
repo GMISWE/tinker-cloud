@@ -9,7 +9,7 @@ import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
-from .support import SOURCE, done as _done, engine as _engine, traced
+from .support import SOURCE, done as _done, engine as _engine, own_dir, traced
 
 
 def _creates(tmp):
@@ -19,7 +19,7 @@ def _creates(tmp):
 def _age_future(tmp, request_id):
     """Age the scratch SQLite row so the engine's cleanup at the allowed minimum reaches it."""
     old = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=4)).isoformat()
-    with closing(sqlite3.connect(tmp / "meta" / "futures.db")) as conn:
+    with closing(sqlite3.connect(own_dir(tmp) / "futures.db")) as conn:
         assert conn.execute("UPDATE futures SET created_at = ?, updated_at = ? WHERE request_id = ?",
                             (old, old, request_id)).rowcount == 1
         conn.commit()

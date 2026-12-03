@@ -147,7 +147,8 @@ Server-wide settings (`training/config.py`):
 | `RAY_ADDRESS` / `RAY_NAMESPACE` | Ray cluster endpoint / namespace | auto (local head) / `default` |
 | `RAY_AUTH_MODE` | `token`: every Ray process must hold the deployment's token; `ENV=production` refuses to start with anything else. The deploy and rotate scripts set it | unset |
 | `RAY_AUTH_TOKEN_PATH` | The token file Ray reads in token mode (read by Ray and the deploy scripts, not by `config.py`); the deploy writes one per pod at `/data/ray_auth_token` (mode 600) | unset |
-| `METADATA_DIR` | Futures DB, sessions DB, checkpoint metadata | `/data/metadata` |
+| `METADATA_DIR` | The gateway's sessions and engines DBs; under `engines/<name>/`, each engine's futures DB and its training-run and checkpoint records (an engine of a one-engine deployment moves the ones an earlier release left at the root there) | `/data/metadata` |
+| `TINKERCLOUD_ENGINES` | The gateway's engines table, a JSON list of `{name, backend, gpus, base_models}`: names unique, GPUs disjoint, each base model on one engine, every engine of two or more naming its `base_models`. Unset: one engine of any name serving every base model | unset |
 | `TINKERCLOUD_CHECKPOINT_BASE` | Root of every model's checkpoints (`<model>/{weights,sampler_weights,external_weights}/<name>/`) and native area (`<model>/native/`) | `/data/checkpoints` |
 | `TINKERCLOUD_URL_SIGNING_KEY` | HMAC key for the signed per-file download URLs of `save_weights_external` exports; unset = random per process (URLs die with it); required when `ENV=production` | unset |
 | `TINKERCLOUD_EXTERNAL_URL_TTL_S` | Lifetime of a signed download URL, seconds | `3600` |

@@ -6,7 +6,7 @@ import threading
 
 import httpx
 
-from .support import SOURCE, client, done, engine, traced
+from .support import SOURCE, client, done, engine, engine_socket, traced
 
 
 def test_a_second_delete_while_the_first_runs_is_409_and_the_backend_deletes_once(tmp_path):
@@ -15,7 +15,7 @@ def test_a_second_delete_while_the_first_runs_is_409_and_the_backend_deletes_onc
         answers: "queue.Queue[httpx.Response]" = queue.Queue()
 
         def delete() -> None:
-            with client(tmp_path) as own:
+            with client(engine_socket(tmp_path, "t")) as own:
                 answers.put(own.post("/api/v1/delete_model", json={"model_id": SOURCE}))
 
         threads = [threading.Thread(target=delete) for _ in range(2)]

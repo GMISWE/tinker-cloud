@@ -67,7 +67,7 @@ def test_a_killed_worker_is_replaced_and_sigterm_stops_them_all(tmp_path):
         os.kill(first[0], signal.SIGKILL)
         _wait(proc, lambda: len(_workers(proc.pid)) == 2 and first[0] not in _workers(proc.pid)
               and _serving(log, _workers(proc.pid)), log, timeout=20)
-        _wait(proc, lambda: all(_fresh(port, "GET", "/health").status_code == 503 for _ in range(10))
+        _wait(proc, lambda: all(_fresh(port, "GET", "/health").status_code == 200 for _ in range(10))
               and all(_engines_list(sock) == 200 for _ in range(10)), log)
         assert stat.S_IMODE(os.stat(sock).st_mode) == 0o600
         workers = _workers(proc.pid)
@@ -180,7 +180,7 @@ def test_ctrl_c_to_the_process_group_drains_an_open_request(tmp_path):
                           headers={"X-API-Key": KEY}) as control:
             r = control.post("/engines/register", json={"name": "fake", "backend": "fake", "gpus": None,
                                                          "socket": str(engine_sock), "pid": os.getpid(),
-                                                         "base_model_sampling": False})
+                                                         "base_model_sampling": False, "supported_models": []})
             assert r.status_code == 200, r.text
         _wait(proc, lambda: all(_fresh(port, "POST", "/api/v1/cleanup_futures", **cleanup).status_code == 200
                                 for _ in range(10)), log)   # both workers route to the engine

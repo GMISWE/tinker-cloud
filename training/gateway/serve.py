@@ -20,7 +20,7 @@ from multiprocessing.connection import Connection, wait
 from typing import Callable, Dict, Optional, Sequence, Tuple
 
 from ..config import TrainingConfig, set_config
-from .app import Faces, build_faces, open_shared
+from .app import Faces, GatewayRefused, build_faces, open_shared
 from .registry import RegistryUnavailable
 from .signal_free_server import SignalFreeServer, on_stop_signals, signal_free_server
 
@@ -119,6 +119,9 @@ def preflight(config: TrainingConfig) -> None:
     spawned, with a message naming the directory."""
     try:
         registry, store = open_shared(config)
+    except GatewayRefused as exc:
+        print(f"gateway: {exc}", file=sys.stderr)
+        sys.exit(1)
     except (OSError, sqlite3.Error, RegistryUnavailable) as exc:
         print(f"gateway: cannot open the shared files under {config.storage.metadata_dir}: {exc}", file=sys.stderr)
         sys.exit(1)

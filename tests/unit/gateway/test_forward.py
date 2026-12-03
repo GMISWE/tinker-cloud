@@ -168,8 +168,8 @@ def test_an_engine_closing_before_it_answers_is_503_and_the_request_is_never_rep
         accepted = []
 
         async def slam(reader, writer):
-            accepted.append(1)
-            await reader.read(1024)   # the engine read the request: a replay could run it twice
+            if await reader.read(1024):   # the engine read the request: a replay could run it twice
+                accepted.append(1)        # a connect that sends nothing (the gateway's refusal probe) is no request
             writer.close()
 
         server = await asyncio.start_unix_server(slam, path=h.engine_socket)

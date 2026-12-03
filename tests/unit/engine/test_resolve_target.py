@@ -10,6 +10,8 @@ from pathlib import Path
 
 import httpx
 
+from .support import engine_socket
+
 REPO = Path(__file__).resolve().parents[3]
 KEY = {"X-API-Key": "k"}
 
@@ -21,10 +23,10 @@ def _env(tmp: Path) -> dict:
 
 
 def test_engine_routes_without_sessions(tmp_path):
-    sock = tmp_path / "e.sock"
-    proc = subprocess.Popen([sys.executable, "-m", "training.engine", "--name", "t", "--backend", "fake", "--socket", str(sock)],
+    proc = subprocess.Popen([sys.executable, "-m", "training.engine", "--name", "t", "--backend", "fake", "--socket-dir", str(tmp_path)],
                             cwd=str(REPO), env=_env(tmp_path), stdout=open(tmp_path / "engine.log", "w"), stderr=subprocess.STDOUT)
     try:
+        sock = engine_socket(tmp_path, "t")
         with httpx.Client(transport=httpx.HTTPTransport(uds=str(sock)), base_url="http://engine", timeout=30, headers=KEY) as c:
             deadline = time.time() + 60
             while time.time() < deadline:

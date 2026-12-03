@@ -51,7 +51,7 @@ async def main() -> int:
         async with serve_uds(engine, sock):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=faces.control), base_url="http://g", headers=key) as eng:
                 r = await eng.post("/engines/register", json={"name": "fake", "backend": "fake", "gpus": [], "socket": sock, "pid": 1,
-                                                            "base_model_sampling": False})
+                                                            "base_model_sampling": False, "supported_models": []})
                 assert r.status_code == 200, r.text
                 assert (await eng.get("/engines")).status_code == 200
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=faces.sdk), base_url="http://g") as sdk:

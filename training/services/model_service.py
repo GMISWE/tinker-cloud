@@ -217,6 +217,14 @@ class ModelService:
         except Exception:
             logger.exception("[%s] Could not release %s after its create failed", request_id, model_id)
 
+    def require_held(self, model_id: str, training_clients: Dict[str, Dict[str, Any]]) -> None:
+        """Raises CreateInProgress while the model's create task runs, KeyError when this engine holds no such
+        model: a delete or an unload is refused before it is queued."""
+        if model_id in self._creating:
+            raise CreateInProgress(f"Model {model_id}: a create is in progress")
+        if model_id not in training_clients:
+            raise KeyError(f"Model {model_id} not found")
+
     async def delete_model(
         self,
         model_id: str,
@@ -227,10 +235,7 @@ class ModelService:
         another that arrives while it runs raises DeleteInProgress and never reaches the backend,
         whose teardown would otherwise run twice (the model leaves `training_clients` only after it).
         A model whose create task is still running (a create via load: its load too) raises CreateInProgress."""
-        if model_id in self._creating:
-            raise CreateInProgress(f"Model {model_id}: a create is in progress")
-        if model_id not in training_clients:
-            raise KeyError(f"Model {model_id} not found")
+        self.require_held(model_id, training_clients)
         if model_id in self._deleting:
             raise DeleteInProgress(f"Model {model_id}: a delete is in progress")
 
