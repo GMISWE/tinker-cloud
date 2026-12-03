@@ -8,6 +8,7 @@ import re
 import socket
 import sqlite3
 import time
+from typing import List
 
 import httpx
 import orjson
@@ -705,4 +706,36 @@ def test_a_registration_on_other_gpus_than_the_tables_is_409():
             r = await c.post("/engines/register", json={**_ROW, "name": "b", "gpus": [0, 1]})
             assert r.status_code == 409 and "the table gives it [2, 3]" in r.json()["error"], r.text
             assert (await c.post("/engines/register", json={**_ROW, "name": "b", "gpus": [3, 2]})).status_code == 200
+    run(main())
+
+
+def _spellings(path: str) -> List[str]:
+    """Spellings of `path` the engine's Starlette routes as `path`: a trailing slash (redirected), an encoded
+    one, and the last segment percent-encoded whole."""
+    head, _, last = path.rpartition("/")
+    return [path + "/", path + "%2F", head + "/" + "".join(f"%{ord(c):02X}" for c in last)]
+
+
+def test_every_spelling_of_a_routed_path_routes_as_the_path(tmp_path):
+    """Catches a gateway decision taken on a path as spelled while the engine matches it decoded and without a
+    trailing slash: each id-carrying route then reaches the first engine by name, and a cross-engine list one
+    engine's records. One case per route of each set the gateway matches by exact path."""
+    async def main():
+        t = Two(str(tmp_path))
+        async with t.serving() as h:
+            for path in sorted(routing.BODY_ID_OPS):
+                for spelled in _spellings(path):
+                    t.a.requests.clear()
+                    t.b.requests.clear()
+                    r = await h.post_json(spelled, {"model_id": MB})
+                    assert r.status_code == 200 and _paths(t.b) == [path] and t.a.requests == [], (spelled, r.text)
+            for spelled in _spellings(f"/api/v1/training_runs/{MB}"):
+                t.b.requests.clear()
+                r = await h.get(spelled)
+                assert r.status_code == 200 and _paths(t.b) == [f"/api/v1/training_runs/{MB}"], (spelled, r.text)
+            for method, path in CROSS:
+                for spelled in _spellings(path):
+                    r = await (h.get(spelled) if method == "GET" else h.post_json(spelled, {}))
+                    assert r.status_code == 501, (spelled, r.text)
+            assert t.a.requests == []
     run(main())
