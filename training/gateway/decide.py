@@ -98,7 +98,8 @@ class Decider:
         return self._keys is None or _header(headers, self._key_header).decode("latin-1") in self._keys
 
     def decide(self, path: str, query: bytes, headers: Headers, body: Optional[bytes]) -> Union[Route, Reject]:
-        """`body` is the whole body when `routing.reads_body(path)`, else None (it streams past the decision)."""
+        """`path` is `routing.canonical_path`'s. `body` is the whole body when `routing.reads_body(path)`, else None
+        (it streams past the decision)."""
         denied = self.authorized(path, headers)
         if denied is not None:
             return Reject(401, denied)

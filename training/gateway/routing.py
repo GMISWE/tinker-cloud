@@ -1,7 +1,7 @@
 """Which engine a request names, read from the id in its path, query or body."""
 import re
 from typing import Any, Iterator, Optional, Tuple
-from urllib.parse import parse_qs, unquote
+from urllib.parse import parse_qs, quote, unquote
 
 import orjson
 import zstandard
@@ -114,10 +114,11 @@ def json_doc(content_type: bytes, content_encoding: bytes, body: bytes) -> Optio
 
 def _carried(path: str, query: bytes, content_type: bytes, content_encoding: bytes,
              body: Optional[bytes], doc: Optional[dict]) -> Iterator[str]:
-    """The ids a request carries, in the order they are read: path, query, proto field 1, JSON fields."""
+    """The ids a request carries, in the order they are read: path (already `canonical_path`'s, decoded), query,
+    proto field 1, JSON fields."""
     m = PATH_ID.match(path)
     if m:
-        yield unquote(m.group(1))
+        yield m.group(1)
         return
     if path == "/api/v1/get_tokenizer":
         yield from parse_qs(query.decode()).get("model_id", [])[:1]
@@ -146,10 +147,17 @@ def _carried(path: str, query: bytes, content_type: bytes, content_encoding: byt
             yield value
 
 
-def canonical_path(path: str) -> str:
-    """`path` without trailing slashes: the engine's routes have none (it redirects `/x/` to `/x`), and every
-    decision here matches the path exactly, so `/x/` routed as itself would reach an engine `/x` never would."""
-    return path.rstrip("/") or "/"
+def canonical_path(raw_path: str) -> str:
+    """The path the engine routes on: percent-decoded (Starlette matches the decoded path, so `training%5Fruns`
+    is `training_runs` to it) and without trailing slashes (it redirects `/x/` to `/x`). Every decision here
+    matches a path exactly, so one taken on another spelling would send a request where its path does not."""
+    return unquote(raw_path).rstrip("/") or "/"
+
+
+def wire_path(path: str) -> str:
+    """`canonical_path`'s result encoded for the request line: a decoded `?`, `#` or `%` stays in the path, and
+    the engine decodes it back to `path`."""
+    return quote(path, safe="/:@!$&'()*+,;=~")
 
 
 def routed_id(path: str, query: bytes, content_type: bytes, content_encoding: bytes,

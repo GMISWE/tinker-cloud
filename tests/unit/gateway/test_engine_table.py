@@ -648,3 +648,20 @@ def test_a_reap_whose_engine_lookup_meets_a_busy_registry_does_not_raise(tmp_pat
         finally:
             await h.close()
     run(main())
+
+
+def test_a_percent_encoded_path_routes_as_the_engine_decodes_it(tmp_path):
+    """Catches a decision taken on the path as spelled while the engine routes on it decoded: `training%5Fruns`
+    and `checkpoints%2F` reached the first engine with one engine's records, and an id spelled with `%5F` went
+    to the first engine instead of its own."""
+    async def main():
+        t = Two(str(tmp_path))
+        async with t.serving() as h:
+            for method, path in CROSS:
+                for spelled in (path.replace("_", "%5F"), path + "%2F"):
+                    r = await (h.get(spelled) if method == "GET" else h.post_json(spelled, {}))
+                    assert r.status_code == 501 and "two or more engines" in r.json()["error"], (spelled, r.text)
+            assert t.a.requests == [] and t.b.requests == []
+            r = await h.get("/api/v1/training_runs/" + MB.replace("_", "%5F"))
+            assert r.status_code == 200 and _paths(t.b) == [f"/api/v1/training_runs/{MB}"] and t.a.requests == [], r.text
+    run(main())
