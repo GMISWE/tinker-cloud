@@ -40,7 +40,7 @@ def _worker() -> str:
     """This process as a holder of pending create requests: its pid and its start time, so a later
     process that is given the same pid is a different worker."""
     global _process
-    if _process[0] != os.getpid():   # first call, or the first after a fork
+    if _process[0] != os.getpid():   # first call in this process
         stat = _stat(os.getpid())
         if stat is None:
             raise RuntimeError("/proc/self/stat is unreadable; worker identity reads the host's /proc")
@@ -60,7 +60,7 @@ def _stat(pid: int) -> Optional[Tuple[str, str]]:
 
 
 def _worker_alive(worker: str) -> bool:
-    """Whether the process that recorded `worker` still runs. Every worker of one gateway is a fork of
+    """Whether the process that recorded `worker` still runs. Every worker of one gateway is a child of
     one supervisor, so all share one pid namespace and one /proc: the worker runs when its pid is held
     by a process with its start time that is not a zombie (a dead process its parent has not reaped
     yet still holds its pid). A pid reused by any other process has another start time."""
@@ -373,6 +373,11 @@ class SessionStore:
 
     def session_of_model(self, model_id: str) -> Optional[str]:
         rows = self._read("SELECT session_id FROM session_models WHERE model_id = ?", (model_id,))
+        return rows[0][0] if rows else None
+
+    def engine_of_model(self, model_id: str) -> Optional[str]:
+        """The engine the model's row names; None without a row, or for a row from before the column."""
+        rows = self._read("SELECT engine FROM session_models WHERE model_id = ?", (model_id,))
         return rows[0][0] if rows else None
 
     def model_ids(self) -> List[str]:

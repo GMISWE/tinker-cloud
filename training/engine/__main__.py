@@ -1,26 +1,25 @@
-"""One engine: `python -m training.engine --name N --backend B [--socket P] [--control-socket G] [--num-gpus K]`.
+"""One engine: `python -m training.engine --name N --backend B [--socket P] [--control-socket C] [--num-gpus K]`.
 
 The engine serves on its unix socket only, starts its own Ray head when the backend
 needs Ray, and registers with the gateway once the socket accepts.
 """
 import argparse
 import asyncio
-import signal
 import sys
-from typing import Optional, Sequence
-
-import uvicorn
+from typing import TYPE_CHECKING, Optional
 
 from ..api import create_app
 from ..backends.factory import SUPPORTED_BACKENDS
 from ..config import TrainingConfig, get_config, set_config
+from ..gateway.signal_free_server import on_stop_signals, signal_free_server
 from ..gateway.sockets import SocketBusy, bind_unix_socket
 from ..utils.helpers import valid_engine_name
 from .register import RegisterClient
 
+if TYPE_CHECKING:   # the single process passes its gateway; a lone engine imports none of it
+    from ..gateway.serve import GatewayServers
+
 SOCKET_DIR = "/run/tinkercloud"
-# a gateway queue can hold a pooled connection idle for seconds; uvicorn's 5 s default would close it
-KEEPALIVE_S = 300
 
 
 def _gpus(arg: str) -> list:
@@ -44,7 +43,7 @@ def main(argv=None) -> None:
     parser.add_argument("--backend", choices=list(SUPPORTED_BACKENDS), default=None,
                         help="training backend (default: TINKERCLOUD_BACKEND, else miles)")
     parser.add_argument("--socket", default=None, help=f"unix socket to serve on (default: {SOCKET_DIR}/<name>.sock)")
-    parser.add_argument("--control-socket", default=None, help="gateway's control socket to register with (default: none)")
+    parser.add_argument("--control-socket", default=None, help="the gateway's control socket to register with (default: TINKERCLOUD_CONTROL_SOCKET, else none)")
     parser.add_argument("--heartbeat-interval", type=float, default=None, help="seconds between heartbeats")
     parser.add_argument("--num-gpus", type=int, default=None, help="GPUs the in-process Ray head owns (default: Ray detects)")
     parser.add_argument("--gpus", type=_gpus, default=None,
@@ -74,9 +73,9 @@ def main(argv=None) -> None:
     asyncio.run(serve(config, sock))
 
 
-async def serve(config: TrainingConfig, sock, also_stop: Sequence[uvicorn.Server] = ()) -> None:
-    """Serve the engine until SIGTERM/SIGINT; then unregister, stop, and flag the servers in
-    `also_stop` (a gateway sharing this process) to stop after it."""
+async def serve(config: TrainingConfig, sock, also_stop: Optional["GatewayServers"] = None) -> None:
+    """Serve the engine until SIGTERM/SIGINT; then unregister, stop, and stop `also_stop` (a gateway sharing this
+    process) after it. A second signal forces both."""
     name, socket_path = config.engine.name, config.engine.socket
     if name is None or socket_path is None:
         raise RuntimeError("an engine needs a name and a socket")
@@ -85,12 +84,8 @@ async def serve(config: TrainingConfig, sock, also_stop: Sequence[uvicorn.Server
     if config.engine.control_socket:
         register = RegisterClient(config.engine, config.auth, config.backend.backend_type)
     app.state.gateway_client = register   # the routers announce the samplers they mint through it
-    server = uvicorn.Server(uvicorn.Config(
-        app, uds=socket_path, log_level=config.server.log_level.lower(),
-        access_log=config.server.access_log, timeout_keep_alive=KEEPALIVE_S,
-    ))
+    server = signal_free_server(app, config, "on")
     serving = asyncio.create_task(server.serve(sockets=[sock]))
-    await asyncio.sleep(0)   # serve() has begun: uvicorn installed its signal handlers; ours go on top of them
     stopping = False
 
     async def stop() -> None:
@@ -102,11 +97,13 @@ async def serve(config: TrainingConfig, sock, also_stop: Sequence[uvicorn.Server
             await register.close()   # leave the gateway before the models go: no request lands on a dying engine
         server.should_exit = True
 
-    # Ours, not uvicorn's: a signal uvicorn captured is re-raised when serve() returns and ends the
-    # process before anything after it runs; with these installed it captures none.
     loop = asyncio.get_running_loop()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, lambda: loop.create_task(stop()))
+
+    def force() -> None:
+        server.should_exit = server.force_exit = True
+        if also_stop is not None:
+            also_stop.force()
+    on_stop_signals(lambda: loop.create_task(stop()), force)
     while not server.started and not serving.done():
         await asyncio.sleep(0.05)
     if serving.done():      # startup failed, or a signal came first; serve() carries any error
@@ -117,8 +114,8 @@ async def serve(config: TrainingConfig, sock, also_stop: Sequence[uvicorn.Server
     await serving
     if register is not None:
         await register.close()
-    for other in also_stop:
-        other.should_exit = True
+    if also_stop is not None:
+        also_stop.stop()
 
 
 if __name__ == "__main__":
