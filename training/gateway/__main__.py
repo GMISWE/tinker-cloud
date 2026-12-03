@@ -9,7 +9,7 @@ import os
 import sys
 
 from ..config import get_config, set_config
-from .serve import serve, supervise
+from .serve import preflight, serve, supervise
 from .sockets import SocketBusy, bind_tcp_socket, bind_unix_socket
 
 
@@ -30,7 +30,11 @@ def main(argv=None) -> None:
     parser.add_argument("--pool", type=_positive, default=None, help="max connections to one engine, per worker")
     args = parser.parse_args(argv)
 
-    config = get_config()
+    try:
+        config = get_config()
+    except ValueError as exc:   # pydantic's ValidationError is one; the message names the field
+        print(f"gateway: {exc}", file=sys.stderr)
+        sys.exit(1)
     if args.host is not None:
         config.server.host = args.host
     if args.port is not None:
@@ -53,6 +57,7 @@ def main(argv=None) -> None:
         sys.exit(1)
     sdk = bind_tcp_socket(config.server.host, config.server.port)
     if config.gateway.workers == 1:
+        preflight(config)   # supervise() runs it for N workers
         asyncio.run(serve(config, sdk, control))
     else:
         sys.exit(supervise(config, sdk, control))

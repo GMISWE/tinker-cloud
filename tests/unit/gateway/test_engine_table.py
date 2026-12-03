@@ -1,0 +1,440 @@
+"""Two stand-in engines behind one in-process gateway: routing by the engines table, by an id's engine and by the
+gateway's record of a create-via-load; DOWN engines' ids answered by the gateway; capabilities and the views
+over every engine's records answered by the gateway; and the table without TINKERCLOUD_ENGINES."""
+import asyncio
+import contextlib
+import os
+import re
+import socket
+import sqlite3
+import time
+
+import orjson
+import pytest
+import zstandard
+
+from training.config import EngineEntry, EnginesTable, TrainingConfig
+from training.gateway import routing
+from training.gateway.app import GatewayRefused, open_shared
+from training.gateway.registry import Registry, RegistryConflict
+from training.gateway.sessions import SessionStore
+from training.models.responses import CAPABILITIES_VERSION, SERVER_FEATURES
+
+from .support import Harness, RecordingEngine, run, serve_uds
+
+TABLE = EnginesTable(entries=[EngineEntry(name="a", backend="fake", base_models=["fake/a"]),
+                              EngineEntry(name="b", backend="fake", base_models=["fake/b"])])
+HEX = "0123456789abcdef"
+MA, MB, RB = f"model_a_{HEX}", f"model_b_{HEX}", f"req_b_{HEX}"
+CROSS = [("GET", "/api/v1/training_runs"), ("GET", "/api/v1/checkpoints"),
+         ("GET", "/api/v1/billing/usage/checkpoints/current"), ("POST", "/api/v1/cleanup_futures")]
+AGNOSTIC = [("POST", "/api/v1/client/config"), ("POST", "/api/v1/client/dynamic_config"),
+            ("POST", "/api/v1/telemetry"), ("GET", "/api/v1/healthz"), ("GET", "/api/v1/some_new_route")]
+
+
+def _create(session_id: str, base_model: str, seq: int = 0) -> dict:
+    return {"session_id": session_id, "model_seq_id": seq, "base_model": base_model, "lora_config": {"rank": 2},
+            "optimizer_config": {"type": "adamw"}}
+
+
+def _paths(engine: RecordingEngine) -> list:
+    return [q["path"] for q in engine.requests]
+
+
+class Two:
+    """A gateway over TABLE, engines `a` and `b` on their own sockets, both registered."""
+
+    def __init__(self, tmp: str, engines=TABLE) -> None:
+        self.h = Harness(tmp, engines=engines)
+        self.a, self.b = RecordingEngine(), RecordingEngine()
+        self.sock = {"a": os.path.join(tmp, "a.1.sock"), "b": os.path.join(tmp, "b.1.sock")}
+
+    @contextlib.asynccontextmanager
+    async def serving(self, models=None):
+        """`models`: name -> the base models the engine declares."""
+        models = models or {}
+        try:
+            async with serve_uds(self.a, self.sock["a"]), serve_uds(self.b, self.sock["b"]):
+                for name in ("a", "b"):
+                    r = await self.h.register(name, self.sock[name], supported_models=models.get(name))
+                    assert r.status_code == 200, r.text
+                yield self.h
+        finally:
+            await self.h.close()
+
+    def down(self, name: str) -> None:
+        """What the gateway records when `name`'s socket refuses a fresh connect."""
+        row = self.h.registry.get(name)
+        assert row is not None
+        self.h.registry.mark_down(row)
+
+
+def test_a_create_goes_to_the_engine_its_base_model_names_and_an_unlisted_one_is_400(tmp_path):
+    """Catches routing a create by anything but the table (the first engine took every create), and a base
+    model no entry lists reaching an engine."""
+    async def main():
+        t = Two(str(tmp_path))
+        async with t.serving() as h:
+            sid = await h.create_session()
+            ra = await h.post_json("/api/v1/create_model", _create(sid, "fake/a", 0))
+            rb = await h.post_json("/api/v1/create_model", _create(sid, "fake/b", 1))
+            assert ra.json()["model_id"].startswith("model_a_") and rb.json()["model_id"].startswith("model_b_")
+            assert _paths(t.a) == ["/api/v1/create_model"] and _paths(t.b) == ["/api/v1/create_model"]
+            r = await h.post_json("/api/v1/create_model", _create(sid, "fake/c", 2))
+            assert r.status_code == 400 and "'fake/c'" in r.json()["error"], r.text
+            assert len(t.a.requests) == 1 and len(t.b.requests) == 1
+    run(main())
+
+
+def test_without_a_table_one_engine_of_any_name_serves_every_base_model_and_a_second_name_is_409(tmp_path):
+    """Catches the unset table tied to the backend's name (an engine named otherwise left running unregistered),
+    and a second engine admitted beside the first."""
+    async def main():
+        h = Harness(str(tmp_path), engines=None)
+        sock = os.path.join(str(tmp_path), "zed.1.sock")
+        try:
+            async with serve_uds(h.engine, sock):
+                assert (await h.register("zed", sock)).status_code == 200
+                r = await h.register("other", os.path.join(str(tmp_path), "other.1.sock"))
+                assert r.status_code == 409 and "'zed'" in r.json()["error"] and "'other'" in r.json()["error"], r.text
+                assert [e.name for e in h.registry.rows()] == ["zed"]
+                sid = await h.create_session()
+                r = await h.post_json("/api/v1/create_model", _create(sid, "any/model"))
+                assert r.status_code == 200 and r.json()["model_id"].startswith("model_zed_"), r.text
+                assert (await h.register("zed", os.path.join(str(tmp_path), "zed.2.sock"), pid=5)).status_code == 200
+        finally:
+            await h.close()
+    run(main())
+
+
+def test_a_down_engines_ids_are_404_and_its_socket_receives_nothing(tmp_path):
+    """Catches a request for a DOWN engine's model forwarded (a 503 the SDK retries for hours) or answered
+    without naming the id, on every route that carries an id."""
+    async def main():
+        t = Two(str(tmp_path))
+        async with t.serving() as h:
+            sid = await h.create_session()
+            h.store.add_model(sid, MB, 0, "fake/b", "b")
+            sampler = h.store.add_sampler("smp-1", sid, MB, "fake/b", None, None)
+            h.gateway.samplers.put(sampler)
+            t.down("b")
+            sent = []
+            for path in sorted(routing.BODY_ID_OPS):
+                sent.append(("POST", path, {"model_id": MB, "request_id": RB}))
+            for path in ("/api/v1/asample", "/api/v1/sample", "/api/v1/create_sampling_client"):
+                sent.append(("POST", path, {"sampling_session_id": "smp-1"}))
+            sent.append(("POST", "/api/v1/retrieve_futures", {"target": {"sampling_session_id": "smp-1"}}))
+            sent += [("POST", f"/api/v1/retrieve_future/{RB}", {"request_id": RB}),
+                     ("GET", f"/api/v1/training_runs/{MB}", None), ("GET", f"/api/v1/training_runs/{MB}/checkpoints", None),
+                     ("GET", f"/api/v1/external_weights/{MB}/n/adapter_config.json", None),
+                     ("GET", f"/api/v1/get_tokenizer?model_id={MB}", None)]
+            for method, path, doc in sent:
+                if method == "GET":
+                    r = await h.get(path)
+                else:
+                    r = await h.post_json(path, doc)
+                assert r.status_code == 404, (path, r.text)
+                assert MB in r.json()["error"] or RB in r.json()["error"], (path, r.text)
+            assert t.b.requests == []
+            # an UP engine's unknown id is forwarded, and its 404 relayed
+            t.a.answers["/api/v1/forward_backward"] = 404
+            r = await h.post_json("/api/v1/forward_backward", {"model_id": MA})
+            assert r.status_code == 404 and r.json()["error"] == "engine says 404", r.text
+            assert _paths(t.a) == ["/api/v1/forward_backward"]
+    run(main())
+
+
+def test_a_down_engines_model_is_reaped_without_a_delete_and_counts_no_checkpoints(tmp_path):
+    """Catches a reap that retries a delete to a dead engine forever, and a session search that fails the whole
+    page with 503 for one run on a DOWN engine."""
+    async def main():
+        t = Two(str(tmp_path))
+        async with t.serving() as h:
+            sid = await h.create_session()
+            h.store.add_model(sid, MB, 0, "fake/b", "b")
+            t.down("b")
+            r = await h.post_json("/api/v1/sessions/search", {"session_id": sid})
+            assert r.status_code == 200 and r.json()["sessions"][0]["checkpoints_count"] == 0, r.text
+            assert _paths(t.b) == []
+            await h.gateway.free_model(MB, "test")
+            assert t.b.requests == [] and MB not in h.store.model_ids()
+            assert h.store.claim_expired(-1) == []
+    run(main())
+
+
+def test_capabilities_are_the_gateways_from_the_registrations_filtered_by_the_table(tmp_path):
+    """Catches capabilities forwarded to one engine (the other's models missing), a model listed by an engine the
+    table does not give it, and a DOWN engine's models dropped (their creates answer 503 and are retried)."""
+    async def main():
+        empty = Harness(str(tmp_path / "none"), engines=TABLE)
+        try:
+            assert (await empty.get("/api/v1/get_server_capabilities")).status_code == 503
+        finally:
+            await empty.close()
+        t = Two(str(tmp_path))
+        async with t.serving({"a": ["fake/a", "fake/b"], "b": ["fake/b", "fake/x"]}) as h:
+            for state in ("both up", "b down"):
+                r = await h.get("/api/v1/get_server_capabilities")
+                assert r.status_code == 200, (state, r.text)
+                doc = r.json()
+                assert sorted(m["model_name"] for m in doc["supported_models"]) == ["fake/a", "fake/b"], (state, doc)
+                assert doc["features"] == SERVER_FEATURES and doc["version"] == CAPABILITIES_VERSION
+                t.down("b")
+            assert t.a.requests == [] and t.b.requests == []
+    run(main())
+
+
+def test_the_views_over_every_engines_records_are_501_with_two_engines_and_forwarded_with_one(tmp_path):
+    """Catches a list answered by one engine alone: the SDK cannot tell it is missing the other's records."""
+    async def main():
+        t = Two(str(tmp_path))
+        async with t.serving() as h:
+            for state in ("both up", "b down"):
+                for method, path in CROSS:
+                    r = await (h.get(path) if method == "GET" else h.post_json(path, {}))
+                    assert r.status_code == 501 and "two or more engines" in r.json()["error"], (state, path, r.text)
+                t.down("b")
+            assert t.a.requests == [] and t.b.requests == []
+            assert (await h.control.delete("/engines/b", params={"socket": t.sock["b"]})).status_code == 204
+            for method, path in CROSS:
+                r = await (h.get(path) if method == "GET" else h.post_json(path, {}))
+                assert r.status_code == 200, (path, r.text)
+            assert _paths(t.a) == [p for _, p in CROSS]
+    run(main())
+
+
+def test_a_route_no_engine_owns_goes_to_the_first_up_engine_by_name(tmp_path):
+    """Catches such a route sent to a DOWN engine (a 503 for a call any engine answers), or to none."""
+    async def main():
+        t = Two(str(tmp_path))
+        async with t.serving() as h:
+            for method, path in AGNOSTIC:
+                r = await (h.get(path) if method == "GET" else h.post_json(path, {}))
+                assert r.status_code == 200, (path, r.text)
+            assert _paths(t.a) == [p for _, p in AGNOSTIC] and t.b.requests == []
+            t.down("a")
+            for method, path in AGNOSTIC:
+                r = await (h.get(path) if method == "GET" else h.post_json(path, {}))
+                assert r.status_code == 200, (path, r.text)
+            assert _paths(t.b) == [p for _, p in AGNOSTIC]
+            t.down("b")
+            r = await h.post_json("/api/v1/client/config", {})
+            assert r.status_code == 503, r.text
+    run(main())
+
+
+def test_a_create_via_load_id_routes_by_the_gateways_record(tmp_path):
+    """Catches a create-via-load id (it names no engine) sent to the first engine by name instead of the one
+    that holds it, an unrecorded one sent anywhere, its reap's delete sent elsewhere, and a load whose base
+    model the table gives another engine than its checkpoint's."""
+    async def main():
+        t = Two(str(tmp_path))
+        t.h.cfg.session_timeout_s = 0.2
+        t.h.cfg.session_reap_interval_s = 0.05
+        async with t.serving() as h:
+            sid = await h.create_session()
+            r = await h.post_json("/api/v1/load_weights", {"session_id": sid, "model_seq_id": 0,
+                                                           "path": f"tinker://{MB}/weights/w"})
+            assert r.status_code == 200, r.text
+            loaded = f"{sid}:train:0"
+            assert h.store.engine_of_model(loaded) == "b" and _paths(t.b) == ["/api/v1/load_weights"]
+            r = await h.post_json("/api/v1/forward_backward", {"model_id": loaded})
+            assert r.status_code == 200 and _paths(t.b)[-1] == "/api/v1/forward_backward" and t.a.requests == []
+            r = await h.post_json("/api/v1/forward_backward", {"model_id": f"{sid}:train:9"})
+            assert r.status_code == 404 and f"{sid}:train:9" in r.json()["error"], r.text
+            assert len(t.b.requests) == 2 and t.a.requests == []
+            r = await h.post_json("/api/v1/load_weights", {"session_id": sid, "model_seq_id": 1, "base_model": "fake/a",
+                                                           "path": f"tinker://{MB}/weights/w"})
+            assert r.status_code == 400 and "'a'" in r.json()["error"] and "'b'" in r.json()["error"], r.text
+            assert len(t.b.requests) == 2 and h.store.engine_of_model(f"{sid}:train:1") is None
+            deleted = []
+            t.b.on_request = lambda q: deleted.append(orjson.loads(q["body"])["model_id"]) \
+                if q["path"] == "/api/v1/delete_model" else None
+            await h.gateway.start()
+            for _ in range(40):
+                if deleted:
+                    break
+                await asyncio.sleep(0.05)
+            assert deleted == [loaded] and "/api/v1/delete_model" not in _paths(t.a)
+    run(main())
+
+
+def _null_engine_store(path) -> str:
+    """A store an earlier release wrote: a create-via-load model recorded with no engine. Returns its id."""
+    store = SessionStore(path)
+    sid = store.create_session([], {}, "t", None)
+    store.add_model(sid, f"{sid}:train:0", 0, "fake/tiny", "fake")
+    store.settle_model(f"{sid}:train:0", True)
+    store.close()
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        conn.execute("UPDATE session_models SET engine = NULL")
+        conn.commit()
+    return f"{sid}:train:0"
+
+
+def test_a_model_recorded_without_an_engine_goes_to_the_one_engine(tmp_path):
+    """Catches such a model answered 404 (no record) after the upgrade, though its engine still holds it."""
+    async def main():
+        loaded = _null_engine_store(tmp_path / "sessions.db")
+        h = Harness(str(tmp_path), store=SessionStore(tmp_path / "sessions.db"))
+        try:
+            async with serve_uds(h.engine, h.engine_socket):
+                assert (await h.register()).status_code == 200
+                assert h.store.engine_of_model(loaded) == "fake" and h.store.unassigned_models() == []
+                r = await h.post_json("/api/v1/forward_backward", {"model_id": loaded})
+                assert r.status_code == 200 and h.engine.requests[-1]["path"] == "/api/v1/forward_backward", r.text
+        finally:
+            await h.close()
+    run(main())
+
+
+def test_two_engines_refuse_to_start_over_an_earlier_releases_files(tmp_path):
+    """Catches a gateway of several engines serving while a model has no engine to route to, or while an
+    earlier release's records sit where no engine reads them (a checkpoint answers "not found")."""
+    cfg = TrainingConfig()
+    cfg.storage.metadata_dir = tmp_path
+    cfg.engines = TABLE
+    _null_engine_store(tmp_path / "sessions.db")
+    with pytest.raises(GatewayRefused, match=re.escape("1 model(s)")):
+        open_shared(cfg)
+    with contextlib.closing(sqlite3.connect(tmp_path / "sessions.db")) as conn:
+        conn.execute("UPDATE session_models SET engine = 'a'")
+        conn.commit()
+    (tmp_path / "training_runs").mkdir()
+    with pytest.raises(GatewayRefused, match=re.escape(str(tmp_path / "training_runs"))):
+        open_shared(cfg)
+    (tmp_path / "training_runs").rmdir()
+    registry, store = open_shared(cfg)
+    store.close()
+    registry.close()
+
+
+def test_down_only_on_a_refused_connect_or_a_gone_socket_and_only_that_registration(tmp_path):
+    """Catches DOWN judged from a missed heartbeat (a busy engine's models would answer 404, which the SDK never
+    retries), DOWN missed for a socket file that is gone or refuses, and an engine closing a connection before
+    it answers read as DOWN or the request sent again."""
+    async def main():
+        t = Two(str(tmp_path), engines=TABLE)
+        h = t.h
+        try:
+            async with serve_uds(t.a, t.sock["a"]):
+                assert (await h.register("a", t.sock["a"])).status_code == 200
+                # b's socket file was never made: gone
+                assert (await h.register("b", os.path.join(str(tmp_path), "b.gone.sock"))).status_code == 200
+                r = await h.post_json("/api/v1/forward_backward", {"model_id": MB})
+                assert r.status_code == 404 and MB in r.json()["error"], r.text
+                assert not h.registry.get("b").up and h.registry.get("a").up
+                # b again, on a file nothing listens on: refused
+                refusing = os.path.join(str(tmp_path), "b.refuses.sock")
+                bound = socket.socket(socket.AF_UNIX)
+                bound.bind(refusing)
+                try:
+                    assert (await h.register("b", refusing, pid=5)).status_code == 200
+                    assert h.registry.get("b").up   # a new registration starts UP
+                    r = await h.post_json("/api/v1/forward_backward", {"model_id": MB})
+                    assert r.status_code == 404, r.text
+                    assert not h.registry.get("b").up
+                finally:
+                    bound.close()
+                # heartbeats stopped: still UP, still served
+                await asyncio.sleep(1.0)   # no heartbeat for ten intervals of an engine beating every 0.1 s
+                assert h.registry.get("a").up and h.registry.get("a").as_dict(time.time())["heartbeat_age_s"] >= 1.0
+                r = await h.post_json("/api/v1/forward_backward", {"model_id": MA})
+                assert r.status_code == 200, r.text
+                assert (await h.get("/health")).json()["engines"][0] == {"name": "a", "state": "UP"}
+        finally:
+            await h.close()
+    run(main())
+
+
+def test_health_lists_every_engine_and_answers_within_two_seconds_with_two_hung(tmp_path):
+    """Catches engines asked one after another (two hung engines: 3 s), an UP engine whose socket refuses
+    listed UP, and a DOWN engine's or a keyless caller's model list."""
+    async def main():
+        table = EnginesTable(entries=[EngineEntry(name=n, backend="fake", base_models=[f"fake/{n}"]) for n in "abcd"])
+        h = Harness(str(tmp_path), engines=table)
+        hung = []
+
+        async def never(reader, writer):
+            hung.append(writer)
+            await asyncio.Event().wait()
+
+        socks = {n: os.path.join(str(tmp_path), f"{n}.1.sock") for n in "abcd"}
+        servers = [await asyncio.start_unix_server(never, path=socks[n]) for n in "cd"]
+        live = RecordingEngine()
+        live.model_ids = [MA]
+        try:
+            async with serve_uds(live, socks["a"]):
+                for n in "abcd":   # b's socket file does not exist
+                    assert (await h.register(n, socks[n])).status_code == 200
+                t0 = time.monotonic()
+                r = await h.get("/health")
+                took = time.monotonic() - t0
+                assert r.status_code == 200 and took < 2.0, (r.text, took)
+                engines = {e["name"]: e for e in r.json()["engines"]}
+                assert [engines[n]["state"] for n in "abcd"] == ["UP", "DOWN", "UP", "UP"], engines
+                assert "error" not in engines["a"] and all("engine " + n in engines[n]["error"] for n in "cd"), engines
+                assert r.json()["model_ids"] == [MA], r.text
+                assert (await h.get("/health", key="")).json()["model_ids"] is None
+        finally:
+            for w in hung:
+                w.close()
+            for s in servers:
+                s.close()
+                await s.wait_closed()
+            await h.close()
+    run(main())
+
+
+def test_a_zstd_proto_body_and_a_create_via_load_id_route_to_their_own_engine(tmp_path):
+    """Catches a compressed forward_backward sent to the first engine by name (its body was not opened), and a
+    create-via-load model_id overridden by a later field that names another engine's checkpoint."""
+    async def main():
+        t = Two(str(tmp_path))
+        async with t.serving() as h:
+            raw = b"\x0a" + bytes([len(MB)]) + MB.encode() + b"\x12\x04abcd" * 1000   # field 1, then the rest
+            r = await h.post("/api/v1/forward_backward", zstandard.ZstdCompressor().compress(raw),
+                             **{"content-type": "application/x-protobuf", "content-encoding": "zstd"})
+            assert r.status_code == 200, r.text
+            assert _paths(t.b) == ["/api/v1/forward_backward"] and t.a.requests == []
+            sid = await h.create_session()
+            h.store.add_model(sid, f"{sid}:train:0", 0, "fake/b", "b")
+            r = await h.post_json("/api/v1/load_weights", {"model_id": f"{sid}:train:0", "seq_id": 1,
+                                                           "path": f"tinker://{MA}/weights/w"})
+            assert r.status_code == 200 and _paths(t.b)[-1] == "/api/v1/load_weights" and t.a.requests == [], r.text
+    run(main())
+
+
+def test_without_a_table_two_workers_cannot_each_admit_a_name(tmp_path):
+    """Catches the one-engine check read before the write: a worker that has not yet seen another's
+    registration admits a second name."""
+    a, b = Registry(tmp_path / "engines.db"), Registry(tmp_path / "engines.db")
+    a.register("x", "fake", None, "/tmp/x.sock", 1, False, [], alone=True)
+    with pytest.raises(RegistryConflict, match="'x'"):
+        b.register("y", "fake", None, "/tmp/y.sock", 2, False, [], alone=True)   # b never refreshed
+    assert b.register("x", "fake", None, "/tmp/x.2.sock", 3, False, [], alone=True).pid == 3
+
+
+def test_an_engine_whose_health_body_is_no_health_is_listed_with_an_error(tmp_path):
+    """Catches the gateway's /health turned into a 500 by one engine's body."""
+    async def main():
+        h = Harness(str(tmp_path))
+
+        async def garbled(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 3\r\n\r\nnot")
+            await writer.drain()
+            writer.close()
+
+        server = await asyncio.start_unix_server(garbled, path=h.engine_socket)
+        try:
+            await h.register()
+            r = await h.get("/health")
+            assert r.status_code == 200, r.text
+            [entry] = r.json()["engines"]
+            assert entry["state"] == "UP" and "engine fake" in entry["error"], r.text
+        finally:
+            server.close()
+            await server.wait_closed()
+            await h.close()
+    run(main())

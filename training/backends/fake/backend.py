@@ -19,8 +19,8 @@ Set FAKE_BACKEND_TRACE=<path> to append one JSON line per backend call
 Set FAKE_BACKEND_GATE=<dir> to hold a model's create while <dir>/<model_id>.hold
 exists, fail it when <dir>/<model_id>.fail exists, fail a checkpoint load into it
 when <dir>/<model_id>.load.fail exists, fail a forward of it when
-<dir>/<model_id>.forward.fail exists, and hold its delete while
-<dir>/<model_id>.delete.hold exists.
+<dir>/<model_id>.forward.fail exists, hold its forward_backward while
+<dir>/<model_id>.fb.hold exists, and hold its delete while <dir>/<model_id>.delete.hold exists.
 """
 import asyncio
 import json
@@ -181,6 +181,9 @@ class FakeBackend(TrainingBackend[FakeHandle]):
     async def forward_backward(self, handle: FakeHandle, data: List[Datum], loss_fn: str,
                                loss_fn_config: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
         h = self._handle(handle, "forward_backward")
+        if self._gate:
+            while (Path(self._gate) / f"{h.model_id}.fb.hold").exists():
+                await asyncio.sleep(0.02)
         outputs, loss = self._outputs(data)
         h.pending += 1
         self._trace("forward_backward", h.model_id, n=len(data), loss_fn=loss_fn, loss_fn_config=loss_fn_config)

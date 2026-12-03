@@ -13,12 +13,12 @@ from training.gateway.registry import Registry
 from training.gateway.sessions import SessionStore
 
 from .support import API_KEY, Harness, config, run, serve_uds
-from .test_registry import ROW
+from .test_registry import GONE, ROW, TABLE
 from .test_registry_models import _create
 
 
 def _engines(registry: Registry) -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=control_face(registry)), base_url="http://gateway")
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=control_face(registry, TABLE)), base_url="http://gateway")
 
 
 def test_a_name_an_id_cannot_hold_is_refused_at_registration():
@@ -69,7 +69,7 @@ def test_a_registry_file_another_worker_holds_is_503(tmp_path):
             async with _engines(registry) as c:
                 assert (await c.post("/engines/register", json=ROW)).status_code == 503
                 assert (await c.post("/engines/fake/heartbeat")).status_code == 503
-                assert (await c.delete("/engines/fake")).status_code == 503
+                assert (await c.delete("/engines/fake", params=GONE)).status_code == 503
         finally:
             holder.execute("ROLLBACK")
             holder.close()
