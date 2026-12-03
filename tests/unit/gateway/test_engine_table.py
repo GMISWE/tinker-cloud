@@ -542,3 +542,17 @@ def test_a_registration_marked_down_twice_is_logged_once(caplog):
         registry.mark_down(registry.get("fake"))
     assert [r.getMessage() for r in caplog.records if "marked DOWN" in r.getMessage()] == [
         "Engine fake marked DOWN: its socket /tmp/fake.2.sock refuses connections"]
+
+
+def test_a_trailing_slash_routes_as_the_path_without_it(tmp_path):
+    """Catches `/x/` missing every exact-path decision: a cross-engine list answered by one engine, and a
+    forward_backward sent to the first engine by name instead of its model's."""
+    async def main():
+        t = Two(str(tmp_path))
+        async with t.serving() as h:
+            for method, path in CROSS:
+                r = await (h.get(path + "/") if method == "GET" else h.post_json(path + "/", {}))
+                assert r.status_code == 501 and "two or more engines" in r.json()["error"], (path, r.text)
+            r = await h.post_json("/api/v1/forward_backward/", {"model_id": MB})
+            assert r.status_code == 200 and _paths(t.b) == ["/api/v1/forward_backward"] and t.a.requests == [], r.text
+    run(main())
