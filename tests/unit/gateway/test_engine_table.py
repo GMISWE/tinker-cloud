@@ -614,3 +614,37 @@ def test_an_unrecorded_create_via_load_id_goes_to_the_one_engine(tmp_path):
             assert r.status_code == 404 and "s0:train:3" in r.json()["error"], r.text
             assert t.a.requests == [] and t.b.requests == []
     run(main())
+
+
+def test_an_id_of_an_earlier_shape_goes_to_the_one_engine(tmp_path):
+    """Catches a one-engine gateway answering 503 "no engine registered", with its engine UP, for a checkpoint
+    whose id names no engine (an earlier release's `model_<hex>`)."""
+    async def main():
+        path = "tinker://model_0123456789abcdef/sampler_weights/x"
+        h = Harness(str(tmp_path))
+        try:
+            async with serve_uds(h.engine, h.engine_socket):
+                assert (await h.register()).status_code == 200
+                sid = await h.create_session()
+                r = await h.post_json("/api/v1/create_sampling_session",
+                                      {"session_id": sid, "sampling_session_seq_id": 0, "model_path": path})
+                assert r.status_code == 200, r.text
+                assert [q["path"] for q in h.engine.requests] == ["/api/v1/resolve_sampler_target"]   # its checkpoint, asked of the engine
+        finally:
+            await h.close()
+    run(main())
+
+
+def test_a_reap_whose_engine_lookup_meets_a_busy_registry_does_not_raise(tmp_path):
+    """Catches the reap's engine lookup raising on a busy engines.db: the reaper's free must never raise."""
+    async def main():
+        h = Harness(str(tmp_path), engines=None)
+
+        def busy():
+            raise RegistryUnavailable("database is locked")
+        h.registry.refresh = busy
+        try:
+            await h.gateway.free_model("s9:train:0", "test")   # no row cached: the lookup re-reads, and fails
+        finally:
+            await h.close()
+    run(main())
