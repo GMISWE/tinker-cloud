@@ -288,6 +288,44 @@ def test_a_model_recorded_without_an_engine_goes_to_the_one_engine(tmp_path):
     run(main())
 
 
+def test_a_gateway_restarted_beside_a_registered_engine_fills_the_rows_without_an_engine(tmp_path):
+    """Catches the fill run only on a registration: a gateway upgraded while its engine stays registered (and
+    heartbeats, never registering again) answers 404 for that engine's live model."""
+    async def main():
+        loaded = _null_engine_store(tmp_path / "sessions.db")
+        registry = Registry()
+        h0 = Harness(str(tmp_path))   # only for its engine_socket path
+        await h0.close()
+        registry.register("fake", "fake", [], h0.engine_socket, 4242, False, [])
+        h = Harness(str(tmp_path), store=SessionStore(tmp_path / "sessions.db"), registry=registry)
+        try:
+            async with serve_uds(h.engine, h.engine_socket):
+                assert h.store.engine_of_model(loaded) == "fake"
+                r = await h.post_json("/api/v1/forward_backward", {"model_id": loaded})
+                assert r.status_code == 200 and h.engine.requests[-1]["path"] == "/api/v1/forward_backward", r.text
+        finally:
+            await h.close()
+    run(main())
+
+
+def test_a_reap_reads_the_registry_again_before_it_takes_a_down_row_as_the_model_gone(tmp_path):
+    """Catches a worker whose cached row is DOWN confirming a reap without a delete, while another worker has
+    taken the engine's new registration: the model would stay on the engine, holding its memory."""
+    async def main():
+        t = Two(str(tmp_path))
+        async with t.serving() as h:
+            sid = await h.create_session()
+            h.store.add_model(sid, MB, 0, "fake/b", "b")
+            t.down("b")
+            # another worker's registration of b, which this worker's cache has not read yet
+            h.registry._conn.execute("UPDATE engines SET down_at = NULL, pid = 9999, registered_at = ? "
+                                     "WHERE name = 'b'", (time.time(),))
+            assert not h.registry.get("b").up
+            await h.gateway.free_model(MB, "test")
+            assert _paths(t.b) == ["/api/v1/delete_model"], _paths(t.b)
+    run(main())
+
+
 def test_two_engines_refuse_to_start_over_an_earlier_releases_files(tmp_path):
     """Catches a gateway of several engines serving while a model has no engine to route to, or while an
     earlier release's records sit where no engine reads them (a checkpoint answers "not found")."""

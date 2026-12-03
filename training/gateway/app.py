@@ -137,6 +137,8 @@ class Gateway:
         self.engines = config.engines   # None: TINKERCLOUD_ENGINES unset
         self.decider = Decider(keys, config.auth.api_key_header, registry, self.engines, self.samplers, store)
         if config.one_engine():   # rows written before the store named engines belong to the one engine
+            for row in registry.rows():   # an engine that registered before this gateway started
+                store.fill_engine(row.name)
             registry.on_register(lambda row: store.fill_engine(row.name))
         self.reaper = ModelReaper(self.free_model)
         self._tasks: List[asyncio.Task] = []
@@ -240,7 +242,18 @@ class Gateway:
     async def free_model(self, model_id: str, reason: str) -> None:
         """Delete a model on its engine and acknowledge the reap; never raises (FreeFn's contract)."""
         name = self.decider.model_engine_name(model_id)   # where every request carrying the id went (Decider.decide)
-        engine = self.registry.get(name) if name is not None else None
+        if name is not None:
+            engine = self.registry.get(name)
+            if engine is None or not engine.up:   # another worker may have seen the engine register again
+                try:
+                    self.registry.refresh()
+                except RegistryUnavailable as exc:
+                    logger.warning("Registry unreadable; model %s delete will be retried: %s", model_id, exc)
+                    self.store.retry_reap(model_id)
+                    return
+                engine = self.registry.get(name)
+        else:
+            engine = None
         logger.info("Freeing model %s (%s)", model_id, reason)
         delete_confirmed = False
         if engine is not None and not engine.up:
