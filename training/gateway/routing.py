@@ -146,6 +146,12 @@ def _carried(path: str, query: bytes, content_type: bytes, content_encoding: byt
             yield value
 
 
+def canonical_path(path: str) -> str:
+    """`path` without trailing slashes: the engine's routes have none (it redirects `/x/` to `/x`), and every
+    decision here matches the path exactly, so `/x/` routed as itself would reach an engine `/x` never would."""
+    return path.rstrip("/") or "/"
+
+
 def routed_id(path: str, query: bytes, content_type: bytes, content_encoding: bytes,
               body: Optional[bytes], doc: Optional[dict] = None) -> Optional[Tuple[str, Optional[str]]]:
     """The first id the request carries that decides its engine, in `_carried`'s order: (id, engine name) for

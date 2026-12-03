@@ -180,6 +180,7 @@ class Gateway:
 
     async def handle(self, method: str, path: str, query: bytes, headers: Headers,
                      read_body: ReadBody, stream_body: StreamBody) -> Reply:
+        path = routing.canonical_path(path)
         if routing.reads_body(path):
             body = await read_body()
         else:
