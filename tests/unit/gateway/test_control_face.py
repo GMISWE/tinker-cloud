@@ -1,10 +1,14 @@
 """The control face at its boundary: the registered name is one an id can hold; a failed create's row goes
-only at its own engine's report, whichever worker hears it; a registry file another worker holds is 503, not 500."""
+only at its own engine's report, and a sampler is recorded, whichever worker hears it; a registry file another
+worker holds is 503, not 500; `open_shared` leaves no file half open."""
+import re
 import sqlite3
 
 import httpx
+import pytest
 
-from training.gateway.app import build_faces, control_face
+from training.gateway import app as gateway_app
+from training.gateway.app import build_faces, control_face, open_shared
 from training.gateway.registry import Registry
 from training.gateway.sessions import SessionStore
 
@@ -90,3 +94,38 @@ def test_a_failed_create_reported_to_a_worker_that_has_not_refreshed_is_dropped(
             assert (await c.delete("/engines/fake/models/model_fake_0123456789abcdef")).status_code == 204
         assert faces.gateway.store.session_of_model("model_fake_0123456789abcdef") is None
     run(main())
+
+
+def test_a_sampler_reported_to_a_worker_that_has_not_refreshed_is_recorded(tmp_path):
+    """Catches `sampler_created` answering from a stale cache: the engine registered through worker A and
+    reports its sampler to worker B before B's next refresh; B's 404 fails the engine's sampler creation."""
+    async def main():
+        stale = Registry(tmp_path / "engines.db")   # worker B: read the file before the registration
+        Registry(tmp_path / "engines.db").register(**ROW)   # worker A
+        faces = build_faces(config(), stale, SessionStore(tmp_path / "sessions.db"))
+        sid = faces.gateway.store.create_session([], {}, "test", None)
+        faces.gateway.store.add_model(sid, "model_fake_0123456789abcdef", 0, "fake/tiny", "fake")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=faces.control), base_url="http://gateway",
+                                     headers={"X-API-Key": API_KEY}) as c:
+            r = await c.post("/engines/fake/samplers", json={
+                "sampler_id": "sampler_fake_0123456789abcdef", "model_id": "model_fake_0123456789abcdef",
+                "pinned_version": None, "model_path": None, "base_model": "fake/tiny"})
+        assert (r.status_code, r.json()) == (200, {"session_id": sid}), r.text
+    run(main())
+
+
+def test_a_store_that_cannot_open_closes_the_registry_opened_before_it(tmp_path, monkeypatch):
+    """Catches `open_shared` leaking the registry's connection when the session store fails to open."""
+    closed = []
+
+    class Recording(Registry):
+        def close(self) -> None:
+            closed.append(self.path)
+            super().close()
+    monkeypatch.setattr(gateway_app, "Registry", Recording)
+    cfg = config()
+    cfg.storage.metadata_dir = tmp_path
+    (tmp_path / "sessions.db").mkdir()   # a directory where the store's file goes
+    with pytest.raises(sqlite3.OperationalError, match=re.escape("unable to open database file")):
+        open_shared(cfg)
+    assert closed == [tmp_path / "engines.db"]

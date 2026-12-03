@@ -1,13 +1,15 @@
 """`python -m training.gateway --workers 2` under its spawn supervisor: a killed worker is replaced and
-the listeners keep answering; SIGTERM stops every worker; a fault every worker would hit at start stops the
+the listeners keep answering; SIGTERM stops every worker; Ctrl-C to the process group drains an open request; a fault every worker would hit at start stops the
 parent before it spawns; a killed parent takes its workers with it; the workers run on the parent's
 configuration, CLI overrides included."""
 import os
 import pickle
 import signal
+import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -45,7 +47,8 @@ def _start(tmp: Path, env: dict):
     port, sock, log = _free_port(), tmp / "gw.sock", tmp / "gateway.log"
     proc = subprocess.Popen([sys.executable, "-m", "training.gateway", "--host", "127.0.0.1", "--port", str(port),
                              "--control-socket", str(sock), "--workers", "2"],
-                            cwd=str(REPO), env=env, stdout=open(log, "w"), stderr=subprocess.STDOUT)
+                            cwd=str(REPO), env=env, stdout=open(log, "w"), stderr=subprocess.STDOUT,
+                            start_new_session=True)   # its own process group, as a terminal gives a command
     return proc, port, sock, log
 
 
@@ -126,3 +129,75 @@ def test_a_killed_supervisor_takes_its_workers_with_it(tmp_path):
     finally:
         if proc.poll() is None:
             proc.kill()
+
+
+def _read_request(conn: socket.socket) -> None:
+    data = b""
+    while b"\r\n\r\n" not in data:
+        data += conn.recv(65536)
+    head, body = data.split(b"\r\n\r\n", 1)
+    headers = head.lower()
+    if b"transfer-encoding: chunked" in headers:
+        while not body.endswith(b"0\r\n\r\n"):
+            body += conn.recv(65536)
+    elif b"content-length:" in headers:
+        length = int(headers.split(b"content-length:")[1].split(b"\r\n")[0])
+        while len(body) < length:
+            body += conn.recv(65536)
+
+
+def test_ctrl_c_to_the_process_group_drains_an_open_request(tmp_path):
+    """Catches the supervisor's stop sent as a signal: Ctrl-C reaches every worker in the terminal's process
+    group, and a SIGTERM relayed after it is a second signal, which forces and drops the open request."""
+    engine_sock = tmp_path / "e.sock"
+    slow, arrived = threading.Event(), threading.Event()
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(engine_sock))
+    listener.listen(64)
+
+    def answer(conn: socket.socket) -> None:
+        with conn:
+            _read_request(conn)
+            if slow.is_set():
+                arrived.set()
+                time.sleep(2)
+            conn.sendall(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n"
+                         b"connection: close\r\n\r\n{}")
+
+    def engine() -> None:
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except OSError:   # the listener closed at the test's end
+                return
+            threading.Thread(target=answer, args=(conn,), daemon=True).start()
+    threading.Thread(target=engine, daemon=True).start()
+    proc, port, sock, log = _start(tmp_path, _env(tmp_path))
+    cleanup = {"json": {"request_ids": ["req_fake_0123456789abcdef"]}}
+    try:
+        _wait(proc, lambda: len(_workers(proc.pid)) == 2 and _serving(log, _workers(proc.pid)), log)
+        with httpx.Client(transport=httpx.HTTPTransport(uds=str(sock)), base_url="http://gateway", timeout=5,
+                          headers={"X-API-Key": KEY}) as control:
+            r = control.post("/engines/register", json={"name": "fake", "backend": "fake", "gpus": None,
+                                                         "socket": str(engine_sock), "pid": os.getpid(),
+                                                         "base_model_sampling": False})
+            assert r.status_code == 200, r.text
+        _wait(proc, lambda: all(_fresh(port, "POST", "/api/v1/cleanup_futures", **cleanup).status_code == 200
+                                for _ in range(10)), log)   # both workers route to the engine
+        slow.set()
+        answered = []
+        request = threading.Thread(target=lambda: answered.append(
+            _fresh(port, "POST", "/api/v1/cleanup_futures", **cleanup).status_code))
+        request.start()
+        assert arrived.wait(10)
+        os.killpg(proc.pid, signal.SIGINT)
+        request.join(15)
+        assert answered == [200], log.read_text()[-3000:]
+        assert proc.wait(timeout=10) == 0, log.read_text()[-3000:]
+        # uvicorn logs this only while it drains open connections; a forced server skips the wait, and the
+        # request above may still finish while the gateway closes (read 2026-12-03: 200 after a forced stop)
+        assert "Waiting for connections to close" in log.read_text(), log.read_text()[-3000:]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        listener.close()

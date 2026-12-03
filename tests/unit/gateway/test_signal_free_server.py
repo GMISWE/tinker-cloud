@@ -1,15 +1,12 @@
-"""Stopping the gateway's servers: a repeated stop still drains open requests, only a second signal forces; the
-shared files are not left half open."""
+"""Stopping the gateway's servers: a repeated stop still drains open requests, only a second signal forces, and
+a server that raises still lets the other drain before the gateway under them stops."""
 import asyncio
 import os
-import re
 import signal
-import sqlite3
 
 import pytest
 
-from training.gateway import app as gateway_app
-from training.gateway.app import build_faces, open_shared
+from training.gateway.app import build_faces
 from training.gateway.signal_free_server import on_stop_signals
 from training.gateway.registry import Registry
 from training.gateway.serve import GatewayServers
@@ -43,18 +40,32 @@ def test_the_first_signal_stops_and_a_later_one_forces():
     assert calls == ["stop", "force", "force"]
 
 
-def test_a_store_that_cannot_open_closes_the_registry_opened_before_it(tmp_path, monkeypatch):
-    """Catches `open_shared` leaking the registry's connection when the session store fails to open."""
-    closed = []
+def test_a_server_that_raises_lets_the_other_drain_before_the_gateway_stops(monkeypatch):
+    """Catches `run` stopping the gateway (its pool, store and registry) under the other server's open requests
+    when one server raises."""
+    servers = GatewayServers(build_faces(config(), Registry(), SessionStore(None)), config())
+    sdk, control = servers.servers
+    order = []
 
-    class Recording(Registry):
-        def close(self) -> None:
-            closed.append(self.path)
-            super().close()
-    monkeypatch.setattr(gateway_app, "Registry", Recording)
-    cfg = config()
-    cfg.storage.metadata_dir = tmp_path
-    (tmp_path / "sessions.db").mkdir()   # a directory where the store's file goes
-    with pytest.raises(sqlite3.OperationalError, match=re.escape("unable to open database file")):
-        open_shared(cfg)
-    assert closed == [tmp_path / "engines.db"]
+    async def draining(sockets):
+        sdk.started = True
+        while not sdk.should_exit:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.1)   # an open request finishing
+        order.append("sdk drained")
+
+    async def failing(sockets):
+        control.started = True
+        await asyncio.sleep(0.05)
+        raise RuntimeError("control server failed")
+    monkeypatch.setattr(sdk, "serve", draining)
+    monkeypatch.setattr(control, "serve", failing)
+    stop = servers.gateway.stop
+
+    async def recording_stop():
+        order.append("gateway stopped")
+        await stop()
+    monkeypatch.setattr(servers.gateway, "stop", recording_stop)
+    with pytest.raises(RuntimeError, match="control server failed"):
+        run(servers.run(None, None))
+    assert order == ["sdk drained", "gateway stopped"]

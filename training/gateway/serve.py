@@ -16,7 +16,7 @@ import socket
 import sqlite3
 import sys
 import time
-from multiprocessing.connection import wait
+from multiprocessing.connection import Connection, wait
 from typing import Callable, Dict, Optional, Sequence, Tuple
 
 from ..config import TrainingConfig, set_config
@@ -28,7 +28,7 @@ from .signal_free_server import SignalFreeServer, on_stop_signals, signal_free_s
 # is a fault a restart repeats, handed to whatever runs the gateway
 DEATHS_CAP = 5
 DEATHS_WINDOW_S = 10.0
-STOP_GRACE_S = 5.0   # SIGTERM to SIGKILL for a worker that does not stop
+STOP_GRACE_S = 5.0   # the stop to SIGKILL for a worker that does not stop
 _PR_SET_PDEATHSIG = 1   # <linux/prctl.h>
 
 
@@ -64,7 +64,10 @@ class GatewayServers:
                 serving()
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             self.stop()
-            await asyncio.gather(*tasks)
+            # both drained before the gateway under them stops, even when one raised
+            for result in await asyncio.gather(*tasks, return_exceptions=True):
+                if isinstance(result, BaseException):
+                    raise result
             if not all(server.started for server in self.servers):
                 raise RuntimeError("a gateway listener did not start; its log says why")
         finally:
@@ -74,10 +77,18 @@ class GatewayServers:
 
 
 async def serve(config: TrainingConfig, sdk: socket.socket, control: socket.socket,
-                serving: Optional[Callable[[], None]] = None) -> None:
-    """One gateway worker until SIGTERM or SIGINT."""
+                serving: Optional[Callable[[], None]] = None, supervisor: Optional[Connection] = None) -> None:
+    """One gateway worker until SIGTERM or SIGINT, or until `supervisor` (a pipe's read end) reads EOF: the
+    supervisor's stop is not a signal, so it never counts as the second signal that forces."""
     servers = GatewayServers(build_faces(config), config)
     on_stop_signals(servers.stop, servers.force)
+    if supervisor is not None:
+        loop = asyncio.get_running_loop()
+
+        def supervisor_stopped() -> None:
+            loop.remove_reader(supervisor.fileno())
+            servers.stop()
+        loop.add_reader(supervisor.fileno(), supervisor_stopped)
     await servers.run(sdk, control, serving)
 
 
@@ -90,16 +101,17 @@ def _die_with_parent(parent: int) -> None:
         sys.exit(1)
 
 
-def run_worker(config: TrainingConfig, sdk: socket.socket, control: socket.socket, serving, parent: int) -> None:
-    """A spawned worker's entry: the parent's configuration, CLI overrides included, its two sockets, and the
-    event it sets once both servers accept."""
+def run_worker(config: TrainingConfig, sdk: socket.socket, control: socket.socket, serving, parent: int,
+               supervisor: Connection) -> None:
+    """A spawned worker's entry: the parent's configuration, CLI overrides included, its two sockets, the
+    event it sets once both servers accept, and the pipe whose EOF stops it."""
     _die_with_parent(parent)
     set_config(config)
 
     def now_serving() -> None:
         serving.set()
         print(f"gateway: worker {os.getpid()} serving", file=sys.stderr, flush=True)
-    asyncio.run(serve(config, sdk, control, now_serving))
+    asyncio.run(serve(config, sdk, control, now_serving, supervisor))
 
 
 def preflight(config: TrainingConfig) -> None:
@@ -114,10 +126,6 @@ def preflight(config: TrainingConfig) -> None:
     registry.close()
 
 
-class _Stop(Exception):
-    """SIGTERM or SIGINT reached the supervisor."""
-
-
 def supervise(config: TrainingConfig, sdk: socket.socket, control: socket.socket) -> int:
     """`config.gateway.workers` spawned workers over the bound sockets until SIGTERM or SIGINT (status 0) or a
     fault a replacement would repeat (status 1); see the module docstring."""
@@ -125,24 +133,31 @@ def supervise(config: TrainingConfig, sdk: socket.socket, control: socket.socket
     ctx = multiprocessing.get_context("spawn")
     workers: Dict[int, Tuple[BaseProcess, object]] = {}
     deaths: collections.deque = collections.deque()
+    # the workers' stop: they hold only the read end, so closing the write end (or the parent's death) is EOF
+    stop_reader, stop_writer = ctx.Pipe(duplex=False)
+    # a signal only wakes the loop below; raised from the handler it could land between a worker's start and
+    # its record, and that worker would never be stopped
+    woken, wake = os.pipe()
 
     def spawn() -> None:
         serving = ctx.Event()
-        process = ctx.Process(target=run_worker, args=(config, sdk, control, serving, os.getpid()), name="gateway-worker")
+        process = ctx.Process(target=run_worker, args=(config, sdk, control, serving, os.getpid(), stop_reader),
+                              name="gateway-worker")
         process.start()
         workers[process.sentinel] = (process, serving)
 
     def on_signal(signum, frame) -> None:
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            signal.signal(sig, signal.SIG_IGN)   # one stop; the workers get their own SIGTERM below
-        raise _Stop
+        os.write(wake, b"\0")
 
     previous = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGTERM, signal.SIGINT)}
     try:
         for _ in range(config.gateway.workers):
             spawn()
         while True:
-            for sentinel in wait(list(workers)):
+            ready = wait([woken, *workers])
+            if woken in ready:
+                return 0
+            for sentinel in ready:
                 process, serving = workers.pop(sentinel)
                 process.join()
                 if not serving.is_set():
@@ -158,23 +173,23 @@ def supervise(config: TrainingConfig, sdk: socket.socket, control: socket.socket
                     return 1
                 print(f"gateway: worker {process.pid} died (exit {process.exitcode}); replacing it", file=sys.stderr)
                 spawn()
-    except _Stop:
-        return 0
     finally:
+        stop_writer.close()
         _stop_all([process for process, _ in workers.values()])
+        stop_reader.close()
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+        os.close(woken)
+        os.close(wake)
 
 
 def _stop_all(processes: Sequence[BaseProcess]) -> None:
-    for process in processes:
-        if process.is_alive():
-            process.terminate()
+    """Wait out the workers the closed stop pipe drains, then kill the ones still running."""
     deadline = time.monotonic() + STOP_GRACE_S
     for process in processes:
         process.join(max(deadline - time.monotonic(), 0))
     for process in processes:
         if process.is_alive():
-            print(f"gateway: worker {process.pid} ignored SIGTERM for {STOP_GRACE_S:.0f} s; killing it", file=sys.stderr)
+            print(f"gateway: worker {process.pid} still runs {STOP_GRACE_S:.0f} s after the stop; killing it", file=sys.stderr)
             process.kill()
             process.join()
