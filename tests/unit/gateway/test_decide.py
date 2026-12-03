@@ -7,7 +7,7 @@ from fastapi import FastAPI
 
 from training.config import GatewayConfig
 from training.gateway import forward
-from training.gateway.app import build_app
+from training.gateway.app import build_faces
 from training.gateway.decide import Decider, Reject, Route
 from training.gateway.registry import Registry
 from training.gateway.sessions import SamplerCache, SessionStore
@@ -51,7 +51,7 @@ def test_decide_is_synchronous_and_covers_every_shape():
 
 
 def test_the_sdk_face_is_one_fastapi_app_and_the_config_names_no_server():
-    assert isinstance(build_app(config(), Registry(), SessionStore(None)), FastAPI)
+    assert isinstance(build_faces(config(), Registry(), SessionStore(None)).sdk, FastAPI)
     assert "server" not in GatewayConfig.model_fields
 
 

@@ -9,7 +9,7 @@ import orjson
 import uvicorn
 
 from training.config import TrainingConfig
-from training.gateway.app import build_app
+from training.gateway.app import build_faces
 from training.gateway.registry import Registry
 from training.gateway.sessions import SessionStore
 from training.gateway.sockets import bind_unix_socket
@@ -139,10 +139,11 @@ class Harness:
         self.registry = Registry()
         self.store = store if store is not None else SessionStore(None)
         self.cfg = config(client, **gateway)
-        self.app = build_app(self.cfg, self.registry, self.store)
+        faces = build_faces(self.cfg, self.registry, self.store)
+        self.app = faces.sdk
         self.gateway = self.app.state.gateway
         self.sdk = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://gateway", timeout=30)
-        self.control = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app.state.control), base_url="http://gateway",
+        self.control = httpx.AsyncClient(transport=httpx.ASGITransport(app=faces.control), base_url="http://gateway",
                                          headers={"X-API-Key": API_KEY})   # engines hold the key too
         self.engine = RecordingEngine()
         self.engine_socket = os.path.join(tmp, "fake.sock")

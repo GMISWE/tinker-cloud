@@ -14,13 +14,11 @@ import asyncio
 import os
 import sys
 
-import uvicorn
-
 from .backends.factory import SUPPORTED_BACKENDS
 from .config import CONTROL_SOCKET_ENV, TrainingConfig, get_config, set_config
 from .engine.__main__ import serve as serve_engine
-from .gateway.__main__ import KEEPALIVE_S
-from .gateway.app import build_app
+from .gateway.app import build_faces
+from .gateway.serve import GatewayServers
 from .gateway.sockets import SocketBusy, bind_tcp_socket, bind_unix_socket
 
 
@@ -61,16 +59,13 @@ def main(argv=None) -> None:
 
 async def serve_single(config: TrainingConfig, sdk, control, engine_socket) -> None:
     """The gateway and the engine in one event loop; a signal stops the engine first (it unregisters),
-    then the gateway."""
-    gateway = uvicorn.Server(uvicorn.Config(
-        build_app(config), log_level=config.server.log_level.lower(), access_log=config.server.access_log,
-        timeout_keep_alive=KEEPALIVE_S,
-    ))
-    serving = asyncio.create_task(gateway.serve(sockets=[sdk, control]))
+    then the gateway's two servers."""
+    gateway = GatewayServers(build_faces(config), config)
+    serving = asyncio.create_task(gateway.run(sdk, control))
     try:
-        await serve_engine(config, engine_socket, also_stop=[gateway])
+        await serve_engine(config, engine_socket, also_stop=gateway)
     finally:
-        gateway.should_exit = True
+        gateway.stop()
         await serving
 
 

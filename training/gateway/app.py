@@ -1,23 +1,23 @@
-"""The gateway: the SDK's face on the TCP listener, the control face on the unix socket.
+"""The gateway: the SDK's face on the TCP listener, the control face (engines register and report) on the unix control socket.
 
 The SDK face is a FastAPI app. It answers the session, sampler and health routes itself and
 forwards everything else: `Decider.decide` picks the engine and the headers (the decision),
-`forward.forward` moves the bytes. The control face is a second FastAPI app, with one pydantic
-request model per route, and takes register, heartbeat, unregister and the samplers an engine
-mints. Both faces share one `Gateway`.
+`forward.forward` moves the bytes. The control face is a second FastAPI app, with a pydantic
+request model for each route with a body, and takes register, heartbeat, unregister and the
+samplers an engine mints. Both faces share one `Gateway`; each is served on its own listener
+(`serve.py`), so the control face does not exist on TCP.
 """
 import asyncio
-import contextlib
 import functools
 import logging
 import time
 import uuid
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 import orjson
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, StrictBool, StrictInt
+from pydantic import BaseModel, StrictBool, StrictInt, field_validator
 from starlette.requests import ClientDisconnect
 
 from ..config import TrainingConfig
@@ -47,7 +47,7 @@ from ..models.responses import (
     SessionSearchResponse,
     SessionSummary,
 )
-from ..utils.helpers import BASE_MODEL_SAMPLING_UNSUPPORTED
+from ..utils.helpers import BASE_MODEL_SAMPLING_UNSUPPORTED, valid_engine_name
 from . import routing
 from .decide import Decider, Headers, Reject
 from .forward import EngineResponse, EngineUnreachable, Pool, forward
@@ -300,12 +300,10 @@ class Gateway:
 
 # ------------------------------------------------------------ the SDK face
 
-def sdk_face(gateway: Gateway, engines) -> FastAPI:
-    """The FastAPI app: the SDK's routes, with the control face on the unix listener in front of them."""
-    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, lifespan=_lifespan)
+def sdk_face(gateway: Gateway) -> FastAPI:
+    """The FastAPI app of the SDK's routes."""
+    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
     app.state.gateway = gateway
-    app.state.control = engines
-    app.add_middleware(ListenerSplit, engines=engines)
     store = gateway.store
 
     async def require_key(request: Request) -> None:
@@ -504,6 +502,12 @@ class EngineRegistration(BaseModel):
     pid: int
     base_model_sampling: StrictBool
 
+    @field_validator("name")
+    @classmethod
+    def _id_safe(cls, name: str) -> str:
+        """The name goes into every id the engine mints (`req_<engine>_<hex16>`), which the gateway parses back."""
+        return valid_engine_name(name)
+
 
 class SamplerCreated(BaseModel):
     """POST /engines/<name>/samplers: an ephemeral sampler an engine minted (`RegisterClient.sampler_created`)."""
@@ -526,6 +530,10 @@ def _engine_error(request: Request, status: int, message: str) -> Response:
 def control_face(registry: Registry) -> FastAPI:
     """register, heartbeat, unregister, list: what an engine needs from the registry alone."""
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+
+    @app.exception_handler(RegistryUnavailable)
+    async def registry_busy(request: Request, exc: RegistryUnavailable):
+        return _engine_error(request, 503, f"engine registry busy: {exc}")
 
     @app.get("/engines")
     async def list_engines():
@@ -561,10 +569,17 @@ def gateway_control_face(registry: Registry, gateway: Gateway):
     `models/<id>` (a create that failed: the row goes)."""
     app = control_face(registry)
 
+    def registered(engine: str) -> bool:
+        """Whether `engine` is registered, re-reading the shared file on a miss: the engine may have
+        registered through another worker since this one's last refresh."""
+        if gateway.registry.get(engine) is None:
+            gateway.registry.refresh()
+        return gateway.registry.get(engine) is not None
+
     @app.post("/engines/{engine}/samplers")
     async def sampler_created(engine: str, sampler: SamplerCreated, request: Request):
         """The gateway records the sampler under its model's session so sampling requests can name it."""
-        if gateway.registry.get(engine) is None:
+        if not registered(engine):
             return _engine_error(request, 404, f"engine {engine!r} is not registered")
         session_id = gateway.store.session_of_model(sampler.model_id)
         if session_id is None:
@@ -576,8 +591,12 @@ def gateway_control_face(registry: Registry, gateway: Gateway):
 
     @app.delete("/engines/{engine}/models/{model_id}")
     async def model_failed(engine: str, model_id: str, request: Request):
-        if not gateway.store.remove_model(model_id):
-            return _engine_error(request, 404, f"model {model_id!r} is not recorded")
+        """A create the gateway recorded for this engine failed there: the row goes. Only the engine
+        the row names drops it; a row with no engine (written before the column existed) waits for the reaper."""
+        if not registered(engine):
+            return _engine_error(request, 404, f"engine {engine!r} is not registered")
+        if gateway.store.engine_of_model(model_id) != engine or not gateway.store.remove_model(model_id):
+            return _engine_error(request, 404, f"model {model_id!r} is not recorded on engine {engine!r}")
         return Response(status_code=204)
 
     async def keyed(scope, receive, send) -> None:
@@ -590,54 +609,37 @@ def gateway_control_face(registry: Registry, gateway: Gateway):
     return keyed
 
 
-# ------------------------------------------------------------ one app, two listeners
+# ------------------------------------------------------------ the two faces over one gateway
 
-@contextlib.asynccontextmanager
-async def _lifespan(app: FastAPI):
-    gateway: Gateway = app.state.gateway
-    await gateway.start()
+class Faces(NamedTuple):
+    """The two apps over one `Gateway`: `sdk` for the TCP listener, `control` for the unix control socket. Neither
+    starts or stops `gateway`; whoever serves them does (`serve.py`)."""
+    sdk: FastAPI
+    control: Callable
+    gateway: Gateway
+
+
+def open_shared(config: TrainingConfig) -> Tuple[Registry, SessionStore]:
+    """The registry and the session store every worker shares: `engines.db` and its sibling
+    `sessions.db` under METADATA_DIR, the directory made if missing."""
+    config.storage.metadata_dir.mkdir(parents=True, exist_ok=True)
+    registry = Registry(config.storage.metadata_dir / "engines.db")
     try:
-        yield
-    finally:
-        await gateway.stop()
-        gateway.store.close()
-        gateway.registry.close()
+        return registry, SessionStore(config.storage.metadata_dir / "sessions.db")
+    except BaseException:
+        registry.close()
+        raise
 
 
-def is_unix_listener(scope) -> bool:
-    """The ASGI scope's `server` for a unix-socket listener: None (ASGI spec, uvicorn ≤ 0.38) or
-    `(path, None)` with the socket's absolute path (uvicorn ≥ 0.53, `protocols/utils.py get_local_addr`;
-    the gateway binds absolute paths). A TCP listener carries a host name, with or without a port."""
-    server = scope["server"]
-    if server is None:
-        return True
-    host, port = server
-    return port is None and isinstance(host, str) and host.startswith("/")
-
-
-class ListenerSplit:
-    """The outermost ASGI layer: a request on the unix listener is the engines'; everything else is the SDK's."""
-
-    def __init__(self, app, engines) -> None:
-        self._app = app
-        self._engines = engines
-
-    async def __call__(self, scope, receive, send) -> None:
-        if scope["type"] == "http" and is_unix_listener(scope):
-            await self._engines(scope, receive, send)
-        else:
-            await self._app(scope, receive, send)
-
-
-def build_app(config: TrainingConfig, registry: Optional[Registry] = None, store: Optional[SessionStore] = None) -> FastAPI:
-    """The gateway over the given registry and store, or over the shared files under METADATA_DIR.
-    A store not given lives where the registry lives: in memory beside an in-memory registry, else
-    `sessions.db` beside the registry's file (the two files are siblings by design).
-    `app.state.gateway` is the `Gateway`; `app.state.control` the control face."""
+def build_faces(config: TrainingConfig, registry: Optional[Registry] = None, store: Optional[SessionStore] = None) -> Faces:
+    """The gateway over the given registry and store, or over the shared files (`open_shared`). A store
+    not given beside a given registry lives where it lives: in memory beside an in-memory registry,
+    else `sessions.db` beside the registry's file."""
     if registry is None:
-        config.storage.metadata_dir.mkdir(parents=True, exist_ok=True)
-        registry = Registry(config.storage.metadata_dir / "engines.db")
-    if store is None:   # the store lives where the registry lives (docstring)
+        if store is not None:
+            raise ValueError("a store without its registry: pass both, or neither for the shared files")
+        registry, store = open_shared(config)
+    elif store is None:
         store = SessionStore(None if registry.path is None else registry.path.parent / "sessions.db")
     gateway = Gateway(config, registry, store)
-    return sdk_face(gateway, gateway_control_face(registry, gateway))
+    return Faces(sdk_face(gateway), gateway_control_face(registry, gateway), gateway)

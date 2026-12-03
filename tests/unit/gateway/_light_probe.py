@@ -35,7 +35,7 @@ async def main() -> int:
     import httpx
     import orjson
     importlib.import_module("training.gateway.__main__")   # the entry point's imports count too
-    from training.gateway.app import build_app
+    from training.gateway.app import build_faces
     from training.gateway.registry import Registry
     from training.gateway.sessions import SessionStore
     from .support import RecordingEngine, config, serve_uds
@@ -47,14 +47,14 @@ async def main() -> int:
     key = {"X-API-Key": "gw-test-key"}
     engine = RecordingEngine()
     for client in ("aiohttp", "httpx"):
-        app = build_app(config(client), Registry(), SessionStore(None))
+        faces = build_faces(config(client), Registry(), SessionStore(None))
         async with serve_uds(engine, sock):
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app.state.control), base_url="http://g", headers=key) as eng:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=faces.control), base_url="http://g", headers=key) as eng:
                 r = await eng.post("/engines/register", json={"name": "fake", "backend": "fake", "gpus": [], "socket": sock, "pid": 1,
                                                             "base_model_sampling": False})
                 assert r.status_code == 200, r.text
                 assert (await eng.get("/engines")).status_code == 200
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://g") as sdk:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=faces.sdk), base_url="http://g") as sdk:
                 # the gateway's own routes, in the order their ids are minted
                 r = await sdk.post("/api/v1/create_session", json={"tags": [], "user_metadata": {}, "sdk_version": "t"}, headers=key)
                 assert r.status_code == 200, r.text
@@ -80,7 +80,7 @@ async def main() -> int:
                 r = await sdk.post("/api/v1/asample", headers={**key, "content-type": "application/json"},
                                    content=orjson.dumps({"sampling_session_id": sampler, "prompt": {"tokens": [1]}}))
                 assert r.status_code == 200, r.text
-            await app.state.gateway.stop()
+            await faces.sdk.state.gateway.stop()
     loaded = sorted(m for m in sys.modules if m.split(".")[0] in HEAVY or m.startswith("training.backends"))
     if loaded:
         print("HEAVY:", " ".join(loaded))

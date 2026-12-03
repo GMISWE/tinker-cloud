@@ -3,7 +3,7 @@ import asyncio
 
 import orjson
 
-from training.gateway.app import build_app
+from training.gateway.app import build_faces
 from training.gateway.registry import Registry
 from training.gateway.sessions import SessionStore
 
@@ -21,7 +21,7 @@ def _scripted(messages):
 def test_the_sdk_face_answers_nobody_and_the_engine_gets_a_cut_off_body(tmp_path):
     async def main():
         registry = Registry()
-        app = build_app(config(), registry, SessionStore(None))
+        app = build_faces(config(), registry, SessionStore(None)).sdk
         sock = str(tmp_path / "e.sock")
         seen = []
 

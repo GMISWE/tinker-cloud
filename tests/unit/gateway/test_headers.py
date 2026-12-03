@@ -84,7 +84,7 @@ def test_an_unknown_sampler_is_404_at_the_gateway_and_the_engine_sees_nothing(tm
     run(main())
 
 
-def test_an_engines_ephemeral_sampler_is_recorded_through_the_engines_face(tmp_path):
+def test_an_engines_ephemeral_sampler_is_recorded_through_the_control_face(tmp_path):
     async def main():
         h = Harness(str(tmp_path))
         try:

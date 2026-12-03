@@ -5,6 +5,7 @@ worker; each worker keeps a copy and re-reads the table on a short period (`refr
 sampling hot path never reads it; a request that finds no engine, or an unreachable one, refreshes
 on the spot. A row exists between register and unregister and is UP the whole time.
 """
+import contextlib
 import json
 import logging
 import sqlite3
@@ -21,6 +22,17 @@ logger = logging.getLogger(__name__)
 
 class RegistryUnavailable(Exception):
     """The shared file was busy or locked past the timeout (another worker holds it); the rows are as before."""
+
+
+@contextlib.contextmanager
+def _busy_is_unavailable():
+    """A file another worker holds past the busy timeout raises RegistryUnavailable; the rows are as before."""
+    try:
+        yield
+    except sqlite3.OperationalError as exc:
+        if exc.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise
+        raise RegistryUnavailable(str(exc)) from exc
 
 
 class RegistryConflict(Exception):
@@ -89,7 +101,8 @@ class Registry:
     def register(self, name: str, backend: str, gpus: Optional[List[int]], socket: str, pid: int,
                  base_model_sampling: bool) -> EngineRow:
         now = time.time()
-        self._conn.execute("BEGIN IMMEDIATE")
+        with _busy_is_unavailable():
+            self._conn.execute("BEGIN IMMEDIATE")
         try:
             others = [r[0] for r in self._conn.execute("SELECT name FROM engines WHERE name != ?", (name,)).fetchall()]
             if others:
@@ -110,7 +123,9 @@ class Registry:
 
     def heartbeat(self, name: str) -> bool:
         now = time.time()
-        if not self._conn.execute("UPDATE engines SET last_heartbeat = ? WHERE name = ?", (now, name)).rowcount:
+        with _busy_is_unavailable():
+            updated = self._conn.execute("UPDATE engines SET last_heartbeat = ? WHERE name = ?", (now, name)).rowcount
+        if not updated:
             return False
         row = self._rows.get(name)
         if row is not None:
@@ -120,8 +135,10 @@ class Registry:
 
     def unregister(self, name: str) -> Optional[EngineRow]:
         """The row as the file held it, or None when no such engine is registered (on any worker)."""
-        found = self._conn.execute(f"SELECT {_COLUMNS} FROM engines WHERE name = ?", (name,)).fetchall()
-        if not found or not self._conn.execute("DELETE FROM engines WHERE name = ?", (name,)).rowcount:
+        with _busy_is_unavailable():
+            found = self._conn.execute(f"SELECT {_COLUMNS} FROM engines WHERE name = ?", (name,)).fetchall()
+            deleted = bool(found) and self._conn.execute("DELETE FROM engines WHERE name = ?", (name,)).rowcount
+        if not deleted:
             return None
         logger.info("Engine %s unregistered", name)
         self.refresh()
@@ -129,12 +146,8 @@ class Registry:
 
     def refresh(self) -> None:
         """Re-read the table; a cached row that is gone or has a new pid is dropped (its callbacks run)."""
-        try:
+        with _busy_is_unavailable():
             found = self._conn.execute(f"SELECT {_COLUMNS} FROM engines").fetchall()
-        except sqlite3.OperationalError as exc:
-            if exc.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-                raise
-            raise RegistryUnavailable(str(exc)) from exc   # another worker holds the file past the timeout
         fresh = {t[0]: _row(t) for t in found}
         for name, old in self._rows.items():
             new = fresh.get(name)

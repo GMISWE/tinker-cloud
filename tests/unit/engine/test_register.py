@@ -6,7 +6,7 @@ import httpx
 
 from training.config import AuthConfig, EngineConfig
 from training.engine.register import RegisterClient
-from training.gateway.app import build_app, control_face
+from training.gateway.app import build_faces, control_face
 from training.gateway.registry import Registry
 from training.gateway.sessions import SessionStore
 
@@ -93,9 +93,9 @@ def test_registration_waits_for_a_gateway_that_is_not_up_yet(tmp_path):
 def test_registration_carries_the_api_key_the_engines_listener_takes(tmp_path):
     async def main():
         registry = Registry()
-        app = build_app(config(), registry, SessionStore(None))
+        faces = build_faces(config(), registry, SessionStore(None))
         gw_sock = str(tmp_path / "gw.sock")
-        async with serve_uds(app.state.control, gw_sock):
+        async with serve_uds(faces.control, gw_sock):
             wrong = _client(gw_sock, [], key="not-the-key")
             wrong.start(base_model_sampling=False)
             await asyncio.wait_for(wrong.refused.wait(), 5)   # a 401 is a refusal, not retried
@@ -106,5 +106,5 @@ def test_registration_carries_the_api_key_the_engines_listener_takes(tmp_path):
             await asyncio.wait_for(client.registered.wait(), 5)
             await client.close()
             assert registry.rows() == []
-        await app.state.gateway.stop()
+        await faces.sdk.state.gateway.stop()
     run(main())
