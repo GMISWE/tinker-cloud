@@ -59,6 +59,10 @@ class ModelInfo(BaseModel):
     model_params: Optional[float] = Field(None, description="Model size in billions")
 
 
+# an engine's record directories, at METADATA_DIR in a release before engine directories (MetadataStorage)
+_RECORD_DIRS = ("training_runs", "checkpoints")
+
+
 class StorageConfig(BaseModel):
     """Storage configuration."""
 
@@ -79,6 +83,17 @@ class StorageConfig(BaseModel):
         description="Maximum age for futures before cleanup"
     )
 
+    @model_validator(mode="after")
+    def _bytes_apart_from_records(self):
+        # an engine start moves METADATA_DIR's record directories into its own: checkpoint bytes there would move too
+        base = self.checkpoint_base.resolve()
+        for name in _RECORD_DIRS:
+            records = (self.metadata_dir / name).resolve()
+            if base == records or records in base.parents:
+                raise ValueError(f"TINKERCLOUD_CHECKPOINT_BASE {self.checkpoint_base} lies in {records}, where "
+                                 f"METADATA_DIR {self.metadata_dir} keeps {name} records; give it a directory apart")
+        return self
+
     def engine_dir(self, name: str) -> Path:
         """Engine `name`'s own state: its futures store, its training-run and checkpoint records. The
         gateway's files (`sessions.db`, `engines.db`) stay at `metadata_dir`."""
@@ -88,7 +103,7 @@ class StorageConfig(BaseModel):
         """The engine files a release before `engine_dir` left at `metadata_dir` (the futures store with its WAL
         files, the training-run and checkpoint records), those that exist."""
         db = self.futures_db_name
-        names = ("training_runs", "checkpoints", db, f"{db}-wal", f"{db}-shm")
+        names = (*_RECORD_DIRS, db, f"{db}-wal", f"{db}-shm")
         return [self.metadata_dir / n for n in names if (self.metadata_dir / n).exists()]
 
 
