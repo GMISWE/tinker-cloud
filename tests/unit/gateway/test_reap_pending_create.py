@@ -3,6 +3,7 @@ not seen the id yet, and its 404 to the reap's delete would read as "gone" while
 on its way. A dead worker's request holds nothing."""
 import logging
 
+from training.config import EngineEntry, EnginesTable
 from training.gateway.sessions import SessionStore
 
 from .support import Harness, run, serve_uds
@@ -57,11 +58,16 @@ def test_a_client_delete_while_the_create_has_no_answer_is_refused_409_and_not_f
     run(main())
 
 
+# two engines: with one, an unrecorded create-via-load id goes to it (a model an earlier release dropped)
+TWO = EnginesTable(entries=[EngineEntry(name="fake", backend="fake", base_models=["fake/tiny"]),
+                            EngineEntry(name="other", backend="fake", base_models=["fake/other"])])
+
+
 def test_a_client_delete_of_an_unrecorded_create_via_load_id_is_404_and_reaches_no_engine(tmp_path):
     """A create-via-load id names no engine; without the gateway's record of its load no engine holds it,
     so the gateway answers and sends nothing."""
     async def main():
-        h = Harness(str(tmp_path))
+        h = Harness(str(tmp_path), engines=TWO)
         try:
             async with serve_uds(h.engine, h.engine_socket):
                 await h.register()

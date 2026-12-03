@@ -376,6 +376,11 @@ class EnginesTable(BaseModel):
         return None
 
 
+def one_engine(engines: Optional[EnginesTable]) -> bool:
+    """Whether the deployment has one engine: an unset table, or a table of one entry."""
+    return engines is None or len(engines.entries) == 1
+
+
 def _engines_from_env() -> Optional[EnginesTable]:
     raw = os.getenv(ENGINES_ENV, "").strip()
     if not raw:
@@ -477,8 +482,7 @@ class TrainingConfig(BaseModel):
     )
 
     def one_engine(self) -> bool:
-        """Whether the deployment has one engine: an unset table, or a table of one entry."""
-        return self.engines is None or len(self.engines.entries) == 1
+        return one_engine(self.engines)
     external_weights: ExternalWeightsConfig = Field(
         default_factory=ExternalWeightsConfig,
         description="Signed download URLs for external weights"
