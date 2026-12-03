@@ -9,13 +9,14 @@ import socket
 import sqlite3
 import time
 
+import httpx
 import orjson
 import pytest
 import zstandard
 
 from training.config import EngineEntry, EnginesTable, TrainingConfig
 from training.gateway import routing
-from training.gateway.app import GatewayRefused, open_shared
+from training.gateway.app import GatewayRefused, control_face, open_shared
 from training.gateway.registry import Registry, RegistryConflict
 from training.gateway.sessions import SessionStore
 from training.models.responses import CAPABILITIES_VERSION, SERVER_FEATURES
@@ -475,4 +476,40 @@ def test_an_engine_whose_health_body_is_no_health_is_listed_with_an_error(tmp_pa
             server.close()
             await server.wait_closed()
             await h.close()
+    run(main())
+
+
+_ROW = {"name": "fake", "backend": "fake", "gpus": [0, 1], "socket": "/tmp/fake.sock", "pid": 7,
+        "base_model_sampling": False, "supported_models": []}
+
+
+def test_down_belongs_to_the_registration_whose_socket_refused_and_reaches_other_workers(tmp_path):
+    """Catches a late refusal on an earlier start's socket marking the newer registration DOWN (its models would
+    answer 404), a registration that does not clear DOWN, and DOWN kept in one worker's cache only."""
+    registry = Registry()
+    first = registry.register(**_ROW)
+    registry.register(**{**_ROW, "socket": "/tmp/fake.2.sock", "pid": 8})
+    registry.mark_down(first)   # a late refusal on the earlier start's socket
+    assert registry.get("fake").up and registry.first_up().pid == 8
+    registry.mark_down(registry.get("fake"))
+    assert not registry.get("fake").up and registry.first_up() is None
+    assert registry.get("fake").as_dict(time.time())["state"] == "DOWN"
+    assert registry.register(**{**_ROW, "socket": "/tmp/fake.3.sock", "pid": 9}).up
+    a, b = Registry(tmp_path / "engines.db"), Registry(tmp_path / "engines.db")
+    a.register(**_ROW)
+    b.refresh()
+    a.mark_down(a.get("fake"))
+    b.refresh()
+    assert not b.get("fake").up
+
+
+def test_a_registration_whose_backend_is_not_the_tables_is_409():
+    """Catches an engine of another backend serving the base models the table gives to this name."""
+    async def main():
+        registry = Registry()
+        app = control_face(registry, TABLE)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway") as c:
+            r = await c.post("/engines/register", json={**_ROW, "name": "a", "backend": "automodel"})
+            assert r.status_code == 409 and "the table gives it 'fake'" in r.json()["error"], r.text
+            assert registry.rows() == []
     run(main())

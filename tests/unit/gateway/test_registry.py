@@ -64,19 +64,6 @@ def test_a_second_engine_registers_beside_the_first_and_a_new_pid_replaces_the_o
     assert [r.pid for r in dropped] == [7, 8] and registry.first_up() == other
 
 
-def test_down_belongs_to_the_registration_whose_socket_refused():
-    """mark_down of an earlier start leaves the newer registration UP; registering again clears DOWN."""
-    registry = Registry()
-    first = registry.register(**ROW)
-    registry.register(**{**ROW, "socket": "/tmp/fake.2.sock", "pid": 8})
-    registry.mark_down(first)   # a late refusal on the earlier start's socket
-    assert registry.get("fake").up and registry.first_up().pid == 8
-    registry.mark_down(registry.get("fake"))
-    assert not registry.get("fake").up and registry.first_up() is None
-    assert registry.get("fake").as_dict(time.time())["state"] == "DOWN"
-    assert registry.register(**{**ROW, "socket": "/tmp/fake.3.sock", "pid": 9}).up
-
-
 def test_a_registration_reaches_another_worker_on_its_refresh(tmp_path):
     """Two registries over one file stand in for two gateway workers."""
     a, b = Registry(tmp_path / "engines.db"), Registry(tmp_path / "engines.db")
@@ -90,9 +77,6 @@ def test_a_registration_reaches_another_worker_on_its_refresh(tmp_path):
     a.register(**{**ROW, "pid": 9})
     b.refresh()
     assert [r.pid for r in dropped] == [7] and b.get("fake").pid == 9
-    a.mark_down(a.get("fake"))
-    b.refresh()
-    assert not b.get("fake").up   # DOWN reaches the other worker through the file
     a.unregister("fake", ROW["socket"])
     b.refresh()
     assert [r.pid for r in dropped] == [7, 9] and b.get("fake") is None
@@ -114,8 +98,6 @@ def test_bad_registration_is_422():
             assert r.status_code == 200
             r = await c.post("/engines/register", json={**ROW, "name": "ghost"})
             assert r.status_code == 409 and "not in the engines table" in r.json()["error"], r.text
-            r = await c.post("/engines/register", json={**ROW, "backend": "automodel"})
-            assert r.status_code == 409 and "the table gives it 'fake'" in r.json()["error"], r.text
     run(main())
 
 

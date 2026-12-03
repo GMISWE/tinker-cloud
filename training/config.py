@@ -334,8 +334,8 @@ class EnginesTable(BaseModel):
         gpus = [g for e in self.entries for g in (e.gpus or [])]
         if len(set(gpus)) != len(gpus):
             raise ValueError(f"{ENGINES_ENV}: a GPU is given to two engines: {gpus}")
-        if len(self.entries) > 1 and any(e.base_models is None for e in self.entries):
-            raise ValueError(f"{ENGINES_ENV}: with two engines or more, each names its base_models")
+        if len(self.entries) > 1 and any(not e.base_models for e in self.entries):
+            raise ValueError(f"{ENGINES_ENV}: with two engines or more, each names one base model or more")
         seen: Dict[str, str] = {}
         for e in self.entries:
             for m in e.base_models or []:
