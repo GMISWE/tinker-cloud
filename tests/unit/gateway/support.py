@@ -140,9 +140,11 @@ class Harness:
     """A gateway (one client variant) over an in-memory registry and store, an engine on a socket, and HTTP clients for both faces."""
 
     def __init__(self, tmp: str, client: str = "aiohttp", store: Optional[SessionStore] = None,
-                 engines: Optional[EnginesTable] = ONE_ENGINE, **gateway: Any) -> None:
+                 engines: Optional[EnginesTable] = ONE_ENGINE, registry: Optional[Registry] = None,
+                 **gateway: Any) -> None:
+        """`registry`: one that already holds rows, as engines.db does when the gateway restarts."""
         self.tmp = tmp
-        self.registry = Registry()
+        self.registry = registry if registry is not None else Registry()
         self.store = store if store is not None else SessionStore(None)
         self.cfg = config(client, engines, **gateway)
         faces = build_faces(self.cfg, self.registry, self.store)
