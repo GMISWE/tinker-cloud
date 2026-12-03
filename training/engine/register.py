@@ -19,9 +19,9 @@ class RegisterClient:
         self._row = {"name": engine.name, "backend": backend, "gpus": engine.gpus, "socket": engine.socket,
                      "pid": os.getpid()}
         self._interval = engine.heartbeat_interval_s
-        # the gateway's engines listener takes the same API key as the SDK face (None: auth off)
+        # the gateway's control listener takes the same API key as the SDK face (None: auth off)
         _, key = auth.parsed_keys()
-        self._client = httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=engine.gateway_socket),
+        self._client = httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=engine.control_socket),
                                          base_url="http://gateway", timeout=5.0,
                                          headers={auth.api_key_header: key} if key else None)
         self._task: Optional[asyncio.Task] = None

@@ -43,11 +43,11 @@ def client(tmp: Path) -> httpx.Client:
 
 
 @contextlib.contextmanager
-def engine(tmp: Path, gateway_socket: Optional[Path] = None) -> Iterator[Tuple[httpx.Client, str]]:
+def engine(tmp: Path, control_socket: Optional[Path] = None) -> Iterator[Tuple[httpx.Client, str]]:
     """A healthy engine with SOURCE created and saved; yields a client and SOURCE's checkpoint path.
     The backend's gate dir `tmp/gate` exists."""
     (tmp / "gate").mkdir(exist_ok=True)
-    args = ["--gateway-socket", str(gateway_socket)] if gateway_socket is not None else []
+    args = ["--control-socket", str(control_socket)] if control_socket is not None else []
     proc = subprocess.Popen([sys.executable, "-m", "training.engine", "--name", "t", "--backend", "fake",
                              "--socket", str(tmp / "e.sock"), *args],
                             cwd=str(REPO), env=env(tmp), stdout=open(tmp / "engine.log", "w"), stderr=subprocess.STDOUT)

@@ -9,7 +9,7 @@ from .support import API_KEY, config, run
 
 def test_unix_listener_detection_covers_both_scope_shapes():
     assert is_unix_listener({"server": None})
-    assert is_unix_listener({"server": ("/tmp/gateway.sock", None)})
+    assert is_unix_listener({"server": ("/tmp/control.sock", None)})
     assert not is_unix_listener({"server": ("127.0.0.1", 8000)})
     assert not is_unix_listener({"server": ("gateway", None)})   # a TCP client that named no port (httpx's ASGI transport)
 
@@ -29,7 +29,7 @@ def _scope(server, path="/engines", method="GET", headers=()):
 def test_both_unix_scope_shapes_reach_the_engines_face():
     async def main():
         app = build_app(config("aiohttp"), Registry())
-        for server in (None, ("/tmp/gateway.sock", None)):
+        for server in (None, ("/tmp/control.sock", None)):
             sent = []
 
             async def send(m):

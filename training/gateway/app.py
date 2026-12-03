@@ -1,8 +1,8 @@
-"""The gateway: the SDK's face on the TCP listener, the engines' face on the unix socket.
+"""The gateway: the SDK's face on the TCP listener, the control face on the unix socket.
 
 The SDK face is a FastAPI app. It answers the session, sampler and health routes itself and
 forwards everything else: `Decider.decide` picks the engine and the headers (the decision),
-`forward.forward` moves the bytes. The engines face is a second FastAPI app, with one pydantic
+`forward.forward` moves the bytes. The control face is a second FastAPI app, with one pydantic
 request model per route, and takes register, heartbeat, unregister and the samplers an engine
 mints. Both faces share one `Gateway`.
 """
@@ -301,10 +301,10 @@ class Gateway:
 # ------------------------------------------------------------ the SDK face
 
 def sdk_face(gateway: Gateway, engines) -> FastAPI:
-    """The FastAPI app: the SDK's routes, with the engines face on the unix listener in front of them."""
+    """The FastAPI app: the SDK's routes, with the control face on the unix listener in front of them."""
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, lifespan=_lifespan)
     app.state.gateway = gateway
-    app.state.engines = engines
+    app.state.control = engines
     app.add_middleware(ListenerSplit, engines=engines)
     store = gateway.store
 
@@ -493,7 +493,7 @@ def _response(reply: Reply) -> Response:
     return Response(content=reply.body, status_code=reply.status, headers=_str_headers(reply.headers))
 
 
-# ------------------------------------------------------------ the engines face
+# ------------------------------------------------------------ the control face
 
 class EngineRegistration(BaseModel):
     """POST /engines/register: the row `RegisterClient` sends (engine/register.py)."""
@@ -523,7 +523,7 @@ def _engine_error(request: Request, status: int, message: str) -> Response:
     return _response(_error(status, message, request.scope["path"]))
 
 
-def engines_face(registry: Registry) -> FastAPI:
+def control_face(registry: Registry) -> FastAPI:
     """register, heartbeat, unregister, list: what an engine needs from the registry alone."""
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
 
@@ -555,11 +555,11 @@ def engines_face(registry: Registry) -> FastAPI:
     return app
 
 
-def gateway_engines_face(registry: Registry, gateway: Gateway):
-    """The engines listener: the registration routes, and the two that write the gateway's store:
+def gateway_control_face(registry: Registry, gateway: Gateway):
+    """The control listener: the registration routes, and the two that write the gateway's store:
     `samplers` (an engine's ephemeral sampler, recorded before its future completes) and
     `models/<id>` (a create that failed: the row goes)."""
-    app = engines_face(registry)
+    app = control_face(registry)
 
     @app.post("/engines/{engine}/samplers")
     async def sampler_created(engine: str, sampler: SamplerCreated, request: Request):
@@ -633,11 +633,11 @@ def build_app(config: TrainingConfig, registry: Optional[Registry] = None, store
     """The gateway over the given registry and store, or over the shared files under METADATA_DIR.
     A store not given lives where the registry lives: in memory beside an in-memory registry, else
     `sessions.db` beside the registry's file (the two files are siblings by design).
-    `app.state.gateway` is the `Gateway`; `app.state.engines` the engines face."""
+    `app.state.gateway` is the `Gateway`; `app.state.control` the control face."""
     if registry is None:
         config.storage.metadata_dir.mkdir(parents=True, exist_ok=True)
         registry = Registry(config.storage.metadata_dir / "engines.db")
     if store is None:   # the store lives where the registry lives (docstring)
         store = SessionStore(None if registry.path is None else registry.path.parent / "sessions.db")
     gateway = Gateway(config, registry, store)
-    return sdk_face(gateway, gateway_engines_face(registry, gateway))
+    return sdk_face(gateway, gateway_control_face(registry, gateway))

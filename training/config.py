@@ -291,6 +291,10 @@ class BackendConfig(BaseModel):
         return v
 
 
+# The gateway's control socket: the gateway listens on it, an engine registers and reports on it.
+CONTROL_SOCKET_ENV = "TINKERCLOUD_CONTROL_SOCKET"
+
+
 class EngineConfig(BaseModel):
     """This process as an engine: its name, its unix socket, and the gateway it registers with.
 
@@ -306,9 +310,9 @@ class EngineConfig(BaseModel):
         default_factory=lambda: os.getenv("TINKERCLOUD_ENGINE_SOCKET"),
         description="Unix socket the engine serves on"
     )
-    gateway_socket: Optional[str] = Field(
-        default_factory=lambda: os.getenv("TINKERCLOUD_GATEWAY_SOCKET"),
-        description="The gateway's engines socket to register with; unset = no gateway"
+    control_socket: Optional[str] = Field(
+        default_factory=lambda: os.getenv(CONTROL_SOCKET_ENV),
+        description="The gateway's control socket to register and report on; unset = no gateway"
     )
     heartbeat_interval_s: float = Field(
         default_factory=lambda: float(os.getenv("TINKERCLOUD_HEARTBEAT_INTERVAL_S", "5")),
@@ -323,11 +327,11 @@ class EngineConfig(BaseModel):
 
 
 class GatewayConfig(BaseModel):
-    """The gateway's engines socket and its forwarder."""
+    """The gateway's control socket and its forwarder."""
 
-    engines_socket: str = Field(
-        default_factory=lambda: os.getenv("TINKERCLOUD_ENGINES_SOCKET", "/run/tinkercloud/gateway.sock"),
-        description="Unix socket engines register on"
+    control_socket: str = Field(
+        default_factory=lambda: os.getenv(CONTROL_SOCKET_ENV, "/run/tinkercloud/control.sock"),
+        description="Unix socket engines register, heartbeat and report on"
     )
     # Engine connections per gateway worker: below the in-flight count, requests queue in the gateway.
     pool_size: int = Field(default=4096, description="Max connections to one engine")

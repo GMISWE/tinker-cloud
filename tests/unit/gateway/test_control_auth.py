@@ -1,4 +1,4 @@
-"""The engines listener takes the API key and the unix sockets are owner-only: a local user
+"""The control listener takes the API key and the unix sockets are owner-only: a local user
 who can reach the socket still cannot register, unregister or record anything."""
 import os
 import socket
@@ -19,7 +19,7 @@ ROW = {"name": "fake", "backend": "fake", "gpus": [], "socket": "/tmp/fake.sock"
 def test_the_engines_listener_refuses_a_request_without_the_api_key():
     async def main():
         app = build_app(config(), Registry(), SessionStore(None))
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app.state.engines), base_url="http://g") as c:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app.state.control), base_url="http://g") as c:
             for headers in ({}, {"X-API-Key": "wrong"}):
                 assert (await c.post("/engines/register", json=ROW, headers=headers)).status_code == 401
                 assert (await c.get("/engines", headers=headers)).status_code == 401

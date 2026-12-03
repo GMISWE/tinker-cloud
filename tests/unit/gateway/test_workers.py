@@ -55,13 +55,13 @@ def test_three_workers_share_the_registry_the_sessions_and_the_samplers(tmp_path
     port = _free_port()
     gw_sock, e_sock = tmp_path / "gw.sock", tmp_path / "e.sock"
     gateway = subprocess.Popen([sys.executable, "-m", "training.gateway", "--host", "127.0.0.1", "--port", str(port),
-                                "--engines-socket", str(gw_sock), "--workers", "3"],
+                                "--control-socket", str(gw_sock), "--workers", "3"],
                                cwd=str(REPO), env=_env(tmp_path), stdout=open(tmp_path / "gateway.log", "w"), stderr=subprocess.STDOUT)
     engine = None
     try:
         _wait(gateway, lambda: _fresh(port, "GET", "/health").status_code == 503, tmp_path / "gateway.log")
         engine = subprocess.Popen([sys.executable, "-m", "training.engine", "--name", "fake", "--backend", "fake",
-                                   "--socket", str(e_sock), "--gateway-socket", str(gw_sock), "--heartbeat-interval", "1"],
+                                   "--socket", str(e_sock), "--control-socket", str(gw_sock), "--heartbeat-interval", "1"],
                                   cwd=str(REPO), env=_env(tmp_path), stdout=open(tmp_path / "engine.log", "w"), stderr=subprocess.STDOUT)
         _wait(engine, lambda: _fresh(port, "GET", "/health").status_code == 200, tmp_path / "engine.log")
         time.sleep(1.0)   # every worker's registry refresh has run
