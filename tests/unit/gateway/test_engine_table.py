@@ -17,7 +17,7 @@ import zstandard
 from training.config import EngineEntry, EnginesTable, TrainingConfig
 from training.gateway import routing
 from training.gateway.app import GatewayRefused, control_face, open_shared
-from training.gateway.registry import Registry, RegistryConflict
+from training.gateway.registry import Registry, RegistryConflict, RegistryUnavailable
 from training.gateway.sessions import SessionStore
 from training.models.responses import CAPABILITIES_VERSION, SERVER_FEATURES
 
@@ -555,4 +555,24 @@ def test_a_trailing_slash_routes_as_the_path_without_it(tmp_path):
                 assert r.status_code == 501 and "two or more engines" in r.json()["error"], (path, r.text)
             r = await h.post_json("/api/v1/forward_backward/", {"model_id": MB})
             assert r.status_code == 200 and _paths(t.b) == ["/api/v1/forward_backward"] and t.a.requests == [], r.text
+    run(main())
+
+
+def test_a_stopped_engines_runs_count_no_checkpoints_and_a_busy_registry_is_503(tmp_path):
+    """Catches a session search failed with 503 for a whole page because one engine stopped cleanly, and the
+    gateway's own routes answering 500 (not a retryable 503) while engines.db is busy."""
+    async def main():
+        t = Two(str(tmp_path))
+        async with t.serving() as h:
+            sid = await h.create_session()
+            h.store.add_model(sid, MB, 0, "fake/b", "b")
+            assert (await h.control.delete("/engines/b", params={"socket": t.sock["b"]})).status_code == 204
+            r = await h.post_json("/api/v1/sessions/search", {"session_id": sid})
+            assert r.status_code == 200 and r.json()["sessions"][0]["checkpoints_count"] == 0, r.text
+
+            def busy():
+                raise RegistryUnavailable("database is locked")
+            h.registry.refresh = busy
+            r = await h.get("/api/v1/get_server_capabilities")
+            assert r.status_code == 503 and "engine registry busy" in r.json()["error"], r.text
     run(main())

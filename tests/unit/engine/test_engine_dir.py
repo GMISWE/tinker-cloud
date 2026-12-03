@@ -8,6 +8,8 @@ import subprocess
 import sys
 import time
 
+import pytest
+
 from .support import KEY, REPO, SOURCE, done, engine, env, own_dir, started, traced
 
 
@@ -109,3 +111,15 @@ def test_the_lock_ends_with_the_engine_even_while_a_forked_child_lives(tmp_path)
     assert holder.returncode == 0, holder.stderr[-3000:]
     with engine(tmp_path) as (c, _):   # the orphan still sleeps
         assert c.get("/health").status_code == 200
+
+
+def test_checkpoint_bytes_inside_a_record_directory_are_refused_at_config_load(tmp_path):
+    """Catches an engine start that moves every checkpoint's bytes with the records: METADATA_DIR=/data and the
+    checkpoint base at its /data/checkpoints default put both in one directory."""
+    from pydantic import ValidationError
+
+    from training.config import StorageConfig
+    for base in (tmp_path / "checkpoints", tmp_path / "training_runs" / "x"):
+        with pytest.raises(ValidationError, match="give it a directory apart"):
+            StorageConfig(metadata_dir=tmp_path, checkpoint_base=base)
+    assert StorageConfig(metadata_dir=tmp_path / "meta", checkpoint_base=tmp_path / "checkpoints")

@@ -369,6 +369,10 @@ def sdk_face(gateway: Gateway) -> FastAPI:
     async def http_exception_handler(request: Request, exc: HTTPException):
         return JSONResponse(status_code=exc.status_code, content={"error": exc.detail, "status_code": exc.status_code, "path": request.url.path})
 
+    @app.exception_handler(RegistryUnavailable)
+    async def registry_busy(request: Request, exc: RegistryUnavailable):   # a route that re-reads engines.db
+        return _response(_error(503, f"engine registry busy: {exc}", request.url.path))
+
     @app.post("/api/v1/create_session", response_model=CreateSessionResponse)
     async def create_session(request: CreateSessionRequest, _: None = Depends(require_key)):
         # the SDK may send no metadata; the session reads back {} (its dict shape), as before the split
@@ -473,15 +477,13 @@ def sdk_face(gateway: Gateway) -> FastAPI:
 
     async def _checkpoints_count(model_ids: List[str]) -> int:
         """Checkpoints of the session's training runs, as each run's engine lists them. A run the engine no
-        longer holds (404), or whose engine is DOWN (the run went with it), has none; with its engine
-        not registered the count is unknown (503)."""
+        longer holds (404), or whose engine is DOWN or not registered (stopped: the run went with it), has
+        none; one engine's absence does not fail the page."""
         total = 0
         for model_id in model_ids:
             name = gateway.decider.model_engine_name(model_id)
             engine = gateway.registry.get(name) if name is not None else None
-            if engine is None:
-                raise HTTPException(status_code=503, detail=f"engine {name!r} of run {model_id!r} is not registered")
-            if not engine.up:
+            if engine is None or not engine.up:
                 continue
             try:
                 resp = await gateway.engine_call(engine, "GET", f"/api/v1/training_runs/{model_id}/checkpoints", None)
@@ -522,10 +524,7 @@ def sdk_face(gateway: Gateway) -> FastAPI:
     @app.get("/health")
     @app.get("/api/v1/health")
     async def health(request: Request):
-        try:
-            return _response(await gateway.health(request.url.path, gateway.decider.key_valid(request.headers.raw)))
-        except RegistryUnavailable as exc:
-            return _response(_error(503, f"engine registry busy: {exc}", request.url.path))
+        return _response(await gateway.health(request.url.path, gateway.decider.key_valid(request.headers.raw)))
 
     @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
     async def forward_everything_else(path: str, request: Request):

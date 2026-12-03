@@ -199,7 +199,7 @@ server_boot() {
     "sleep 2; echo LAUNCHED"
 }
 # The pod command that prints 200 when the server is ready: /health answers 200 and lists at least one
-# engine, every one UP. The gateway answers 200 with no engine registered, so the status alone says
+# engine, every one UP with no `error`. The gateway answers 200 with no engine registered, so the status alone says
 # nothing about the engines. Otherwise it prints the status (000: nothing answers) or the engines' states.
 # The program goes inside single quotes, so it holds none.
 _HEALTH_READY=$(cat <<'PY'
@@ -209,8 +209,10 @@ if code != "200":
     print(code)
     sys.exit()
 engines = json.loads(body)["engines"]
-up = bool(engines) and all(e["state"] == "UP" for e in engines)
-print(200 if up else "engines:" + ",".join(e["name"] + "=" + e["state"] for e in engines))
+# an UP engine with an `error` accepts connections but did not answer its own /health in time
+state = {e["name"]: e["state"] + ("(error)" if "error" in e else "") for e in engines}
+up = bool(engines) and all(s == "UP" for s in state.values())
+print(200 if up else "engines:" + ",".join(n + "=" + s for n, s in state.items()))
 PY
 )
 # shellcheck disable=SC2034  # read by the scripts that source this file
