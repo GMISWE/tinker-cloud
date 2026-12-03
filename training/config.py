@@ -318,6 +318,12 @@ class EngineEntry(BaseModel):
             raise ValueError(f"engine backend {v!r}: one of {', '.join(BACKEND_CLASSES)}")
         return v
 
+    @validator("base_models")
+    def _some_base_model(cls, v):
+        if v is not None and not v:
+            raise ValueError("base_models lists no model: an engine with none serves no create")
+        return v
+
 
 class EnginesTable(BaseModel):
     """TINKERCLOUD_ENGINES: names unique, GPUs disjoint, each base model on exactly one engine."""
@@ -334,8 +340,8 @@ class EnginesTable(BaseModel):
         gpus = [g for e in self.entries for g in (e.gpus or [])]
         if len(set(gpus)) != len(gpus):
             raise ValueError(f"{ENGINES_ENV}: a GPU is given to two engines: {gpus}")
-        if len(self.entries) > 1 and any(not e.base_models for e in self.entries):
-            raise ValueError(f"{ENGINES_ENV}: with two engines or more, each names one base model or more")
+        if len(self.entries) > 1 and any(e.base_models is None for e in self.entries):
+            raise ValueError(f"{ENGINES_ENV}: with two engines or more, each names its base_models")
         seen: Dict[str, str] = {}
         for e in self.entries:
             for m in e.base_models or []:

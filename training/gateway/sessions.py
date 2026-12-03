@@ -145,6 +145,9 @@ class SessionStore:
         # that may belong to a store that was lost, and is not this store's to delete
         c.execute("CREATE TABLE IF NOT EXISTS store_birth (created_at TEXT NOT NULL)")
         c.execute("INSERT INTO store_birth (created_at) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM store_birth)", (_now(),))
+        # the engine of each model whose id names none (create-via-load), kept after the model is dropped: its
+        # checkpoints, named tinker://<model_id>/..., stay on that engine
+        c.execute("CREATE TABLE IF NOT EXISTS model_engines (model_id TEXT PRIMARY KEY, engine TEXT NOT NULL)")
         # a model's create requests that have no answer yet, per worker that forwarded them
         c.execute("""CREATE TABLE IF NOT EXISTS model_requests (
             model_id TEXT NOT NULL, worker TEXT NOT NULL, pending INTEGER NOT NULL, PRIMARY KEY (model_id, worker))""")
@@ -327,6 +330,9 @@ class SessionStore:
             self._write("INSERT INTO session_models (session_id, model_id, model_seq_id, base_model, created_at, engine, confirmed) "
                         "VALUES (?, ?, ?, ?, ?, ?, 0) ON CONFLICT (session_id, model_id) DO NOTHING",
                         (session_id, model_id, model_seq_id, base_model, _now(), engine))
+            if engine_name_of(model_id) is None:
+                self._write("INSERT INTO model_engines (model_id, engine) VALUES (?, ?) "
+                            "ON CONFLICT (model_id) DO NOTHING", (model_id, engine))
             self._write("INSERT INTO model_requests (model_id, worker, pending) VALUES (?, ?, 1) "
                         "ON CONFLICT (model_id, worker) DO UPDATE SET pending = pending + 1", (model_id, _worker()))
 
@@ -379,10 +385,11 @@ class SessionStore:
         return rows[0][0] if rows else None
 
     def engine_of_model(self, model_id: str) -> Optional[str]:
-        """The engine the model's row names, or its reap's once queued; None without either, or for a row
-        from before the column."""
+        """The engine the model's row names, its reap's once queued, or the one recorded for its id after it
+        was dropped; None without any, or for a row from before the column."""
         rows = self._read("SELECT engine FROM session_models WHERE model_id = ? UNION ALL "
-                          "SELECT engine FROM reaps WHERE model_id = ?", (model_id, model_id))
+                          "SELECT engine FROM reaps WHERE model_id = ? UNION ALL "
+                          "SELECT engine FROM model_engines WHERE model_id = ?", (model_id, model_id, model_id))
         return rows[0][0] if rows else None
 
     def model_ids(self) -> List[str]:
@@ -401,6 +408,8 @@ class SessionStore:
         for model_id in ids:
             self._write("UPDATE session_models SET engine = ? WHERE model_id = ? AND engine IS NULL", (engine, model_id))
             self._write("UPDATE reaps SET engine = ? WHERE model_id = ? AND engine IS NULL", (engine, model_id))
+            self._write("INSERT INTO model_engines (model_id, engine) VALUES (?, ?) ON CONFLICT (model_id) DO NOTHING",
+                        (model_id, engine))
         if ids:
             logger.info("Recorded engine %s for %d model(s) an earlier release left without one", engine, len(ids))
         return len(ids)

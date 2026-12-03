@@ -152,9 +152,10 @@ class Registry:
         """Mark `row`'s registration DOWN: a fresh connect to its socket was refused. A newer registration of
         the name (another socket) is left as it is."""
         with _busy_is_unavailable():
-            self._conn.execute("UPDATE engines SET down_at = ? WHERE name = ? AND socket = ? AND down_at IS NULL",
-                               (time.time(), row.name, row.socket))
-        logger.warning("Engine %s marked DOWN: its socket %s refuses connections", row.name, row.socket)
+            marked = self._conn.execute("UPDATE engines SET down_at = ? WHERE name = ? AND socket = ? AND down_at IS NULL",
+                                        (time.time(), row.name, row.socket)).rowcount
+        if marked:   # not when already DOWN, nor for an earlier start's socket
+            logger.warning("Engine %s marked DOWN: its socket %s refuses connections", row.name, row.socket)
         self.refresh()
 
     def heartbeat(self, name: str) -> bool:
