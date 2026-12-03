@@ -123,3 +123,13 @@ def test_checkpoint_bytes_inside_a_record_directory_are_refused_at_config_load(t
         with pytest.raises(ValidationError, match="give it a directory apart"):
             StorageConfig(metadata_dir=tmp_path, checkpoint_base=base)
     assert StorageConfig(metadata_dir=tmp_path / "meta", checkpoint_base=tmp_path / "checkpoints")
+
+
+def test_an_engine_name_is_checked_before_its_directory_is_made(tmp_path):
+    """Catches a single process with a bad engine name creating engines/<name>/ (or, with `..`, a directory
+    outside it) and moving an earlier release's files there before the name is refused."""
+    from training.config import StorageConfig
+    for name in ("Nemo-RL", "../x"):
+        with pytest.raises(ValueError, match="engine name"):
+            StorageConfig(metadata_dir=tmp_path).engine_dir(name)
+    assert not (tmp_path / "engines").exists() and not (tmp_path / "x").exists()

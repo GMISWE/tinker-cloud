@@ -665,3 +665,44 @@ def test_a_percent_encoded_path_routes_as_the_engine_decodes_it(tmp_path):
             r = await h.get("/api/v1/training_runs/" + MB.replace("_", "%5F"))
             assert r.status_code == 200 and _paths(t.b) == [f"/api/v1/training_runs/{MB}"] and t.a.requests == [], r.text
     run(main())
+
+
+def _registered_elsewhere(h, name: str) -> None:
+    """What another worker's registration of `name` writes to engines.db, unseen by this worker's copy."""
+    h.registry._conn.execute("UPDATE engines SET down_at = NULL, pid = 9999, registered_at = ? WHERE name = ?",
+                             (time.time(), name))
+
+
+def test_a_base_model_route_and_the_search_read_the_registry_again_for_a_down_copy(tmp_path):
+    """Catches a base-model sampling session answered 503 "not up", and a run's checkpoints counted 0 unasked,
+    by a worker whose copy still has the engine DOWN after another worker took its new registration."""
+    async def main():
+        t = Two(str(tmp_path))
+        async with t.serving({"a": ["fake/a"], "b": ["fake/b"]}) as h:
+            sid = await h.create_session()
+            t.down("a")
+            _registered_elsewhere(h, "a")
+            r = await h.post_json("/api/v1/create_sampling_session",
+                                  {"session_id": sid, "sampling_session_seq_id": 0, "base_model": "fake/a"})
+            assert r.status_code == 400 and "base-model sampling" in r.json()["error"], r.text   # a is UP: its own verdict
+            h.store.add_model(sid, MB, 0, "fake/b", "b")
+            t.b.answers[f"/api/v1/training_runs/{MB}/checkpoints"] = 404
+            t.down("b")
+            _registered_elsewhere(h, "b")
+            r = await h.post_json("/api/v1/sessions/search", {"session_id": sid})
+            assert r.status_code == 200 and f"/api/v1/training_runs/{MB}/checkpoints" in _paths(t.b), r.text
+    run(main())
+
+
+def test_a_registration_on_other_gpus_than_the_tables_is_409():
+    """Catches the table's disjoint GPUs promised but never held: an engine started on another's GPUs admitted."""
+    async def main():
+        table = EnginesTable(entries=[EngineEntry(name="a", backend="fake", gpus=[0, 1], base_models=["fake/a"]),
+                                      EngineEntry(name="b", backend="fake", gpus=[2, 3], base_models=["fake/b"])])
+        registry = Registry()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=control_face(registry, table)),
+                                     base_url="http://gateway") as c:
+            r = await c.post("/engines/register", json={**_ROW, "name": "b", "gpus": [0, 1]})
+            assert r.status_code == 409 and "the table gives it [2, 3]" in r.json()["error"], r.text
+            assert (await c.post("/engines/register", json={**_ROW, "name": "b", "gpus": [3, 2]})).status_code == 200
+    run(main())

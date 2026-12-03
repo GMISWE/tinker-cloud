@@ -154,12 +154,17 @@ class Decider:
         rows = self._registry.rows()
         return rows[0].name if rows else None
 
-    def _model_engine(self, name: str, id_: str) -> Union[EngineRow, Reject]:
+    def current_row(self, name: str) -> Optional[EngineRow]:
+        """`name`'s registration, re-read from engines.db when this worker's copy has none or has it DOWN: another
+        worker may have taken a registration since this one's last refresh. RegistryUnavailable when busy."""
         engine = self._registry.get(name)
         if engine is None or not engine.up:
-            # another worker may have taken a registration since this one's last refresh: a 404 is final for the SDK
             self._registry.refresh()
             engine = self._registry.get(name)
+        return engine
+
+    def _model_engine(self, name: str, id_: str) -> Union[EngineRow, Reject]:
+        engine = self.current_row(name)   # read again before a 404, which is final for the SDK
         if engine is None:
             if not self._registry.rows():
                 return Reject(503, "no engine registered")
@@ -174,15 +179,15 @@ class Decider:
         name = self._base_model_engine_name(base_model)
         if isinstance(name, Reject):
             return name
-        engine = self._registry.get(name)
+        engine = self.current_row(name)
         if engine is None or not engine.up:
             return Reject(503, f"engine {name!r}, which serves {base_model!r}, is not up")
         return engine
 
     def _base_model_engine_name(self, base_model: str) -> Union[str, Reject]:
         if self._engines is None:
-            rows = self._registry.rows()   # registration admits one name while the table is unset
-            return rows[0].name if rows else Reject(503, "no engine registered")
+            name = self._only_engine_name()   # registration admits one name while the table is unset
+            return name if name is not None else Reject(503, "no engine registered")
         name = self._engines.engine_for_base_model(base_model)
         return Reject(400, f"base model {base_model!r} is not served here") if name is None else name
 
