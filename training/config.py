@@ -97,7 +97,7 @@ class StorageConfig(BaseModel):
     def engine_dir(self, name: str) -> Path:
         """Engine `name`'s own state: its futures store, its training-run and checkpoint records. The
         gateway's files (`sessions.db`, `engines.db`) stay at `metadata_dir`."""
-        return self.metadata_dir / "engines" / name
+        return self.metadata_dir / "engines" / valid_engine_name(name)   # a name is a path segment
 
     def legacy_engine_files(self) -> List[Path]:
         """The engine files a release before `engine_dir` left at `metadata_dir` (the futures store with its WAL

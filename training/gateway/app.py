@@ -244,10 +244,7 @@ class Gateway:
         """Delete a model on its engine and acknowledge the reap; never raises (FreeFn's contract)."""
         try:   # both reads may re-read engines.db
             name = self.decider.model_engine_name(model_id)   # where every request carrying the id went (Decider.decide)
-            engine = self.registry.get(name) if name is not None else None
-            if name is not None and (engine is None or not engine.up):
-                self.registry.refresh()   # another worker may have seen the engine register again
-                engine = self.registry.get(name)
+            engine = self.decider.current_row(name) if name is not None else None
         except RegistryUnavailable as exc:
             logger.warning("Registry unreadable; model %s delete will be retried: %s", model_id, exc)
             self.store.retry_reap(model_id)
@@ -479,7 +476,7 @@ def sdk_face(gateway: Gateway) -> FastAPI:
         total = 0
         for model_id in model_ids:
             name = gateway.decider.model_engine_name(model_id)
-            engine = gateway.registry.get(name) if name is not None else None
+            engine = gateway.decider.current_row(name) if name is not None else None
             if engine is None or not engine.up:
                 continue
             try:
@@ -610,6 +607,8 @@ def _refusal(engines: Optional[EnginesTable], row: EngineRegistration) -> Option
         return f"engine {row.name!r} is not in the engines table"
     if entry.backend != row.backend:
         return f"engine {row.name!r} runs {row.backend!r}; the table gives it {entry.backend!r}"
+    if entry.gpus is not None and sorted(row.gpus or []) != sorted(entry.gpus):
+        return f"engine {row.name!r} runs on GPUs {row.gpus}; the table gives it {entry.gpus}"
     return None
 
 

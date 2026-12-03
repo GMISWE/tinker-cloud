@@ -47,8 +47,9 @@ case_is() {  # <case> <status> <body> <want>
 case_is "no engine" 200 '{"status":"healthy","engines":[]}' "engines:"
 # one engine DOWN beside one UP: not ready
 case_is "one engine down" 200 '{"engines":[{"name":"a","state":"UP"},{"name":"b","state":"DOWN"}]}' "engines:a=UP,b=DOWN"
-# every engine UP: ready
+# an UP engine whose own /health did not answer: not ready
 case_is "one engine up with an error" 200 '{"engines":[{"name":"a","state":"UP"},{"name":"b","state":"UP","error":"x"}]}' "engines:a=UP,b=UP(error)"
+# every engine UP: ready
 case_is "all up" 200 '{"engines":[{"name":"a","state":"UP"},{"name":"b","state":"UP"}]}' 200
 # a status other than 200 is printed as it is
 case_is "server error" 503 '{"error":"x"}' 503
