@@ -513,3 +513,32 @@ def test_a_registration_whose_backend_is_not_the_tables_is_409():
             assert r.status_code == 409 and "the table gives it 'fake'" in r.json()["error"], r.text
             assert registry.rows() == []
     run(main())
+
+
+def test_a_dropped_create_via_load_models_checkpoints_still_route_to_its_engine(tmp_path):
+    """Catches the engine of a create-via-load id forgotten when its model is reaped: its checkpoints, named
+    tinker://<that id>/..., stay on the engine, and a load of one would answer 404 though it exists."""
+    async def main():
+        t = Two(str(tmp_path))
+        async with t.serving() as h:
+            sid = await h.create_session()
+            loaded = f"{sid}:train:0"
+            h.store.add_model(sid, loaded, 0, "fake/b", "b")
+            h.store.remove_model(loaded)
+            assert h.store.model_ids() == []
+            r = await h.post_json("/api/v1/weights_info", {"tinker_path": f"tinker://{loaded}/weights/w"})
+            assert r.status_code == 200 and _paths(t.b) == ["/api/v1/weights_info"] and t.a.requests == [], r.text
+    run(main())
+
+
+def test_a_registration_marked_down_twice_is_logged_once(caplog):
+    """Catches a DOWN warning for every failing request to one dead engine, and one for an earlier start."""
+    registry = Registry()
+    first = registry.register(**_ROW)
+    registry.register(**{**_ROW, "socket": "/tmp/fake.2.sock", "pid": 8})
+    with caplog.at_level("WARNING", logger="training.gateway.registry"):
+        registry.mark_down(first)   # an earlier start's socket: the registration is the newer one
+        registry.mark_down(registry.get("fake"))
+        registry.mark_down(registry.get("fake"))
+    assert [r.getMessage() for r in caplog.records if "marked DOWN" in r.getMessage()] == [
+        "Engine fake marked DOWN: its socket /tmp/fake.2.sock refuses connections"]
