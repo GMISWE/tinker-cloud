@@ -9,9 +9,10 @@ encode/httpcore#1035), 29 req/s against the engine's 804 at 256 in flight.
 Both read the engine's whole response before the status goes to the SDK: an engine that
 dies mid-response is then a 503, never a 200 with a cut-off body.
 
-A failed exchange is reported, never retried: the gateway cannot know whether the
-engine read a request before the connection died, and a replayed `optim_step` would
-run twice. The SDK retries a 503 itself.
+A failure after the connect is reported, never retried: the gateway cannot know whether
+the engine read a request before the connection died, and a replayed `optim_step` would
+run twice. The SDK retries a 503 itself. A refused connect (`EngineNotConnected`) sent
+nothing; the gateway may send that request to another engine.
 """
 import asyncio
 import logging
