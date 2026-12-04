@@ -259,7 +259,7 @@ def test_a_route_no_engine_owns_goes_past_an_engine_that_refuses_the_connect(tmp
                 assert not t.h.registry.get("a").up
             # `b` has stopped serving and its row still says UP
             assert t.h.registry.get("b").up
-            r = await t.h.post_json("/api/v1/client/config", {})
+            r = await asyncio.wait_for(t.h.post_json("/api/v1/client/config", {}), 10)   # an endless resend fails here
             assert r.status_code == 503 and r.json()["error"].startswith("engine b unreachable"), r.text
             assert not t.h.registry.get("b").up
         finally:
