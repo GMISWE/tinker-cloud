@@ -650,9 +650,13 @@ class AutomodelBackend(TrainingBackend[AutomodelHandle]):
         if adapter is None:
             raise BackendError(f"checkpoint {root} holds no {HF_ADAPTER_DIRNAME}/{ADAPTER_WEIGHTS_FILE}",
                                backend=BACKEND, operation="load_checkpoint")
-        config = read_adapter_config(str(root))
+        try:
+            config = read_adapter_config(str(root))
+        except (OSError, ValueError) as e:   # ValueError: not UTF-8, not JSON, or not a JSON object
+            raise BackendError(f"checkpoint {root} has an unreadable {HF_ADAPTER_DIRNAME}/{ADAPTER_CONFIG_FILE}: {e}",
+                               backend=BACKEND, operation="load_checkpoint") from e
         if config is None:
-            raise BackendError(f"checkpoint {root} has no readable {HF_ADAPTER_DIRNAME}/{ADAPTER_CONFIG_FILE}",
+            raise BackendError(f"checkpoint {root} has no {HF_ADAPTER_DIRNAME}/{ADAPTER_CONFIG_FILE}",
                                backend=BACKEND, operation="load_checkpoint")
         assert handle.lora is not None
         mismatch = spec_mismatch(config, handle.lora)

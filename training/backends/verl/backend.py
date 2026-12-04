@@ -49,7 +49,6 @@ from ...models.requests import AdamParams, Datum, OptimParams
 from ...checkpoints.interchange import (
     HF_ADAPTER_DIRNAME,
     find_hf_adapter,
-    read_adapter_config,
 )
 
 logger = logging.getLogger(__name__)
@@ -932,33 +931,6 @@ def _to_vllm_sampling_params(sampling_params: Optional[Dict[str, Any]]) -> Dict[
     if sp.get("seed") is not None:
         out["seed"] = int(sp["seed"])
     return out
-
-
-def _adopt_adapter_shape(checkpoint_root: str, model_cfg: Dict[str, Any]) -> None:
-    """Adopt the interchange adapter's r/alpha over the request's.
-
-    PeftModel.from_pretrained honors adapter_config.json, but verl's rollout
-    LoRA plumbing reads model.lora_rank/lora_alpha — leaving them disagreeing
-    changes the effective alpha/r scaling on one side only (silent rescale at
-    the migration seam; specs/007 §1.3).
-    """
-    cfg = read_adapter_config(checkpoint_root)
-    if not cfg:
-        logger.warning(
-            "Interchange adapter at %s has no adapter_config.json; keeping requested "
-            "rank=%s alpha=%s", checkpoint_root, model_cfg.get("lora_rank"), model_cfg.get("lora_alpha"),
-        )
-        return
-    for key, cfg_key in (("lora_rank", "r"), ("lora_alpha", "lora_alpha")):
-        want = cfg.get(cfg_key)
-        if want is None:
-            continue
-        have = model_cfg.get(key)
-        if have != want:
-            logger.warning(
-                "Interchange adapter %s=%s overrides requested %s=%s", cfg_key, want, key, have,
-            )
-            model_cfg[key] = want
 
 
 NO_GRAD_CLIP = math.inf   # the engine's clip for a step that asks for none: a max norm no gradient exceeds

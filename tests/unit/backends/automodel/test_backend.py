@@ -18,6 +18,7 @@ from tinkercloud.training.backends.automodel.lora import LoraSpec
 from tinkercloud.training.backends.base import BackendError
 from tinkercloud.training.backends.common.scheduler import GroupScheduler, same_key
 from tinkercloud.training.backends.http_pool import HttpClientPool
+from tinkercloud.training.checkpoints import interchange
 from tinkercloud.training.core import routing
 from tinkercloud.training.models.requests import AdamParams, Datum
 from tests.datums import ce_datum
@@ -712,13 +713,31 @@ def _raise(exc):
     return fail
 
 
-def test_checkpoint_load_refuses_a_root_without_adapter_or_for_another_lora(tmp_path):
+def test_checkpoint_load_refuses_a_root_without_adapter_or_for_another_lora(tmp_path, monkeypatch):
     async def go():
         backend, ranks, handle = wired(tmp_path)
         empty = tmp_path / "weights" / "empty"
         empty.mkdir(parents=True)
         with pytest.raises(BackendError, match=re.escape("holds no hf_adapter/adapter_model.safetensors")):
             await backend.load_checkpoint(handle, empty)
+        # a damaged config is refused by name, apart from an absent one
+        no_config = write_root(tmp_path / "weights" / "no_config")
+        (no_config / "hf_adapter" / "adapter_config.json").unlink()
+        with pytest.raises(BackendError, match=re.escape("has no hf_adapter/adapter_config.json")):
+            await backend.load_checkpoint(handle, no_config)
+        unreadable = re.escape("has an unreadable hf_adapter/adapter_config.json: ")
+        for i, text in enumerate(('{"r": 8,', "[1, 2]", "null")):
+            damaged = write_root(tmp_path / "weights" / f"damaged{i}")
+            (damaged / "hf_adapter" / "adapter_config.json").write_text(text)
+            with pytest.raises(BackendError, match=unreadable):
+                await backend.load_checkpoint(handle, damaged)
+        def denied(*args, **kwargs):
+            raise PermissionError("denied")
+
+        with monkeypatch.context() as m:   # an OSError, not only a parse error, is refused as unreadable
+            m.setattr(interchange, "open", denied, raising=False)
+            with pytest.raises(BackendError, match=unreadable + "denied"):
+                await backend.load_checkpoint(handle, write_root(tmp_path / "weights" / "denied"))
         cases = (({**ADAPTER_CONFIG, "r": 4}, r"r: 4 vs 8"),
                  ({**ADAPTER_CONFIG, "lora_alpha": 32}, r"lora_alpha: 32 vs 16"),
                  ({**ADAPTER_CONFIG, "target_modules": ["q_proj", "v_proj"]}, r"target_modules: .*v_proj"),
@@ -729,8 +748,7 @@ def test_checkpoint_load_refuses_a_root_without_adapter_or_for_another_lora(tmp_
                  ({**ADAPTER_CONFIG, "r": True}, r"r: True vs 8"),
                  ({**ADAPTER_CONFIG, "lora_alpha": None}, r"lora_alpha: None vs 16"),
                  ({**ADAPTER_CONFIG, "target_modules": None}, r"target_modules: None vs"),
-                 ({**ADAPTER_CONFIG, "target_modules": "q_proj"}, r"target_modules: 'q_proj' vs"),
-                 ([1, 2], r"adapter_config\.json is not a JSON object"))
+                 ({**ADAPTER_CONFIG, "target_modules": "q_proj"}, r"target_modules: 'q_proj' vs"))
         for i, (config, field) in enumerate(cases):
             root = write_root(tmp_path / "weights" / f"other{i}", config)
             with pytest.raises(BackendError, match=f"another LoRA \\({field}"):
