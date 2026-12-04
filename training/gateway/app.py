@@ -137,8 +137,9 @@ class Gateway:
         self.engines = config.engines   # None: TINKERCLOUD_ENGINES unset
         self.decider = Decider(keys, config.auth.api_key_header, registry, self.engines, self.samplers, store)
         if config.one_engine():   # rows written before the store named engines belong to the one engine
-            for row in registry.rows():   # an engine that registered before this gateway started
-                store.fill_engine(row.name)
+            up = registry.first_up()   # an engine that registered before this gateway started; never a DOWN row
+            if up is not None:
+                store.fill_engine(up.name)
             registry.on_register(lambda row: store.fill_engine(row.name))
         self.reaper = ModelReaper(self.free_model)
         self._tasks: List[asyncio.Task] = []
@@ -261,8 +262,12 @@ class Gateway:
         delete_confirmed = False
         if engine is not None and not engine.up:
             delete_confirmed = True   # its engine is DOWN: the model went with it
+        elif name is None:
+            logger.warning("Model %s: its engine cannot be determined (the id names none and none is recorded); "
+                           "its delete will be retried", model_id)
         elif engine is None:
-            logger.warning("Model %s has no registered engine; its delete will be retried", model_id)
+            delete_confirmed = True   # its engine unregistered; one that lives on and registers again has the
+            # model queued again by the orphan sweep (queue_orphans), as a model no row names
         else:
             try:
                 resp, delete_confirmed = await _send_delete(self.store, model_id, functools.partial(
@@ -323,10 +328,7 @@ class Gateway:
         is marked DOWN here. The UP engines are asked at once, so one that hangs costs
         HEALTH_TIMEOUT_S, not one per engine. Live model ids and their creation times, from the UP engines
         that answered, go only to a caller holding the key (`show_models`)."""
-        self.registry.refresh()
-        for engine in self.registry.rows():
-            if engine.up and refuses(engine.socket):
-                self.registry.mark_down(engine)
+        self.registry.mark_refusing_down()
         rows = sorted(self.registry.rows(), key=lambda r: r.name)
         up = [r for r in rows if r.up]
         replies = await asyncio.gather(*(self._engine_health(r) for r in up), return_exceptions=True)
@@ -609,7 +611,7 @@ def _refusal(engines: Optional[EnginesTable], row: EngineRegistration) -> Option
     """Why the gateway does not admit `row`, or None. A second start of a name while one runs never gets here:
     its directory lock stops it first."""
     if engines is None:
-        return None   # one engine of any name: Registry.register(alone=True) refuses a second
+        return None   # one engine of any name: Registry.register(alone=True) refuses a second UP name
     entry = engines.entry(row.name)
     if entry is None:
         return f"engine {row.name!r} is not in the engines table"
@@ -639,6 +641,8 @@ def control_face(registry: Registry, engines: Optional[EnginesTable]) -> FastAPI
         refusal = _refusal(engines, row)
         if refusal is not None:
             return _engine_error(request, 409, refusal)
+        if engines is None:   # an engine whose socket refuses holds no name
+            registry.mark_refusing_down()
         try:
             registry.register(**row.model_dump(), alone=engines is None)
         except RegistryConflict as exc:

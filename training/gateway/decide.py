@@ -6,7 +6,8 @@ registry and the engines table, and answers with a `Route` (the engine, the head
 what to record) or a `Reject` (a status and a message). It never awaits. It reads the store
 for a session on `create_model` and a create-via-load, for a create-via-load id's engine on
 every request that carries one, and for a sampler on a cache miss; it re-reads the registry
-when the engine an id names is missing or DOWN.
+when the engine an id names is missing or DOWN, and, with the table unset, before it names a DOWN
+engine for an id that names none.
 """
 from dataclasses import dataclass
 from typing import AbstractSet, List, Optional, Tuple, Union
@@ -145,14 +146,14 @@ class Decider:
         return self._model_engine(name, model_id)
 
     def _only_engine_name(self) -> Optional[str]:
-        """The one engine's name: the table's entry, or with the table unset the one registered (registration
-        admits one name then); None while none is."""
+        """The one engine's name: the table's entry, or with the table unset the one UP (registration admits one
+        UP name then; DOWN rows of other names stay), else the first DOWN row by name; None while none is."""
         if self._engines is not None:
             return self._engines.entries[0].name
-        if not self._registry.rows():
+        if self._registry.first_up() is None:
             self._registry.refresh()   # another worker may hold the registration
         rows = self._registry.rows()
-        return rows[0].name if rows else None
+        return min(rows, key=lambda r: (not r.up, r.name)).name if rows else None
 
     def current_row(self, name: str) -> Optional[EngineRow]:
         """`name`'s registration, re-read from engines.db when this worker's copy has none or has it DOWN: another
@@ -186,7 +187,7 @@ class Decider:
 
     def _base_model_engine_name(self, base_model: str) -> Union[str, Reject]:
         if self._engines is None:
-            name = self._only_engine_name()   # registration admits one name while the table is unset
+            name = self._only_engine_name()
             return name if name is not None else Reject(503, "no engine registered")
         name = self._engines.engine_for_base_model(base_model)
         return Reject(400, f"base model {base_model!r} is not served here") if name is None else name

@@ -5,7 +5,7 @@ worker; each worker keeps a copy and re-reads the table on a short period (`refr
 request to an UP engine never reads it; a request that finds no engine, a DOWN one or an
 unreachable one, refreshes on the spot. A row exists between register and unregister. It is UP until a fresh connect to its
 socket is refused (`mark_down`); a DOWN row stays DOWN until the engine registers again, which writes a
-new row with a new socket.
+new row with a new socket. A DOWN row also stays beside an UP row of another name that registered after it.
 """
 import contextlib
 import json
@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 from .dbfile import opened_alone
+from .sockets import refuses
 
 logger = logging.getLogger(__name__)
 
@@ -120,15 +121,15 @@ class Registry:
     def register(self, name: str, backend: str, gpus: Optional[List[int]], socket: str, pid: int,
                  base_model_sampling: bool, supported_models: List[dict], alone: bool = False) -> EngineRow:
         """A new row for `name`, UP: it replaces the name's previous row, DOWN or not. `alone`: RegistryConflict
-        when another name is registered, checked in the same transaction as the write, so two workers cannot
-        each admit a different name."""
+        when another name is registered UP, checked in the same transaction as the write, so two workers cannot
+        each admit a different name; a DOWN row of another name is kept."""
         now = time.time()
         with _busy_is_unavailable():
             self._conn.execute("BEGIN IMMEDIATE")
         try:
             if alone:
-                other = self._conn.execute("SELECT name FROM engines WHERE name != ? ORDER BY name",
-                                           (name,)).fetchone()
+                other = self._conn.execute("SELECT name FROM engines WHERE name != ? AND down_at IS NULL "
+                                           "ORDER BY name", (name,)).fetchone()
                 if other is not None:
                     raise RegistryConflict(f"engine {other[0]!r} is registered; this gateway admits one engine, "
                                            f"not also {name!r}")
@@ -157,6 +158,13 @@ class Registry:
         if marked:   # not when already DOWN, nor for an earlier start's socket
             logger.warning("Engine %s marked DOWN: its socket %s refuses connections", row.name, row.socket)
         self.refresh()
+
+    def mark_refusing_down(self) -> None:
+        """Re-read the table and mark DOWN each UP row whose socket refuses a fresh connect."""
+        self.refresh()
+        for row in self.rows():
+            if row.up and refuses(row.socket):
+                self.mark_down(row)
 
     def heartbeat(self, name: str) -> bool:
         now = time.time()
