@@ -151,17 +151,18 @@ def stage_hf_adapter(checkpoint_root: str, dest_dir: str) -> Optional[str]:
 
 
 def read_adapter_config(checkpoint_root: str) -> Optional[dict]:
-    """r/alpha/target_modules of the interchange adapter, if published; None when there is none or the file
-    cannot be read or parsed (warned). Any other error propagates."""
+    """The interchange adapter's parsed adapter_config.json; None when the checkpoint publishes no adapter or no
+    config. A config that is present but cannot be read, or does not parse to a JSON object, raises OSError or
+    ValueError, so a caller can tell a damaged config from an absent one."""
     src = find_hf_adapter(checkpoint_root)
     if src is None:
         return None
     path = os.path.join(src, ADAPTER_CONFIG_FILE)
-    if not os.path.isfile(path):
-        return None
     try:
-        with open(path) as f:
-            return json.load(f)
-    except (OSError, ValueError):   # ValueError: not JSON, or not text (JSONDecodeError and UnicodeDecodeError)
-        logger.warning("Unreadable %s", path, exc_info=True)
+        with open(path, encoding="utf-8") as f:
+            config = json.load(f)
+    except FileNotFoundError:
         return None
+    if not isinstance(config, dict):
+        raise ValueError(f"{ADAPTER_CONFIG_FILE} is not a JSON object: {type(config).__name__}")
+    return config

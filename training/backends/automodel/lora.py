@@ -113,12 +113,10 @@ def tenant_seed(model_id: str, seed: Optional[int]) -> int:
     return int.from_bytes(hashlib.sha256(model_id.encode()).digest()[:8], "little") >> 1
 
 
-def spec_mismatch(adapter_config: object, lora: LoraSpec) -> Optional[str]:
+def spec_mismatch(adapter_config: dict, lora: LoraSpec) -> Optional[str]:
     """The first field of a PEFT adapter_config.json that does not describe
     `lora` as exported (export_rank, export_alpha), as "field: checkpoint vs model"; a field of the wrong type is a
     mismatch, never a crash. None when the adapter fits."""
-    if not isinstance(adapter_config, dict):
-        return "adapter_config.json is not a JSON object"
     for key in ("r", "lora_alpha", "target_modules"):
         if key not in adapter_config:
             return f"{key}: absent from adapter_config.json"
