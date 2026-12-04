@@ -33,6 +33,7 @@ from ..models.requests import (
     SessionHeartbeatRequest,
     SessionSearchRequest,
     UnknownProject,
+    require_known_projects,
 )
 from ..models.responses import (
     CAPABILITIES_VERSION,
@@ -373,12 +374,18 @@ def sdk_face(gateway: Gateway) -> FastAPI:
     async def http_exception_handler(request: Request, exc: HTTPException):
         return JSONResponse(status_code=exc.status_code, content={"error": exc.detail, "status_code": exc.status_code, "path": request.url.path})
 
+    @app.exception_handler(UnknownProject)
+    async def unknown_project(request: Request, exc: UnknownProject):   # as Tinker answers an unknown project
+        return _response(_error(404, str(exc), request.url.path))
+
     @app.exception_handler(RegistryUnavailable)
     async def registry_busy(request: Request, exc: RegistryUnavailable):   # a route that re-reads engines.db
         return _response(_error(503, f"engine registry busy: {exc}", request.url.path))
 
     @app.post("/api/v1/create_session", response_model=CreateSessionResponse)
     async def create_session(request: CreateSessionRequest, _: None = Depends(require_key)):
+        if request.project_id is not None:
+            require_known_projects([request.project_id])
         # the SDK may send no metadata; the session reads back {} (its dict shape), as before the split
         session_id = store.create_session(request.tags, request.user_metadata or {}, request.sdk_version,  # no metadata reads back {}
                                           request.display_name)
@@ -467,10 +474,7 @@ def sdk_face(gateway: Gateway) -> FastAPI:
 
     @app.post("/api/v1/sessions/search", response_model=SessionSearchResponse)
     async def search_sessions(request: SessionSearchRequest, _: None = Depends(require_key)):
-        try:
-            page, next_cursor = search(store.sessions_newest_first(), request)
-        except UnknownProject as e:
-            raise HTTPException(status_code=404, detail=str(e)) from e
+        page, next_cursor = search(store.sessions_newest_first(), request)
         summaries = []
         for s in page:
             summaries.append(SessionSummary(

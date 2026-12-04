@@ -145,13 +145,15 @@ def resolve_sample_target(
 
 def check_sample_extensions(request: ASampleRequest, prompt_len: int) -> None:
     """Boundary check of the SDK 0.33 sampling fields; each refusal names the field.
-    target_prompt_logprobs and prompt_alt_tokens_k have no backend here, so a
+    target_prompt_logprobs, prompt_alt_tokens_k and record_stability_info=true have no backend here, so a
     request that carries them fails now rather than returning a response the
     SDK then rejects for lacking them."""
     if request.target_prompt_logprobs is not None:
         raise HTTPException(status_code=400, detail="target_prompt_logprobs is unsupported on this server")
     if request.prompt_alt_tokens_k > 0:
         raise HTTPException(status_code=400, detail="prompt_alt_tokens_k is unsupported on this server")
+    if request.record_stability_info:   # the SDK sends false by default
+        raise HTTPException(status_code=400, detail="record_stability_info is unsupported on this server")
     last_n = request.prompt_logprobs_last_n
     if last_n is not None:
         if not request.prompt_logprobs:
