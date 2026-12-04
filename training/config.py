@@ -200,6 +200,9 @@ class ServerConfig(BaseModel):
     )
 
 
+_HTTP_TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+
+
 class AuthConfig(BaseModel):
     """Authentication configuration."""
 
@@ -215,6 +218,14 @@ class AuthConfig(BaseModel):
         default=True,
         description="Enable API key authentication"
     )
+
+    @validator("api_key_header")
+    def validate_api_key_header(cls, v):
+        """An HTTP field name is a token (RFC 9110 5.1): no client can send a header named otherwise, and every
+        keyed request would read as missing its key."""
+        if not _HTTP_TOKEN.fullmatch(v):
+            raise ValueError(f"api_key_header must be an HTTP header name, got {v!r}")
+        return v
 
     @validator("api_key", always=True)
     def validate_api_key(cls, v):
