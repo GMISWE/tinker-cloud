@@ -114,6 +114,28 @@ def test_the_config_cannot_be_edited_in_place():
         config.session_timeout_s = 1.0   # type: ignore[misc]
 
 
+def test_a_value_inside_the_config_cannot_be_edited_in_place():
+    """Catches a frozen config that holds a mutable list, dict or model: a supported model renamed, a backend
+    override added or an engine's GPUs changed through it would reach every holder of the configuration."""
+    config = TrainingConfig.from_env({"engine": {"gpus": "0,1"}}, environ={
+        "TINKERCLOUD_BACKEND_OVERRIDES": '{"x": {"y": 1}}',
+        "TINKERCLOUD_ENGINES": '[{"name": "a", "backend": "fake", "gpus": [0], "base_models": ["m"]}]'})
+    with pytest.raises(ValueError, match="frozen"):
+        config.supported_models[0].model_name = "z"   # type: ignore[misc]
+    with pytest.raises(TypeError):
+        config.supported_models[0] = config.supported_models[0]   # type: ignore[index]
+    assert config.engines is not None
+    with pytest.raises(ValueError, match="frozen"):
+        config.engines.entries[0].name = "b"   # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        config.engines.entries[0].gpus.append(1)   # type: ignore[union-attr]
+    with pytest.raises(AttributeError):
+        config.engine.gpus.append(2)   # type: ignore[union-attr]
+    overrides = config.backend.overrides()
+    overrides["x"]["y"] = 2   # the caller's own copy
+    assert config.backend.overrides() == {"x": {"y": 1}}
+
+
 def test_the_earlier_production_switch_refuses_to_start_alone(capsys):
     """Catches a deployment that still sets ENV=production starting as development, with the dev API key and
     Ray without token auth accepted, after the switch was renamed (a blank new switch is unset, as every variable);

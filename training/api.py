@@ -128,7 +128,7 @@ def create_app(config: TrainingConfig) -> FastAPI:
         from .backends.factory import BackendFactory
         backend = BackendFactory.create(
             backend_type=backend_type,
-            backend_overrides=config_obj.backend.backend_overrides,
+            backend_overrides=config_obj.backend.overrides(),
         )
         logger.info("Backend initialized: %s", backend_type)
         backend_cfg = backend.config
