@@ -27,9 +27,10 @@ write the change and its unit tests; they run it on hardware and report back on 
 ## Running the checks without a GPU
 
 CI runs the `lint` and `tests` jobs of [.github/workflows/lint.yml](.github/workflows/lint.yml) on
-every pull request. Everything below runs on a machine with no GPU, under Python 3.12. Install the
-packages with the `pip install` lines of that workflow, CPU torch index included, so your results
-match CI. The unit tests also need `git` on the `PATH`.
+every pull request. Everything below runs on a machine with no GPU, under Python 3.12. Give each
+job its own environment and install it with that job's `pip install` line (the `tests` job's
+includes the CPU torch index), so your results match CI. pyright in particular expects the engine
+packages to be absent, as in the `lint` job. The unit tests also need `git` in `/usr/bin` or `/bin`.
 
 ### Lint and types
 
@@ -44,8 +45,9 @@ scripts/check_tree.sh
 The job also runs the shell scripts' own tests and `shellcheck`; a change to a `.sh` file needs
 those too, and the `lint` job's steps list them.
 
-`scripts/check_tree.sh` checks the rules ruff cannot see; its header lists them, with the form a
-`noqa` suppression must take. It needs bash 4 and GNU grep. macOS ships bash 3.2 and BSD grep, so run it in a Linux container there.
+`scripts/check_tree.sh` checks the tree rules and the `noqa` suppressions; its header lists the
+rules and the form a suppression must take. It needs bash 4.4, GNU grep and the pinned ruff. macOS
+ships bash 3.2 and BSD grep, so run it in a Linux container there.
 
 ### Unit tests
 
