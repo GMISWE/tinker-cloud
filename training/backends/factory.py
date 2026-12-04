@@ -2,7 +2,7 @@
 Backend factory — creates the appropriate TrainingBackend from configuration.
 
 The allow-list is `config.BACKEND_CLASSES` (the config validator reads it there);
-`SUPPORTED_BACKENDS` is its names, for the CLI flag and the signature-contract test.
+`SUPPORTED_BACKENDS` is its names, for the unknown-backend error and the signature-contract test.
 """
 import importlib
 import logging
