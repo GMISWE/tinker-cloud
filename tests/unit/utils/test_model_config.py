@@ -3,21 +3,12 @@ a model repository's code runs only for models the operator trusts, checked befo
 import asyncio
 import json
 import re
-import subprocess
 
 import pytest
 
 
-def test_gpu_count_with_no_source_raises(monkeypatch):
+def test_gpu_count_with_no_source_raises(no_gpu_source):
     from tinkercloud.training.utils import model_config
-    monkeypatch.delenv("NUM_GPUS", raising=False)
-    monkeypatch.delenv("SLIME_NUM_GPUS", raising=False)
-    import ray
-    monkeypatch.setattr(ray, "is_initialized", lambda: False)
-
-    def no_binary(*a, **k):
-        raise FileNotFoundError("nvidia-smi")
-    monkeypatch.setattr(subprocess, "run", no_binary)
     with pytest.raises(RuntimeError, match="set NUM_GPUS"):
         model_config.detect_num_gpus()
 

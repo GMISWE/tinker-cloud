@@ -209,10 +209,12 @@ def detect_num_gpus() -> int:
     2. SLIME_NUM_GPUS env var (legacy Miles compat)
     3. Ray cluster GPU resources (if Ray is initialized)
     4. nvidia-smi device count
-    5. Fallback to 1
 
     Returns:
         Number of GPUs available.
+
+    Raises:
+        RuntimeError: none of the four sources gives a count (set NUM_GPUS).
     """
     # 1. Canonical env var
     num_gpus_env = os.getenv("NUM_GPUS")
