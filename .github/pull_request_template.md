@@ -13,9 +13,9 @@ Fixes #
 
 <!--
 The test that fails before the change and passes after; say how it failed before, and which bug each new test case catches.
-The suites and checks you ran, with their counts (for example the CPU unit suite, ruff, pyright, scripts/check_tree.sh).
+The suites and checks you ran, with their counts (for example the unit tests, the conformance tests on the fake backend, ruff, pyright, scripts/check_tree.sh).
 -->
 
 ## Not verified
 
-<!-- What you did not run or could not check: a GPU backend, a pod, the conformance suite, another platform. -->
+<!-- What you did not run or could not check: a GPU backend, a pod, another platform. -->
