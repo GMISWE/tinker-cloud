@@ -622,7 +622,7 @@ def _refusal(engines: Optional[EnginesTable], row: EngineRegistration) -> Option
     if entry.backend != row.backend:
         return f"engine {row.name!r} runs {row.backend!r}; the table gives it {entry.backend!r}"
     if entry.gpus is not None and sorted(row.gpus or []) != sorted(entry.gpus):
-        return f"engine {row.name!r} runs on GPUs {row.gpus}; the table gives it {entry.gpus}"
+        return f"engine {row.name!r} runs on GPUs {row.gpus}; the table gives it {list(entry.gpus)}"
     return None
 
 

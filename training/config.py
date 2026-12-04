@@ -14,7 +14,7 @@ import secrets
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Literal, Mapping, Optional, Sequence, Tuple
 
-from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from .env_config import EnvConfig
 
@@ -61,6 +61,8 @@ def _json_setting(name: str, value: Any) -> Any:
 
 class ModelInfo(BaseModel):
     """Information about a supported model."""
+
+    model_config = ConfigDict(frozen=True)
 
     model_name: str = Field(..., description="Model identifier/path")
     max_context_length: int = Field(..., description="Maximum context length")
@@ -221,8 +223,8 @@ class BackendConfig(EnvConfig):
     # JSON object; keys are the backend's config fields (training/backends/<b>/config.py),
     # applied over the environment. NeMo RL passes unknown keys through as raw
     # MasterConfig overrides; every other backend rejects them at startup.
-    backend_overrides: Dict[str, Any] = Field(default_factory=dict,
-                                              description="Backend-specific configuration overrides, a JSON object")
+    # Held as its JSON text, so the frozen configuration holds no mutable dict; `overrides()` reads it.
+    backend_overrides: str = Field(default="{}", description="Backend-specific configuration overrides, a JSON object")
 
     ENV = {"backend_type": "TINKERCLOUD_BACKEND", "backend_overrides": "TINKERCLOUD_BACKEND_OVERRIDES"}
     FLAGS = {"backend_type": "--backend"}
@@ -233,7 +235,14 @@ class BackendConfig(EnvConfig):
         parsed = _json_setting("TINKERCLOUD_BACKEND_OVERRIDES", v)
         if not isinstance(parsed, dict):
             raise ValueError("TINKERCLOUD_BACKEND_OVERRIDES must be a JSON object")
-        return parsed
+        try:
+            return json.dumps(parsed)
+        except TypeError as exc:   # a value given as a Python object (a test, replace) that JSON cannot hold
+            raise ValueError(f"TINKERCLOUD_BACKEND_OVERRIDES holds a value JSON cannot hold: {exc}") from exc
+
+    def overrides(self) -> Dict[str, Any]:
+        """The overrides as a new dict, the caller's own: a backend merges them into config it then edits."""
+        return json.loads(self.backend_overrides)
 
     @field_validator("backend_type")
     @classmethod
@@ -251,10 +260,12 @@ class EngineEntry(BaseModel):
     """One row of the engines table: an engine the gateway routes to, and the base models it alone serves.
     `base_models` None: every base model (allowed only in a one-engine table)."""
 
+    model_config = ConfigDict(frozen=True)
+
     name: str
     backend: str
-    gpus: Optional[List[int]] = None
-    base_models: Optional[List[str]] = None
+    gpus: Optional[Tuple[int, ...]] = None
+    base_models: Optional[Tuple[str, ...]] = None
 
     @field_validator("name")
     @classmethod
@@ -279,7 +290,9 @@ class EngineEntry(BaseModel):
 class EnginesTable(BaseModel):
     """TINKERCLOUD_ENGINES: names unique, GPUs disjoint, each base model on exactly one engine."""
 
-    entries: List[EngineEntry]
+    model_config = ConfigDict(frozen=True)
+
+    entries: Tuple[EngineEntry, ...]
 
     @model_validator(mode="after")
     def _consistent(self):
@@ -337,7 +350,7 @@ class EngineConfig(EnvConfig):
     # with it); the single process connects to a shared head as before.
     ray_local: bool = Field(default=False, description="Start a Ray head in-process instead of connecting")
     num_gpus: Optional[int] = Field(default=None, description="GPUs the in-process Ray head owns (default: Ray detects)")
-    gpus: Optional[List[int]] = Field(default=None, description="GPU indices this engine states in its registration, e.g. "
+    gpus: Optional[Tuple[int, ...]] = Field(default=None, description="GPU indices this engine states in its registration, e.g. "
                                       "0,1,2,3 (default: not stated)")
     ray_temp_dir: Optional[str] = Field(default=None, description="Ray temp dir (default: /tmp/ray-<name>)")
 
@@ -382,9 +395,9 @@ class GatewayConfig(EnvConfig):
     FLAGS = {"control_socket": "--control-socket", "workers": "--workers", "client": "--client", "pool_size": "--pool"}
 
 
-def _default_models() -> List[ModelInfo]:
-    return [ModelInfo(model_name="/data/models/Qwen2.5-0.5B-Instruct_torch_dist", max_context_length=512,
-                      supports_lora=True, model_params=0.5)]
+def _default_models() -> Tuple[ModelInfo, ...]:
+    return (ModelInfo(model_name="/data/models/Qwen2.5-0.5B-Instruct_torch_dist", max_context_length=512,
+                      supports_lora=True, model_params=0.5),)
 
 
 class TrainingConfig(EnvConfig):
@@ -404,7 +417,7 @@ class TrainingConfig(EnvConfig):
                           "one engine of any name, serving every base model")
     external_weights: ExternalWeightsConfig = Field(default_factory=ExternalWeightsConfig,
                                                     description="Signed download URLs for external weights")
-    supported_models: List[ModelInfo] = Field(default_factory=_default_models, description="List of supported models")
+    supported_models: Tuple[ModelInfo, ...] = Field(default_factory=_default_models, description="List of supported models")
     # base_model is the client's choice, so by default no model's repository code runs
     # (utils/model_config.py: remote_code_trusted, check_remote_code).
     trust_remote_code_models: FrozenSet[str] = Field(default=
