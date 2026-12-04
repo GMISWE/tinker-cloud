@@ -69,19 +69,14 @@ def _datum(toks: list[int]) -> types.Datum:
 
 
 def _per_datum_logprobs(outputs) -> list[list[float]]:
-    """loss_fn_outputs entries are Pydantic LossFnOutput on some paths and
-    plain dicts on others; both index, only one has .get. Kept per-datum:
+    """One logprobs list per loss_fn_outputs entry (the SDK's LossFnOutput, a
+    dict); an entry without logprobs is a KeyError. Kept per-datum:
     the datum is the alignment unit of the observation contract, and backends
     disagree on the length by one (miles forward() yields L-1 where its
     forward_backward yields L)."""
     per_datum: list[list[float]] = []
     for o in outputs or []:
-        try:
-            lp = o["logprobs"]
-        except Exception:
-            lp = getattr(o, "logprobs", None)
-        if lp is not None:
-            per_datum.append(list(getattr(lp, "data", lp)))
+        per_datum.append(list(o["logprobs"].data))
     return per_datum
 
 
