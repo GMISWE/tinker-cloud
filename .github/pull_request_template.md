@@ -1,10 +1,5 @@
+<!-- Read CONTRIBUTING.md first. Complete "Fixes #" below with the issue, or delete that line if none. -->
 Fixes #
-
-<!--
-One mechanism per pull request, and the smallest change that fixes it (CONTRIBUTING.md).
-If the fix needs a behaviour decision, settle it on the issue first.
-Update this description when a new commit changes what the pull request does.
--->
 
 ## What
 
@@ -17,7 +12,7 @@ Update this description when a new commit changes what the pull request does.
 ## Tests
 
 <!--
-The test that fails before the change and passes after; say how it failed before.
+The test that fails before the change and passes after; say how it failed before, and which bug each new test case catches.
 The suites and checks you ran, with their counts (for example the CPU unit suite, ruff, pyright, scripts/check_tree.sh).
 -->
 
