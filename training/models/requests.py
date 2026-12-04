@@ -529,6 +529,7 @@ class ASampleRequest(BaseModel):
     # refuse them by name (400) instead of pydantic silently dropping them.
     target_prompt_logprobs: Optional[TensorData] = Field(default=None, description="Unsupported: token ids to score")
     prompt_alt_tokens_k: int = Field(default=0, ge=0, description="Unsupported: alternative prompt draws")
+    record_stability_info: Optional[bool] = Field(default=None, description="Unsupported when true: StableReinforce records")
 
 
 class SampleRequest(BaseModel):
@@ -558,6 +559,7 @@ class CreateSessionRequest(BaseModel):
     user_metadata: Optional[Dict[str, Any]] = Field(default=None, description="Custom metadata")
     sdk_version: str = Field(default="unknown", description="SDK version")
     display_name: Optional[str] = Field(default=None, description="Non-unique name for display and search")
+    project_id: Optional[str] = Field(default=None, description="The server's one project, or None")
     type: str = Field(default="create_session", description="Request type")
 
 
@@ -580,7 +582,8 @@ def require_known_projects(project_ids: Iterable[str]) -> None:
     """Raise UnknownProject unless every id is DEFAULT_PROJECT."""
     unknown = [p for p in project_ids if p != DEFAULT_PROJECT]
     if unknown:
-        raise UnknownProject(f"project {', '.join(unknown)} not found; this server has one project, {DEFAULT_PROJECT!r}")
+        raise UnknownProject(f"project {', '.join(unknown)} not found; this server has one project, {DEFAULT_PROJECT!r} "
+                             "(the SDK takes project_id from TINKER_PROJECT_ID)")
 
 
 class SessionStatusQuery(BaseModel):
