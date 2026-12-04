@@ -42,8 +42,8 @@ target and name it in `SDK_PYTHONPATH`, which `pod_pytest.sh` prepends to the te
 process's `PYTHONPATH` (each run's tree is its own directory, removed afterwards):
 
 ```bash
-kubectl exec tinkercloud-nemorl -- pip install --target /tmp/sdk027 "tinker==0.27.0"
-SDK_PYTHONPATH=/tmp/sdk027 scripts/pod_pytest.sh tinkercloud-nemorl tests/conformance -q
+kubectl exec tinkercloud-nemorl -- pip install --target /tmp/sdk0392 "tinker==0.39.2"
+SDK_PYTHONPATH=/tmp/sdk0392 scripts/pod_pytest.sh tinkercloud-nemorl tests/conformance -q
 ```
 
 ## Supported `tinker` SDK range
@@ -56,7 +56,7 @@ bound and on the newest release.
 To run the suite on one release locally:
 
 ```bash
-pip install --target /tmp/sdk "tinker==0.41.0"
+pip install --target /tmp/sdk -c .github/server-requirements.txt "tinker==0.41.0"
 PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python NUM_GPUS=1 PYTHONPATH=/tmp/sdk:/path/to/parent-of-tinkercloud python -m pytest tests/conformance -q
 ```
 

@@ -28,9 +28,9 @@ fi
 
 # the deployed tree carries no git metadata: compare content hashes of training/*.py
 LOCAL_TREE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && find training -name '*.py' | LC_ALL=C sort | xargs sha256sum | cut -d' ' -f1 | sha256sum | cut -c1-12)
-# the server packages CI pins to the pod image: the line under lint.yml's "pinned to the pod image" comment
-POD_PINS=$(grep -A1 'pinned to the pod image' "$(dirname "${BASH_SOURCE[0]}")/../.github/workflows/lint.yml" | grep -oE '[A-Za-z0-9_.-]+==' | tr -d '=' | tr '\n' ' ')
-[ -n "$POD_PINS" ] || { echo "pod_state: no pinned package under lint.yml's 'pinned to the pod image' comment" >&2; exit 1; }
+# the server packages CI pins to the pod image: the `==` lines of .github/server-requirements.txt
+POD_PINS=$(grep -oE '^[A-Za-z0-9_.-]+==' "$(dirname "${BASH_SOURCE[0]}")/../.github/server-requirements.txt" | tr -d '=' | tr '\n' ' ')
+[ -n "$POD_PINS" ] || { echo "pod_state: no pinned package in .github/server-requirements.txt" >&2; exit 1; }
 for pod in "${PODS[@]}"; do
   echo "== $pod =="
   # shellcheck disable=SC2016  # the string runs on the pod; its $ expand there
