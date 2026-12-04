@@ -22,7 +22,7 @@ from training.gateway.registry import Registry, RegistryConflict, RegistryUnavai
 from training.gateway.sessions import SessionStore
 from training.models.responses import CAPABILITIES_VERSION, SERVER_FEATURES
 
-from .support import ONE_ENGINE, Harness, RecordingEngine, run, serve_uds
+from .support import ONE_ENGINE, VARIANTS, Harness, RecordingEngine, run, serve_uds
 
 TABLE = EnginesTable(entries=[EngineEntry(name="a", backend="fake", base_models=["fake/a"]),
                               EngineEntry(name="b", backend="fake", base_models=["fake/b"])])
@@ -46,8 +46,8 @@ def _paths(engine: RecordingEngine) -> list:
 class Two:
     """A gateway over TABLE, engines `a` and `b` on their own sockets, both registered."""
 
-    def __init__(self, tmp: str, engines=TABLE) -> None:
-        self.h = Harness(tmp, engines=engines)
+    def __init__(self, tmp: str, engines=TABLE, client: str = "aiohttp") -> None:
+        self.h = Harness(tmp, client, engines=engines)
         self.a, self.b = RecordingEngine(), RecordingEngine()
         self.sock = {"a": os.path.join(tmp, "a.1.sock"), "b": os.path.join(tmp, "b.1.sock")}
 
@@ -233,6 +233,37 @@ def test_a_route_no_engine_owns_goes_to_the_first_up_engine_by_name(tmp_path):
             t.down("b")
             r = await h.post_json("/api/v1/client/config", {})
             assert r.status_code == 503, r.text
+    run(main())
+
+
+@pytest.mark.parametrize("client", VARIANTS)
+def test_a_route_no_engine_owns_goes_past_an_engine_that_refuses_the_connect(tmp_path, client):
+    """Catches such a route answered 503 while `b` is UP, when this worker's row for `a`, first by name, still
+    says UP after `a` died (kill -9 leaves its socket file, refusing); the POSTs' streamed bodies must reach `b`
+    whole. Then, with `b` dead too, a resend that does not end."""
+    async def main():
+        t = Two(str(tmp_path), client=client)
+        dead = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        dead.bind(t.sock["a"])
+        dead.close()   # the file stays and nothing listens on it
+        try:
+            async with serve_uds(t.b, t.sock["b"]):
+                for name in ("a", "b"):
+                    assert (await t.h.register(name, t.sock[name])).status_code == 200
+                assert t.h.registry.get("a").up
+                for method, path in AGNOSTIC:
+                    r = await (t.h.get(path) if method == "GET" else t.h.post_json(path, {}))
+                    assert r.status_code == 200, (path, r.text)
+                assert _paths(t.b) == [p for _, p in AGNOSTIC] and t.a.requests == []
+                assert [q["body"] for q in t.b.requests if q["method"] == "POST"] == [b"{}"] * 3
+                assert not t.h.registry.get("a").up
+            # `b` has stopped serving and its row still says UP
+            assert t.h.registry.get("b").up
+            r = await t.h.post_json("/api/v1/client/config", {})
+            assert r.status_code == 503 and r.json()["error"].startswith("engine b unreachable"), r.text
+            assert not t.h.registry.get("b").up
+        finally:
+            await t.h.close()
     run(main())
 
 
