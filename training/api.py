@@ -21,7 +21,7 @@ from fastapi.responses import JSONResponse
 from .storage import FuturesStorage, MetadataStorage, SampleFutureStore
 from .checkpoints import CheckpointError, CheckpointStore
 from .storage.futures import DuplicateSeqId
-from .config import TrainingConfig
+from .config import EngineConfig, TrainingConfig
 from .utils import APIKeyAuth
 from .core.runtime_state import TrainingRuntimeState
 from .gateway.reaper import ModelReaper
@@ -201,13 +201,12 @@ def create_app(config: TrainingConfig) -> FastAPI:
         """Free every live model (actors, placement groups) before the process exits."""
         application.state.checkpoint_sweeper.cancel()
         application.state.sample_futures_sweeper.cancel()
-        runtime: TrainingRuntimeState = application.state.runtime
-        # a free stuck on a hung op is cancelled first, then every live model is freed at once
-        await application.state.model_reaper.shutdown(list(runtime.training_clients))
-        await application.state.backend.close()
-        if ray.is_initialized():
-            ray.shutdown()
-        application.state.futures_storage.close()
+        try:
+            await _free_within_limit(application)
+        finally:
+            if ray.is_initialized():
+                ray.shutdown()
+            application.state.futures_storage.close()
 
     @application.exception_handler(DuplicateSeqId)
     async def duplicate_seq_id_handler(request: Request, exc: DuplicateSeqId):
@@ -250,6 +249,39 @@ def create_app(config: TrainingConfig) -> FastAPI:
         )
 
     return application
+
+
+async def _free_within_limit(application: FastAPI) -> None:
+    """Free every live model, then close the backend, both within the engine's shutdown_timeout_s. An operation
+    that never returns (a hung pass) holds its model's free, and the process must still exit. Frees past the limit
+    are cancelled (the reaper cancels each). A close past it is left running, not cancelled: a backend's close may
+    await work that outlives a cancel (verl's sampler build waits for its thread). Either is logged with the models
+    still held."""
+    runtime: TrainingRuntimeState = application.state.runtime
+    engine = application.state.config.engine
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + engine.shutdown_timeout_s
+
+    def held(phase: str) -> None:
+        logger.error("Shutdown: %s did not end within %g s, the limit %s sets (%s); exiting, models still held: %s",
+                     phase, engine.shutdown_timeout_s, EngineConfig.ENV["shutdown_timeout_s"],
+                     engine.source_of("shutdown_timeout_s"), sorted(runtime.training_clients))
+
+    limit = asyncio.timeout_at(deadline)
+    try:
+        async with limit:
+            # a free stuck on a hung op is cancelled first, then every live model is freed at once
+            await application.state.model_reaper.shutdown(list(runtime.training_clients))
+    except TimeoutError:
+        if not limit.expired():   # a TimeoutError a free raised, not the limit
+            raise
+        held("freeing the models")
+    close = asyncio.ensure_future(application.state.backend.close())
+    done, _ = await asyncio.wait({close}, timeout=max(0.0, deadline - loop.time()))
+    if close in done:
+        close.result()
+    else:
+        held("closing the backend")
 
 
 async def _free_model(application: FastAPI, model_id: str, reason: str) -> None:

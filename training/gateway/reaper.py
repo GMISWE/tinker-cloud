@@ -71,7 +71,10 @@ class ModelReaper:
     async def shutdown(self, model_ids: Iterable[str], reason: str = "shutdown") -> None:
         """Cancel every free in flight, wait for them to end, then free every
         model in `model_ids` concurrently and wait for all of them. A free that
-        raised, in either phase, is reported after every free has run."""
+        raised, in either phase, is reported after every free has run. Cancelled
+        while it waits for the new frees, it cancels them, waits for them to end
+        and raises, reporting no free's error; cancelled in the first phase, it
+        starts no free."""
         inflight = [self._frees[m] for m in self._frees if self._freeing(m)]
         for task in inflight:
             task.cancel()
@@ -80,7 +83,15 @@ class ModelReaper:
         self._frees.clear()
         frees = [self.free(model_id, reason) for model_id in model_ids]
         if frees:
-            await asyncio.wait(frees)   # every model gets its free, whatever the others do
+            try:
+                await asyncio.wait(frees)   # every model gets its free, whatever the others do
+            except asyncio.CancelledError:
+                # the caller stopped waiting (its time limit): a free left running would reach the
+                # backend after the caller tore it down
+                for task in frees:
+                    task.cancel()
+                await asyncio.wait(frees)
+                raise
         for task in inflight + frees:
             if not task.cancelled():    # the cancel was ours; anything else a free raised broke FreeFn's contract
                 task.result()

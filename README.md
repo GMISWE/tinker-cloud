@@ -155,6 +155,7 @@ Server-wide settings (`training/config.py`):
 | `TINKERCLOUD_URL_SIGNING_KEY` | HMAC key for the signed per-file download URLs of `save_weights_external` exports; unset = random per process (URLs die with it); required when `TINKERCLOUD_DEPLOYMENT=production` | unset |
 | `TINKERCLOUD_EXTERNAL_URL_TTL_S` | Lifetime of a signed download URL, seconds | `3600` |
 | `TINKERCLOUD_PUBLIC_BASE_URL` | Origin written into signed URLs; unset = the request's own base URL | unset |
+| `TINKERCLOUD_SHUTDOWN_TIMEOUT_S` | Seconds an engine's shutdown waits for its models' frees and the backend's close, together. Past it the engine logs the phase and the models still held and exits without them (an operation that never returns holds its model's free); the backend's own resources are left to the Ray shutdown. Also `--shutdown-timeout`. Keep it below the pod's termination grace period | `20` |
 | `SESSION_TIMEOUT_S` / `SESSION_REAP_INTERVAL_S` | Expire silent sessions and free their models (`-1` disables) | `600` / `60` |
 | `ALLOW_PARTIAL_BATCHES` | Pad batches smaller than the DP size; a boolean, as `DEBUG` | `false` |
 | `KGATEWAY_LOG_LEVEL` / `KGATEWAY_ACCESS_LOG` | Log level / HTTP access log, a boolean as `DEBUG` | `INFO` / `false` |

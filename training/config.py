@@ -353,11 +353,17 @@ class EngineConfig(EnvConfig):
     gpus: Optional[Tuple[int, ...]] = Field(default=None, description="GPU indices this engine states in its registration, e.g. "
                                       "0,1,2,3 (default: not stated)")
     ray_temp_dir: Optional[str] = Field(default=None, description="Ray temp dir (default: /tmp/ray-<name>)")
+    # hypothesis: 20 s leaves Kubernetes' default 30 s termination grace enough for the Ray shutdown after it
+    shutdown_timeout_s: float = Field(default=20.0, gt=0, description="seconds shutdown waits for the models' frees "
+                                      "and the backend's close together; past it the engine exits and leaves the "
+                                      "rest held")
 
     ENV = {"name": "TINKERCLOUD_ENGINE_NAME", "control_socket": CONTROL_SOCKET_ENV,
-           "heartbeat_interval_s": "TINKERCLOUD_HEARTBEAT_INTERVAL_S"}
+           "heartbeat_interval_s": "TINKERCLOUD_HEARTBEAT_INTERVAL_S",
+           "shutdown_timeout_s": "TINKERCLOUD_SHUTDOWN_TIMEOUT_S"}
     FLAGS = {"name": "--name", "control_socket": "--control-socket", "heartbeat_interval_s": "--heartbeat-interval",
-             "num_gpus": "--num-gpus", "gpus": "--gpus", "ray_temp_dir": "--ray-temp-dir"}
+             "num_gpus": "--num-gpus", "gpus": "--gpus", "ray_temp_dir": "--ray-temp-dir",
+             "shutdown_timeout_s": "--shutdown-timeout"}
 
     @field_validator("name")
     @classmethod
