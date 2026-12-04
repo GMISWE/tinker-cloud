@@ -68,7 +68,7 @@ def test_objectives():
 def test_seq_cls_batch_shapes():
     conv = NeMo2ClassificationDataConverter()
     data = [_datum([5, 6, 7], [1]), _datum([8, 9], [0])]
-    batch = conv.forward_backward_to_backend(data, CLASSIFICATION_CE, {"num_labels": 2})
+    batch = conv.forward_backward_to_backend(data, CLASSIFICATION_CE, {"num_labels": 2, "seq_length": 3})
     assert tuple(batch["input_ids"].shape) == (2, 3)
     assert tuple(batch["pool_mask"].shape) == (2, 3)
     assert batch["labels"].tolist() == [1, 0]                 # [B]
@@ -92,7 +92,7 @@ def test_forward_only_without_labels():
     """Forward-only inputs may carry no labels: the batch still builds."""
     conv = NeMo2ClassificationDataConverter()
     data = [Datum.model_validate({"model_input": {"tokens": [5, 6, 7]}, "loss_fn_inputs": {}})]
-    batch = conv.forward_to_backend(data, {})
+    batch = conv.forward_to_backend(data, {"seq_length": 3})
     assert batch["labels"].tolist() == [0]
     assert batch["pool_mask"][0].tolist() == [1.0, 1.0, 1.0]
 
@@ -115,7 +115,7 @@ def test_a_whole_number_float_label_is_taken_as_that_class():
     test_seq_cls_batch_shapes builds only int classes."""
     conv = NeMo2ClassificationDataConverter()
     batch = conv.forward_backward_to_backend([_datum([5, 6, 7], [1.0]), _datum([8], [0])], CLASSIFICATION_CE,
-                                             {"num_labels": 2})
+                                             {"num_labels": 2, "seq_length": 3})
     assert batch["labels"].tolist() == [1, 0]
 
 

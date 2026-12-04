@@ -22,7 +22,8 @@ class NeMo2ClassificationDataConverter(DataConverter):
         # The label is the training target, so each datum must carry exactly one
         # valid class: nothing is filled in, cut or rounded. args["num_labels"] is
         # the model's class count.
-        classes = [_class_label(i, d, args["num_labels"]) for i, d in enumerate(data)]
+        num_labels = args["num_labels"]
+        classes = [_class_label(i, d, num_labels) for i, d in enumerate(data)]
         return self._to_recipe_batch(data, args, torch.tensor(classes, dtype=torch.long))
 
     def forward_to_backend(self, data: List, args: Any) -> Any:
@@ -37,8 +38,7 @@ class NeMo2ClassificationDataConverter(DataConverter):
     def _to_recipe_batch(self, data: List, args: Any, labels: torch.Tensor) -> dict:
         tokens_B = [_extract_tokens(d) for d in data]
         bsz = len(tokens_B)
-        # pad to the model's fixed seq_length if given, else per-batch max
-        seq_length = int((args or {}).get("seq_length", 0)) or max(len(t) for t in tokens_B)
+        seq_length = args["seq_length"]   # the model's fixed length: shorter inputs are padded, longer ones cut
         input_ids = torch.full((bsz, seq_length), PAD_TOKEN_ID, dtype=torch.long)
         pool_mask = torch.zeros((bsz, seq_length), dtype=torch.float32)
         for i, tokens in enumerate(tokens_B):
