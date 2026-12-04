@@ -80,7 +80,7 @@ def backend(monkeypatch):
     backend = VerlBackend()
     # the conversions around a worker call need torch tensors and verl's protocol objects
     monkeypatch.setattr(backend, "_ensure_loss_fn", lambda h, loss_fn: None)
-    monkeypatch.setattr(backend, "_to_tensordict", lambda h, data, loss_fn, infer=False, loss_fn_config=None: None)
+    monkeypatch.setattr(backend, "_to_tensordict", lambda h, data, loss_fn, infer=False, *, loss_fn_config: None)
     monkeypatch.setattr(backend, "_converter", SimpleNamespace(extract_logprobs=lambda logprobs, data: []))
     monkeypatch.setattr(verl_backend, "_wg_call", lambda method, td: method(td))
     monkeypatch.setattr(verl_backend, "_wg_scalar_call", lambda method, *args: method(*args))

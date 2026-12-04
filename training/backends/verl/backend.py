@@ -295,6 +295,9 @@ class VerlBackend(TrainingBackend[VerlHandle]):
                 logprobs = await asyncio.to_thread(padded_logprobs, out, td)
                 loss_fn_outputs = self.converter.extract_logprobs(logprobs, data)
                 metrics = {**_scalar_metrics(out), **memory}
+                if loss_fn == "cispo":
+                    low, high = clip_thresholds(loss_fn, loss_fn_config)
+                    metrics["clip_low_threshold"], metrics["clip_high_threshold"] = low, high
                 return {
                     "loss_fn_output_type": loss_fn,
                     "loss_fn_outputs": loss_fn_outputs,
@@ -367,7 +370,8 @@ class VerlBackend(TrainingBackend[VerlHandle]):
     async def _forward_only(self, handle: VerlHandle, data: List[Datum]) -> Tuple[List[Any], Dict[str, int]]:
         async with self._pass(handle, "get_logprobs"):
             try:
-                td = await asyncio.to_thread(self._to_tensordict, handle, data, FORWARD_LOSS_FN, True)
+                td = await asyncio.to_thread(self._to_tensordict, handle, data, FORWARD_LOSS_FN, True,
+                                             loss_fn_config=None)
                 async with self._worker_calls(handle, "get_logprobs"):
                     await asyncio.to_thread(self._ensure_loss_fn, handle, FORWARD_LOSS_FN)
                     out = await asyncio.to_thread(_wg_call, handle.worker_group.compute_log_prob, td)
@@ -795,8 +799,8 @@ class VerlBackend(TrainingBackend[VerlHandle]):
         _ = get_loss_fn(loss_fn)  # validate name eagerly
         h.loss_fn_name = loss_fn
 
-    def _to_tensordict(self, h: VerlHandle, data: List[Datum], loss_fn: str, infer: bool = False,
-                       loss_fn_config: Optional[Dict[str, float]] = None):
+    def _to_tensordict(self, h: VerlHandle, data: List[Datum], loss_fn: str, infer: bool = False, *,
+                       loss_fn_config: Optional[Dict[str, float]]):
         from tensordict import TensorDict
         from verl.utils import tensordict_utils as tu
         from verl.workers.utils.padding import left_right_2_no_padding

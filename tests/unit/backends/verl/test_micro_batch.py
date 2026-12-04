@@ -46,5 +46,5 @@ def test_a_request_is_padded_to_the_data_parallel_size_only(sent, padded, infer)
     engine = _cfg()["engine"]
     handle = VerlHandle(model_id="m", backend_type="verl", config={"engine": engine}, trainer_config=None, dp_size=4)
     data = [nk_datum([1, 2, 3], [2, 3, 4], [1.0, 1.0, 1.0]) for _ in range(sent)]
-    td = VerlBackend()._to_tensordict(handle, data, "cross_entropy", infer)
+    td = VerlBackend()._to_tensordict(handle, data, "cross_entropy", infer, loss_fn_config=None)
     assert td.batch_size[0] == padded
