@@ -55,9 +55,9 @@ from ..models.responses import (
 )
 from ..utils.helpers import BASE_MODEL_SAMPLING_UNSUPPORTED, valid_engine_name
 from . import routing
-from .decide import Decider, Headers, Reject
+from .decide import Decider, Headers, Reject, Route
 from .sockets import refuses
-from .forward import EngineResponse, EngineUnreachable, Pool, forward
+from .forward import Body, EngineNotConnected, EngineResponse, EngineUnreachable, Pool, forward
 from .reaper import ModelReaper
 from .search import search, status_of, str_metadata
 from .registry import EngineRow, Registry, RegistryConflict, RegistryUnavailable
@@ -192,6 +192,9 @@ class Gateway:
             decision = self.decider.decide(path, query, headers, body if isinstance(body, bytes) else None)
         if isinstance(decision, Reject):
             return _error(decision.status, decision.message, path)
+        return await self._send(decision, method, path, query, headers, body)
+
+    async def _send(self, decision: Route, method: str, path: str, query: bytes, headers: Headers, body: Body) -> Reply:
         if decision.drop_model is not None and self.store.create_pending(decision.drop_model):
             return _create_in_progress(decision.drop_model, path)
         if decision.record is not None:
@@ -216,6 +219,11 @@ class Gateway:
                 again = self.decider.decide(path, query, headers, body if isinstance(body, bytes) else None)
                 if isinstance(again, Reject) and again.status == 404:
                     return _error(again.status, again.message, path)
+                if isinstance(exc, EngineNotConnected) and isinstance(again, Route) \
+                        and decision.record is None and decision.drop_model is None:
+                    # nothing reached the dead engine, the body included: the next engine takes the request.
+                    # Each pass marks one engine DOWN, so this ends.
+                    return await self._send(again, method, path, query, headers, body)
             self.registry.refresh()   # a replaced or departed engine is seen now, not at the next period
             return _error(503, f"engine {decision.engine.name} unreachable: {exc}", path)
         finally:
