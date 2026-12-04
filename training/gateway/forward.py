@@ -9,9 +9,10 @@ encode/httpcore#1035), 29 req/s against the engine's 804 at 256 in flight.
 Both read the engine's whole response before the status goes to the SDK: an engine that
 dies mid-response is then a 503, never a 200 with a cut-off body.
 
-A failed exchange is reported, never retried: the gateway cannot know whether the
-engine read a request before the connection died, and a replayed `optim_step` would
-run twice. The SDK retries a 503 itself.
+A failure after the connect is reported, never retried: the gateway cannot know whether
+the engine read a request before the connection died, and a replayed `optim_step` would
+run twice. The SDK retries a 503 itself. A refused connect (`EngineNotConnected`) sent
+nothing; the gateway may send that request to another engine.
 """
 import asyncio
 import logging
@@ -45,6 +46,10 @@ class EngineUnreachable(Exception):
     """The socket refused, vanished, or closed before a whole response arrived."""
 
 
+class EngineNotConnected(EngineUnreachable):
+    """The connect itself failed: no byte of the request, body included, was sent or read."""
+
+
 class EngineResponse:
     __slots__ = ("status", "headers", "body")
 
@@ -75,6 +80,8 @@ class AiohttpClient:
             async with self._session.request(method, url, headers=hdrs, data=data) as r:
                 content = await r.read()
                 return EngineResponse(r.status, list(r.raw_headers), content)
+        except aiohttp.ClientConnectorError as exc:
+            raise EngineNotConnected(f"{type(exc).__name__}: {exc}") from exc
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             raise EngineUnreachable(f"{type(exc).__name__}: {exc}") from exc
 
@@ -100,6 +107,8 @@ class HttpxClient:
         req = self._client.build_request(method, target, headers=headers, content=body)
         try:
             r = await self._client.send(req)
+        except httpx.ConnectError as exc:
+            raise EngineNotConnected(f"{type(exc).__name__}: {exc}") from exc
         except httpx.TransportError as exc:
             raise EngineUnreachable(f"{type(exc).__name__}: {exc}") from exc
         return EngineResponse(r.status_code, list(r.headers.raw), r.content)

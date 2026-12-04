@@ -5,6 +5,7 @@ importance_sampling or ppo and _check_miles_clip_config refuses the other (D11).
 directory a checkpoint was published from; a missing record is an error, not a guess."""
 import asyncio
 import os
+import re
 from argparse import Namespace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -37,7 +38,7 @@ def test_unclipped_boot_serves_importance_sampling():
 
 
 def test_unclipped_boot_refuses_ppo_even_without_config():
-    with pytest.raises(UnsupportedFeatureError, match="ppo clip thresholds \\(0.8, 1.2\\)"):
+    with pytest.raises(UnsupportedFeatureError, match=re.escape("ppo clip thresholds (0.8, 1.2)")):
         _check_miles_clip_config(UNCLIPPED, "ppo", None)
 
 
@@ -49,13 +50,13 @@ def test_ppo_boot_refuses_importance_sampling():
 def test_ppo_boot_serves_ppo_at_the_boot_range_only():
     _check_miles_clip_config(PPO_BOOT, "ppo", None)                                   # defaults 0.8 / 1.2
     _check_miles_clip_config(PPO_BOOT, "ppo", {"clip_low_threshold": 0.8, "clip_high_threshold": 1.2})
-    with pytest.raises(UnsupportedFeatureError, match="set SLIME_EPS_CLIP=0.2 SLIME_EPS_CLIP_HIGH=0.3"):
+    with pytest.raises(UnsupportedFeatureError, match=re.escape("set SLIME_EPS_CLIP=0.2 SLIME_EPS_CLIP_HIGH=0.3")):
         _check_miles_clip_config(PPO_BOOT, "ppo", {"clip_high_threshold": 1.3})
 
 
 def test_legacy_default_boot_is_refused_for_importance_sampling():
     # The pre-fix boot (0.2 / 0.28) must no longer pass silently.
-    with pytest.raises(UnsupportedFeatureError, match="\\(0.8, 1.28\\)"):
+    with pytest.raises(UnsupportedFeatureError, match=re.escape("(0.8, 1.28)")):
         _check_miles_clip_config(_clip_handle(0.2, 0.28), "importance_sampling", None)
 
 

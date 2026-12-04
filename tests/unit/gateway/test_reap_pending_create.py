@@ -3,6 +3,7 @@ not seen the id yet, and its 404 to the reap's delete would read as "gone" while
 on its way. A dead worker's request holds nothing."""
 import logging
 
+from training.config import EngineEntry, EnginesTable
 from training.gateway.sessions import SessionStore
 
 from .support import Harness, run, serve_uds
@@ -57,20 +58,23 @@ def test_a_client_delete_while_the_create_has_no_answer_is_refused_409_and_not_f
     run(main())
 
 
-def test_a_client_delete_whose_create_began_after_the_send_gets_409_not_the_engines_404(tmp_path):
-    """Another worker's create of the id began after the delete passed its check: relayed, the engine's 404
-    tells the client the model is gone while that create then makes it."""
+# two engines: with one, an unrecorded create-via-load id goes to it (a model an earlier release dropped)
+TWO = EnginesTable(entries=[EngineEntry(name="fake", backend="fake", base_models=["fake/tiny"]),
+                            EngineEntry(name="other", backend="fake", base_models=["fake/other"])])
+
+
+def test_a_client_delete_of_an_unrecorded_create_via_load_id_is_404_and_reaches_no_engine(tmp_path):
+    """A create-via-load id names no engine; without the gateway's record of its load no engine holds it,
+    so the gateway answers and sends nothing."""
     async def main():
-        h = Harness(str(tmp_path))
+        h = Harness(str(tmp_path), engines=TWO)
         try:
             async with serve_uds(h.engine, h.engine_socket):
                 await h.register()
-                sid = await h.create_session()
-                h.engine.gone.add(MODEL)
-                h.engine.on_request = lambda _q: h.store.add_model(sid, MODEL, 0, "fake/tiny", "fake")
-                refused = await h.post_json("/api/v1/delete_model", {"model_id": MODEL})
-                assert refused.status_code == 409 and "a create is in progress" in refused.json()["error"], refused.text
-                assert h.store.session_of_model(MODEL) == sid
+                await h.create_session()
+                r = await h.post_json("/api/v1/delete_model", {"model_id": MODEL})
+                assert r.status_code == 404 and MODEL in r.json()["error"], r.text
+                assert [q for q in h.engine.requests if q["path"] == "/api/v1/delete_model"] == []
         finally:
             await h.close()
     run(main())

@@ -6,7 +6,7 @@ Every test directory is a package, so same-named files can live in two suites.
 | Suite | Needs | Runs where |
 |---|---|---|
 | `unit/` | nothing beyond the server's own imports (CPU torch for a few) | CI and the pod; bare `pytest` |
-| `conformance/` | the `tinker` SDK; spawns a real server on the `fake` backend | the pod (the SDK repo is internal); bare `pytest` |
+| `conformance/` | the `tinker` SDK (from PyPI); spawns a real server on the `fake` backend | CI, on the lower bound and the newest release of the declared range (below), and the pod; bare `pytest` |
 | `gpu/` | 3+ GPUs, the backend's training env; starts its own Ray | the pod, by path; every test carries the `gpu` marker |
 
 `unit/` mirrors `training/`: `core/`, `models/`, `services/`, `storage/`,
@@ -42,9 +42,30 @@ target and name it in `SDK_PYTHONPATH`, which `pod_pytest.sh` prepends to the te
 process's `PYTHONPATH` (each run's tree is its own directory, removed afterwards):
 
 ```bash
-kubectl exec tinkercloud-nemorl -- pip install --target /tmp/sdk027 "tinker==0.27.0"
-SDK_PYTHONPATH=/tmp/sdk027 scripts/pod_pytest.sh tinkercloud-nemorl tests/conformance -q
+kubectl exec tinkercloud-nemorl -- pip install --target /tmp/sdk0392 "tinker==0.39.2"
+SDK_PYTHONPATH=/tmp/sdk0392 scripts/pod_pytest.sh tinkercloud-nemorl tests/conformance -q
 ```
+
+## Supported `tinker` SDK range
+
+The server declares support for every `tinker` release from the version in `conformance/SDK_MIN` (one line, the
+only place the lower bound is written) up to the newest upstream release. `conformance/test_sdk_version.py`
+fails on a release below it. The `conformance` job in `.github/workflows/lint.yml` runs the suite on the lower
+bound and on the newest release.
+
+To run the suite on one release locally:
+
+```bash
+pip install --target /tmp/sdk -c .github/server-requirements.txt "tinker==0.41.0"
+PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python NUM_GPUS=1 PYTHONPATH=/tmp/sdk:/path/to/parent-of-tinkercloud python -m pytest tests/conformance -q
+```
+
+`PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python` is needed from SDK 0.40: that release's `tinker_public.proto` has
+an `image_asset_pointer` chunk the copy in `training/proto` lacks, and the C protobuf runtime refuses both in one process.
+
+When upstream publishes a release, the newest-release job runs against it on the next push. A failure there is
+fixed in the server, or an issue says why it is not. Raise the lower bound in `SDK_MIN` only when the suite can no
+longer judge the old release.
 
 Tests that only skip on the pod say why in their skip reason (`-rs` lists
 them): NeMo RL's converter and buffering tests need `nemo_rl` installed; the

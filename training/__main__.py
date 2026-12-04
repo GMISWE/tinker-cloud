@@ -14,14 +14,13 @@ import asyncio
 import os
 import sys
 
-import uvicorn
-
 from .backends.factory import SUPPORTED_BACKENDS
-from .config import TrainingConfig, get_config, set_config
+from .config import CONTROL_SOCKET_ENV, TrainingConfig, get_config, set_config
 from .engine.__main__ import serve as serve_engine
-from .gateway.__main__ import KEEPALIVE_S
-from .gateway.app import build_app
-from .gateway.sockets import SocketBusy, bind_tcp_socket, bind_unix_socket
+from .gateway.app import build_faces
+from .gateway.serve import GatewayServers, preflight
+from .gateway.sockets import SocketBusy, bind_engine_socket, bind_tcp_socket, bind_unix_socket
+from .storage.engine_dir import EngineDir, EngineDirRefused
 
 
 def main(argv=None) -> None:
@@ -42,38 +41,37 @@ def main(argv=None) -> None:
     metadata_dir = config.storage.metadata_dir
     metadata_dir.mkdir(parents=True, exist_ok=True)
     config.engine.name = config.engine.name or config.backend.backend_type
-    config.engine.socket = os.path.abspath(config.engine.socket or str(metadata_dir / "engine.sock"))
-    env_engines_socket = os.getenv("TINKERCLOUD_ENGINES_SOCKET")   # the gateway's own setting; the engine's --gateway-socket names the same listener
-    if env_engines_socket and config.engine.gateway_socket and os.path.abspath(env_engines_socket) != os.path.abspath(config.engine.gateway_socket):
-        raise ValueError(f"one engines listener: TINKERCLOUD_ENGINES_SOCKET {env_engines_socket} and the engine's gateway socket {config.engine.gateway_socket} differ")
-    config.gateway.engines_socket = os.path.abspath(config.engine.gateway_socket or env_engines_socket or str(metadata_dir / "gateway.sock"))
-    config.engine.gateway_socket = config.gateway.engines_socket
+    config.gateway.control_socket = os.path.abspath(os.getenv(CONTROL_SOCKET_ENV) or str(metadata_dir / "control.sock"))
+    config.engine.control_socket = config.gateway.control_socket
     if config.gateway.workers != 1:   # one process, one worker: a count meant for `python -m training.gateway` is a mistake here
         raise ValueError(f"the single process runs one gateway worker; TINKERCLOUD_GATEWAY_WORKERS={config.gateway.workers} is not honoured")
     set_config(config)
 
     try:
-        engines = bind_unix_socket(config.gateway.engines_socket)
-        engine = bind_unix_socket(config.engine.socket)
-    except SocketBusy as exc:
+        own = EngineDir(config.storage, config.engine.name, config.one_engine())
+        control = bind_unix_socket(config.gateway.control_socket)
+        engine_socket = bind_engine_socket(str(metadata_dir.resolve()), config.engine.name)
+    except (EngineDirRefused, SocketBusy) as exc:
         print(f"training: {exc}", file=sys.stderr)
         sys.exit(1)
+    config.engine.socket = engine_socket.getsockname()
     sdk = bind_tcp_socket(config.server.host, config.server.port)
-    asyncio.run(serve_single(config, sdk, engines, engine))
-
-
-async def serve_single(config: TrainingConfig, sdk, engines, engine) -> None:
-    """The gateway and the engine in one event loop; a signal stops the engine first (it unregisters),
-    then the gateway."""
-    gateway = uvicorn.Server(uvicorn.Config(
-        build_app(config), log_level=config.server.log_level.lower(), access_log=config.server.access_log,
-        timeout_keep_alive=KEEPALIVE_S,
-    ))
-    serving = asyncio.create_task(gateway.serve(sockets=[sdk, engines]))
+    preflight(config)   # a refusal of the shared files exits here with a message, as the gateway's does
     try:
-        await serve_engine(config, engine, also_stop=[gateway])
+        asyncio.run(serve_single(config, sdk, control, engine_socket))
     finally:
-        gateway.should_exit = True
+        own.close()
+
+
+async def serve_single(config: TrainingConfig, sdk, control, engine_socket) -> None:
+    """The gateway and the engine in one event loop; a signal stops the engine first (it unregisters),
+    then the gateway's two servers."""
+    gateway = GatewayServers(build_faces(config), config)
+    serving = asyncio.create_task(gateway.run(sdk, control))
+    try:
+        await serve_engine(config, engine_socket, also_stop=gateway)
+    finally:
+        gateway.stop()
         await serving
 
 

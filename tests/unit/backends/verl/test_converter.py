@@ -1,6 +1,8 @@
 """The verl converter on cross_entropy targets of shape [N] and [N, K]: where
 each value lands in the padded tensors, what comes back per datum, and the
 shapes it refuses by field name."""
+import re
+
 import pytest
 import torch
 
@@ -83,5 +85,5 @@ def test_a_datum_without_nk_targets_in_an_nk_call_is_refused():
 def test_nk_weights_without_target_tokens_are_refused():
     datum = Datum.model_validate({"model_input": {"tokens": [8, 9, 7]}, "loss_fn_inputs": {
         "weights": {"data": [1.0] * 4, "shape": [2, 2]}}})
-    with pytest.raises(ValueError, match="weights has shape .2, 2. and no target_tokens"):
+    with pytest.raises(ValueError, match=re.escape("weights has shape [2, 2] and no target_tokens")):
         convert([datum])

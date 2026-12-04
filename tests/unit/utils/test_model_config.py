@@ -2,6 +2,7 @@
 a model repository's code runs only for models the operator trusts, checked before a backend sees one."""
 import asyncio
 import json
+import re
 import subprocess
 
 import pytest
@@ -115,7 +116,7 @@ def test_a_repository_declaring_custom_code_anywhere_is_refused_unless_trusted(m
     from tinkercloud.training.utils import model_config
     repo = _repo(tmp_path, {"config.json": CLEAN_CONFIG, name: doc})
     _trusting(monkeypatch)
-    with pytest.raises(ValueError, match=f"auto_map in {name}.*TINKERCLOUD_TRUST_REMOTE_CODE_MODELS"):
+    with pytest.raises(ValueError, match=re.escape(f"auto_map in {name}") + ".*TINKERCLOUD_TRUST_REMOTE_CODE_MODELS"):
         model_config.check_remote_code(repo)
     _trusting(monkeypatch, repo)
     model_config.check_remote_code(repo)
@@ -138,7 +139,7 @@ def test_an_auto_map_at_any_depth_declares_code(monkeypatch, tmp_path, doc):
     from tinkercloud.training.utils import model_config
     repo = _repo(tmp_path, {"config.json": CLEAN_CONFIG, "processor_config.json": doc})
     _trusting(monkeypatch)
-    with pytest.raises(ValueError, match="auto_map in processor_config.json"):
+    with pytest.raises(ValueError, match=re.escape("auto_map in processor_config.json")):
         model_config.check_remote_code(repo)
 
 
@@ -148,8 +149,8 @@ def _nested(depth):
 
 @pytest.mark.parametrize("text, refusal", [
     (_nested(500), "auto_map in processor_config.json"),
-    (_nested(100_000), "processor_config.json is not readable JSON .RecursionError."),
-    ('{"auto_map": ', "processor_config.json is not readable JSON .JSONDecodeError."),
+    (_nested(100_000), "processor_config.json is not readable JSON (RecursionError)"),
+    ('{"auto_map": ', "processor_config.json is not readable JSON (JSONDecodeError)"),
 ], ids=["deep", "deeper_than_the_parser", "not_json"])
 def test_an_auto_map_at_any_depth_is_found_and_an_unreadable_file_is_refused_by_name(monkeypatch, tmp_path, text, refusal):
     """500 levels parse and overflowed a recursive walk (a RecursionError, no refusal naming the
@@ -158,7 +159,7 @@ def test_an_auto_map_at_any_depth_is_found_and_an_unreadable_file_is_refused_by_
     _trusting(monkeypatch)
     repo = _repo(tmp_path, {"config.json": CLEAN_CONFIG})
     (tmp_path / "processor_config.json").write_text(text)
-    with pytest.raises(ValueError, match=f"^'{repo}'.*{refusal}"):
+    with pytest.raises(ValueError, match="^" + re.escape(f"'{repo}'") + ".*" + re.escape(refusal)):
         model_config.check_remote_code(repo)
 
 
@@ -183,12 +184,12 @@ def test_a_repository_is_checked_exactly_as_the_backend_loads_it(monkeypatch, tm
     _trusting(monkeypatch, clean)
     backend = FakeBackend()
     monkeypatch.setattr(backend, "model_repositories", lambda base_model: TrainingBackend.model_repositories(backend, base_model))
-    with pytest.raises(ValueError, match=f"'{custom}' declares custom code"):
+    with pytest.raises(ValueError, match=re.escape(f"'{custom}' declares custom code")):
         asyncio.run(model_config.check_model_code(backend, custom))
     monkeypatch.setattr(backend, "model_repositories", lambda base_model: [base_model.replace("_torch_dist", "")])
     asyncio.run(model_config.check_model_code(backend, custom))
     monkeypatch.setattr(backend, "model_repositories", lambda base_model: [clean, custom])
-    with pytest.raises(ValueError, match="auto_map in tokenizer_config.json"):
+    with pytest.raises(ValueError, match=re.escape("auto_map in tokenizer_config.json")):
         asyncio.run(model_config.check_model_code(backend, "org/model"))
     asyncio.run(model_config.check_model_code(FakeBackend(), custom))   # the fake loads no model
 
@@ -205,12 +206,12 @@ def test_the_real_backends_name_the_directories_they_load(monkeypatch, tmp_path)
     _repo(miles_home / "m", {"config.json": CLEAN_CONFIG})
     megatron = _repo(miles_home / "m_torch_dist", {"config.json": CLEAN_CONFIG, "tokenizer_config.json": CUSTOM_TOKENIZER})
     monkeypatch.setenv("HF_HOME", str(miles_home))
-    with pytest.raises(ValueError, match=f"'{megatron}' declares custom code"):
+    with pytest.raises(ValueError, match=re.escape(f"'{megatron}' declares custom code")):
         asyncio.run(model_config.check_model_code(MilesBackend(), "org/m"))
 
     verl_dir = _repo(verl_root / "org" / "m", {"config.json": {**CLEAN_CONFIG, "auto_map": {"AutoConfig": "c.C"}}})
     monkeypatch.setenv("TINKERCLOUD_MODEL_ROOT", str(verl_root))
-    with pytest.raises(ValueError, match=f"'{verl_dir}' declares custom code"):
+    with pytest.raises(ValueError, match=re.escape(f"'{verl_dir}' declares custom code")):
         asyncio.run(model_config.check_model_code(VerlBackend(), "org/m"))
 
 
@@ -227,7 +228,7 @@ def test_a_hub_repository_is_checked_file_by_file(monkeypatch, tmp_path):
             raise EntryNotFoundError.__new__(EntryNotFoundError)
         return str(tmp_path / name)
     monkeypatch.setattr(hub, "hf_hub_download", download)
-    with pytest.raises(ValueError, match="auto_map in tokenizer_config.json"):
+    with pytest.raises(ValueError, match=re.escape("auto_map in tokenizer_config.json")):
         model_config.check_remote_code("org/model")
 
 
@@ -275,7 +276,7 @@ def test_offline_a_hub_id_is_checked_through_its_cached_snapshot(monkeypatch, tm
     _cached(tmp_path, "org/custom", {"config.json": CLEAN_CONFIG, "tokenizer_config.json": CUSTOM_TOKENIZER})
     _trusting(monkeypatch)
     model_config.check_remote_code("org/clean")
-    with pytest.raises(ValueError, match="'org/custom' declares custom code .auto_map in tokenizer_config.json"):
+    with pytest.raises(ValueError, match=re.escape("'org/custom' declares custom code (auto_map in tokenizer_config.json")):
         model_config.check_remote_code("org/custom")
     with pytest.raises(ValueError, match="'org/absent' is not in this server's hub cache"):
         model_config.check_remote_code("org/absent")
@@ -312,7 +313,7 @@ def test_a_create_is_checked_before_the_backend_sees_the_model(monkeypatch, tmp_
         raise AssertionError("the backend saw an untrusted model")
     monkeypatch.setattr(backend, "create_model", dispatched)
     service = ModelService(backend=backend, store=None, sample_futures=None)
-    with pytest.raises(ValueError, match="auto_map in tokenizer_config.json"):
+    with pytest.raises(ValueError, match=re.escape("auto_map in tokenizer_config.json")):
         asyncio.run(service.create_model(model_id="m", request_id="r", base_model=repo, lora_config=None,
                                          parallelism_config=None, metadata_storage=None, training_clients={},
                                          training_runs_metadata={}, optimizer_config=OptimizerConfig()))

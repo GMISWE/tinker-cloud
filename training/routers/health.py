@@ -11,6 +11,9 @@ from fastapi import APIRouter, Depends, Request
 
 # from ..models.responses import ClientConfigResponse, HealthResponse, ServerCapabilities, ModelInfo
 from ..models.responses import (
+    CAPABILITIES_VERSION,
+    HEALTH_VERSION,
+    SERVER_FEATURES,
     ClientConfigResponse,
     ClientDynamicConfigResponse,
     HealthResponse,
@@ -46,7 +49,7 @@ async def health(request: Request):
     keyed = auth.is_valid(request.headers.get(auth.header_name))
     return HealthResponse(
         status="healthy",
-        version="3.1.0",
+        version=HEALTH_VERSION,
         timestamp=datetime.now().isoformat(),
         ray_initialized=ray.is_initialized(),
         active_training_clients=len(training_clients),
@@ -100,8 +103,8 @@ async def get_server_capabilities(
 
     return ServerCapabilities(
         supported_models=supported_models,
-        features=["gradient_accumulation", "lora", "checkpointing"],
-        version="3.1.0"
+        features=SERVER_FEATURES,
+        version=CAPABILITIES_VERSION
     )
 
 

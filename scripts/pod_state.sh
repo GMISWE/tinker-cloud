@@ -28,6 +28,9 @@ fi
 
 # the deployed tree carries no git metadata: compare content hashes of training/*.py
 LOCAL_TREE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && find training -name '*.py' | LC_ALL=C sort | xargs sha256sum | cut -d' ' -f1 | sha256sum | cut -c1-12)
+# the server packages CI pins to the pod image: the `==` lines of .github/server-requirements.txt
+POD_PINS=$(grep -oE '^[A-Za-z0-9_.-]+==' "$(dirname "${BASH_SOURCE[0]}")/../.github/server-requirements.txt" | tr -d '=' | tr '\n' ' ')
+[ -n "$POD_PINS" ] || { echo "pod_state: no pinned package in .github/server-requirements.txt" >&2; exit 1; }
 for pod in "${PODS[@]}"; do
   echo "== $pod =="
   # shellcheck disable=SC2016  # the string runs on the pod; its $ expand there
@@ -37,7 +40,11 @@ for pod in "${PODS[@]}"; do
     ps -o pid=,etime=,args= -p "$(pgrep -d, -f "'"$SERVER_PATTERN"'")" 2>/dev/null | sed "s/^/  proc:    /"
     echo "  ray:     $(ray status 2>/dev/null | grep -Eo "[0-9.]+/[0-9.]+ GPU" | head -1 || echo "no head")"
     echo "  actors:  $(ray list actors --filter state=ALIVE 2>/dev/null | grep -c ALIVE) alive"
-    echo "  pypi:    $(python3 -c "import importlib.metadata as m,sys; print(*(p+\"=\"+m.version(p) for p in sys.argv[1:]))" uvicorn fastapi pydantic httpx 2>/dev/null)"
+    echo "  pypi:    $(python3 -c "import importlib.metadata as m,sys
+def v(p):
+    try: return m.version(p)
+    except m.PackageNotFoundError: return \"absent\"
+print(*(p+\"=\"+v(p) for p in sys.argv[1:]))" '"$POD_PINS"')"
     echo "  /app:    training/ tree $(cd /app && find training -name "*.py" 2>/dev/null | LC_ALL=C sort | xargs sha256sum 2>/dev/null | cut -d" " -f1 | sha256sum | cut -c1-12) (local: '"$LOCAL_TREE"')"
   ')" 2>/dev/null || echo "  (exec dropped: state unknown)"
   echo "  head:    $(kx exec "$pod" -- bash -c "$(pod_cmd "$(ray_head state)")" 2>/dev/null || echo "unknown (exec dropped)")"

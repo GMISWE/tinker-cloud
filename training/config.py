@@ -7,16 +7,24 @@ patterns for environment-based configuration with validation and defaults.
 import json
 import logging
 import os
+import re
 import secrets
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Literal, Optional, Tuple
 
-from pydantic import BaseModel, Field, validator
+from pydantic import BaseModel, Field, model_validator, validator
 
 logger = logging.getLogger(__name__)
 
 # The key a server takes when TINKER_API_KEY is unset; production refuses to start with it.
 DEV_API_KEY = "tml-dev-key"
+
+def valid_engine_name(name: str) -> str:
+    """`name` if it can live inside an id (lowercase ASCII letters, digits, underscores; not empty), else ValueError."""
+    if not re.fullmatch(r"[a-z0-9_]+", name):
+        raise ValueError(f"engine name {name!r}: lowercase letters, digits and underscores only")
+    return name
+
 
 # backend_type -> (module relative to training.backends, class name). Strings only, so the
 # gateway validates TINKERCLOUD_BACKEND without importing training.backends;
@@ -51,6 +59,10 @@ class ModelInfo(BaseModel):
     model_params: Optional[float] = Field(None, description="Model size in billions")
 
 
+# an engine's record directories, at METADATA_DIR in a release before engine directories (MetadataStorage)
+_RECORD_DIRS = ("training_runs", "checkpoints")
+
+
 class StorageConfig(BaseModel):
     """Storage configuration."""
 
@@ -71,20 +83,28 @@ class StorageConfig(BaseModel):
         description="Maximum age for futures before cleanup"
     )
 
-    @property
-    def futures_db_path(self) -> Path:
-        """Get full path to futures database."""
-        return self.metadata_dir / self.futures_db_name
+    @model_validator(mode="after")
+    def _bytes_apart_from_records(self):
+        # an engine start moves METADATA_DIR's record directories into its own: checkpoint bytes there would move too
+        base = self.checkpoint_base.resolve()
+        for name in _RECORD_DIRS:
+            records = (self.metadata_dir / name).resolve()
+            if base == records or records in base.parents:
+                raise ValueError(f"TINKERCLOUD_CHECKPOINT_BASE {self.checkpoint_base} lies in {records}, where "
+                                 f"METADATA_DIR {self.metadata_dir} keeps {name} records; give it a directory apart")
+        return self
 
-    @property
-    def training_runs_dir(self) -> Path:
-        """Get training runs directory."""
-        return self.metadata_dir / "training_runs"
+    def engine_dir(self, name: str) -> Path:
+        """Engine `name`'s own state: its futures store, its training-run and checkpoint records. The
+        gateway's files (`sessions.db`, `engines.db`) stay at `metadata_dir`."""
+        return self.metadata_dir / "engines" / valid_engine_name(name)   # a name is a path segment
 
-    @property
-    def checkpoints_dir(self) -> Path:
-        """Get checkpoints directory."""
-        return self.metadata_dir / "checkpoints"
+    def legacy_engine_files(self) -> List[Path]:
+        """The engine files a release before `engine_dir` left at `metadata_dir` (the futures store with its WAL
+        files, the training-run and checkpoint records), those that exist."""
+        db = self.futures_db_name
+        names = (*_RECORD_DIRS, db, f"{db}-wal", f"{db}-shm")
+        return [self.metadata_dir / n for n in names if (self.metadata_dir / n).exists()]
 
 
 class RayConfig(BaseModel):
@@ -291,6 +311,91 @@ class BackendConfig(BaseModel):
         return v
 
 
+ENGINES_ENV = "TINKERCLOUD_ENGINES"
+
+
+class EngineEntry(BaseModel):
+    """One row of the engines table: an engine the gateway routes to, and the base models it alone serves.
+    `base_models` None: every base model (allowed only in a one-engine table)."""
+
+    name: str
+    backend: str
+    gpus: Optional[List[int]] = None
+    base_models: Optional[List[str]] = None
+
+    @validator("name")
+    def _id_safe(cls, v):
+        return valid_engine_name(v)
+
+    @validator("backend")
+    def _known_backend(cls, v):
+        if v not in BACKEND_CLASSES:
+            raise ValueError(f"engine backend {v!r}: one of {', '.join(BACKEND_CLASSES)}")
+        return v
+
+    @validator("base_models")
+    def _some_base_model(cls, v):
+        if v is not None and not v:
+            raise ValueError("base_models lists no model: an engine with none serves no create")
+        return v
+
+
+class EnginesTable(BaseModel):
+    """TINKERCLOUD_ENGINES: names unique, GPUs disjoint, each base model on exactly one engine."""
+
+    entries: List[EngineEntry]
+
+    @model_validator(mode="after")
+    def _consistent(self):
+        if not self.entries:
+            raise ValueError(f"{ENGINES_ENV} lists no engine")
+        names = [e.name for e in self.entries]
+        if len(set(names)) != len(names):
+            raise ValueError(f"{ENGINES_ENV}: engine names repeat: {names}")
+        gpus = [g for e in self.entries for g in (e.gpus or [])]
+        if len(set(gpus)) != len(gpus):
+            raise ValueError(f"{ENGINES_ENV}: a GPU is given to two engines: {gpus}")
+        if len(self.entries) > 1 and any(e.base_models is None for e in self.entries):
+            raise ValueError(f"{ENGINES_ENV}: with two engines or more, each names its base_models")
+        seen: Dict[str, str] = {}
+        for e in self.entries:
+            for m in e.base_models or []:
+                if m in seen:
+                    raise ValueError(f"{ENGINES_ENV}: base model {m!r} is on {seen[m]!r} and {e.name!r}")
+                seen[m] = e.name
+        return self
+
+    def entry(self, name: str) -> Optional[EngineEntry]:
+        return next((e for e in self.entries if e.name == name), None)
+
+    def engine_for_base_model(self, base_model: str) -> Optional[str]:
+        """The engine that serves `base_model`; None when no entry lists it."""
+        for e in self.entries:
+            if e.base_models is None or base_model in e.base_models:
+                return e.name
+        return None
+
+
+def one_engine(engines: Optional[EnginesTable]) -> bool:
+    """Whether the deployment has one engine: an unset table, or a table of one entry."""
+    return engines is None or len(engines.entries) == 1
+
+
+def _engines_from_env() -> Optional[EnginesTable]:
+    raw = os.getenv(ENGINES_ENV, "").strip()
+    if not raw:
+        return None   # unset: the gateway admits one engine of any name (TrainingConfig.engines)
+    try:
+        entries = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{ENGINES_ENV} is not JSON: {exc}") from exc
+    return EnginesTable(entries=entries)
+
+
+# The gateway's control socket: the gateway listens on it, an engine registers and reports on it.
+CONTROL_SOCKET_ENV = "TINKERCLOUD_CONTROL_SOCKET"
+
+
 class EngineConfig(BaseModel):
     """This process as an engine: its name, its unix socket, and the gateway it registers with.
 
@@ -303,12 +408,12 @@ class EngineConfig(BaseModel):
         description="Engine name; every request and model id carries it"
     )
     socket: Optional[str] = Field(
-        default_factory=lambda: os.getenv("TINKERCLOUD_ENGINE_SOCKET"),
-        description="Unix socket the engine serves on"
+        default=None,
+        description="Unix socket this start serves on, set when it is bound (a fresh path per start)"
     )
-    gateway_socket: Optional[str] = Field(
-        default_factory=lambda: os.getenv("TINKERCLOUD_GATEWAY_SOCKET"),
-        description="The gateway's engines socket to register with; unset = no gateway"
+    control_socket: Optional[str] = Field(
+        default_factory=lambda: os.getenv(CONTROL_SOCKET_ENV),
+        description="The gateway's control socket to register and report on; unset = no gateway"
     )
     heartbeat_interval_s: float = Field(
         default_factory=lambda: float(os.getenv("TINKERCLOUD_HEARTBEAT_INTERVAL_S", "5")),
@@ -323,11 +428,11 @@ class EngineConfig(BaseModel):
 
 
 class GatewayConfig(BaseModel):
-    """The gateway's engines socket and its forwarder."""
+    """The gateway's control socket and its forwarder."""
 
-    engines_socket: str = Field(
-        default_factory=lambda: os.getenv("TINKERCLOUD_ENGINES_SOCKET", "/run/tinkercloud/gateway.sock"),
-        description="Unix socket engines register on"
+    control_socket: str = Field(
+        default_factory=lambda: os.getenv(CONTROL_SOCKET_ENV, "/run/tinkercloud/control.sock"),
+        description="Unix socket engines register, heartbeat and report on"
     )
     # Engine connections per gateway worker: below the in-flight count, requests queue in the gateway.
     pool_size: int = Field(default=4096, description="Max connections to one engine")
@@ -370,6 +475,14 @@ class TrainingConfig(BaseModel):
     )
     engine: EngineConfig = Field(default_factory=EngineConfig, description="This process as an engine")
     gateway: GatewayConfig = Field(default_factory=GatewayConfig, description="Gateway process settings")
+    engines: Optional[EnginesTable] = Field(
+        default_factory=_engines_from_env,
+        description=f"The engines the gateway routes to ({ENGINES_ENV}, a JSON list); None: the gateway admits "
+                    "one engine of any name, serving every base model",
+    )
+
+    def one_engine(self) -> bool:
+        return one_engine(self.engines)
     external_weights: ExternalWeightsConfig = Field(
         default_factory=ExternalWeightsConfig,
         description="Signed download URLs for external weights"

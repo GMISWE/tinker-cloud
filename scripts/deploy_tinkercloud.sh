@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# One-key deploy of a TinkerCloud dev environment (k8s pod or docker container).
+# One-key deploy of a TinkerCloud dev environment (k8s pod, docker container or Slurm job).
 #
 #   deploy_tinkercloud.sh [--profile nemo_rl|bionemo|megatron_bridge|miles|automodel|verl] \
-#                         [--source dev|git] [--target k8s|docker] [--code-only]
+#                         [--source dev|git] [--target k8s|docker|slurm] [--code-only]
 #
 # Profiles (cased by BASE IMAGE — the images ship incompatible stacks)
 #   nemo_rl  (default) NeMo RL server backend. Image nvcr.io/nvidia/nemo-rl:*.
@@ -52,6 +52,11 @@
 #   k8s     Pod on the kubecluster. Env: KUBECONFIG, NS, POD, NODE, GPUS.
 #   docker  Local container on a GPU box. Env: CONTAINER, DATA_DIR, GPUS,
 #           DOCKER (e.g. DOCKER="sg docker -c" when the shell lacks docker group).
+#   slurm   One Slurm job on one node, the image run by pyxis + enroot (lib/slurm.sh). Env:
+#           SLURM_CLUSTER (the cluster file, YAML: login, data_dir, squash_dir, time_limit, partition,
+#           account, hf_cache_dir, registry_credentials; slurm_cluster_load says what each is), GPUS,
+#           POD (the job name). A deployment whose job runs takes --code-only; a new one is refused
+#           until its job is cancelled (`scancel`).
 #
 # --code-only  Skip pod/container creation; redeploy code + restart server.
 #
@@ -196,6 +201,11 @@ COOKBOOK_REF="${COOKBOOK_REF:-main}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
+# The environment of every target's container: the pod spec, `docker run` and the Slurm job take it from here.
+TARGET_ENV=(PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false "TINKER_API_KEY=$DEV_API_KEY"
+  "TINKERCLOUD_BACKEND=$BACKEND" ALLOW_PARTIAL_BATCHES=true HF_HOME=/data/.cache/huggingface
+  CUDA_DEVICE_MAX_CONNECTIONS=1 NCCL_NVLS_ENABLE=0 NCCL_IGNORE_DISABLED_P2P=1)
+
 # --- transport abstraction: CP <local> <remote-path>, EX "<script>" --------
 if [ "$TARGET" = k8s ]; then
   require_tunnel
@@ -240,6 +250,13 @@ elif [ "$TARGET" = docker ]; then
   EX_TIMEOUT() { timeout "$1" $DOCKER exec "$CONTAINER" bash -c "$(pod_cmd "$2")" || true; }
   # shellcheck disable=SC2086
   EX_STDIN() { $DOCKER exec -i "$CONTAINER" bash -c "$(pod_cmd "$1")"; }
+elif [ "$TARGET" = slurm ]; then
+  [ -n "${SLURM_CLUSTER:-}" ] || { echo "ERROR: --target slurm needs SLURM_CLUSTER, the cluster file (lib/slurm.sh)"; exit 1; }
+  # shellcheck source=scripts/lib/slurm.sh
+  # shellcheck disable=SC1091
+  . "$SCRIPT_DIR/lib/slurm.sh"
+  slurm_cluster_load "$SLURM_CLUSTER"
+  slurm_job_for "$CODE_ONLY"
 else
   echo "unknown --target $TARGET"; exit 1
 fi
@@ -280,7 +297,10 @@ if [ "$RUN_SERVER" = 1 ]; then BOOT_CMD=$(server_boot "$GPUS" "$BACKEND" "$SERVE
 
 # --- 1. create the pod / container -----------------------------------------
 if [ "$CODE_ONLY" = 0 ]; then
-  if [ "$TARGET" = k8s ]; then
+  if [ "$TARGET" = slurm ]; then
+    echo "==> [1/6] submitting Slurm job $POD ($GPUS GPUs, data: $SLURM_DATA_DIR)"
+    slurm_submit
+  elif [ "$TARGET" = k8s ]; then
     echo "==> [1/6] creating pod $POD on $NODE"
     # private-registry profiles (miles GAR image) need a pull secret; blank otherwise
     PULL_SECRET_YAML=""
@@ -334,15 +354,7 @@ spec:
     # worker fails with EACCES)
     securityContext: {capabilities: {add: [${POD_CAPS// /, }]}}
     env:
-    - {name: PYTHONUNBUFFERED, value: "1"}
-    - {name: TOKENIZERS_PARALLELISM, value: "false"}
-    - {name: TINKER_API_KEY, value: $DEV_API_KEY}
-    - {name: TINKERCLOUD_BACKEND, value: $BACKEND}
-    - {name: ALLOW_PARTIAL_BATCHES, value: "true"}
-    - {name: HF_HOME, value: /data/.cache/huggingface}
-    - {name: CUDA_DEVICE_MAX_CONNECTIONS, value: "1"}
-    - {name: NCCL_NVLS_ENABLE, value: "0"}
-    - {name: NCCL_IGNORE_DISABLED_P2P, value: "1"}
+$(for kv in "${TARGET_ENV[@]}"; do printf '    - {name: %s, value: "%s"}\n' "${kv%%=*}" "${kv#*=}"; done)
     resources:
       requests: {cpu: "16", memory: 128Gi, nvidia.com/gpu: $GPUS}
       limits: {cpu: "48", memory: $POD_MEMORY_LIMIT, nvidia.com/gpu: $GPUS}
@@ -382,13 +394,9 @@ EOF
   else
     echo "==> [1/6] starting container $CONTAINER (data: $DATA_DIR)"
     # only the API port leaves the container: Ray's ports and the vLLM servers stay inside it
+    docker_env=(); for kv in "${TARGET_ENV[@]}"; do docker_env+=(-e "$kv"); done
     $DOCKER run -d --name "$CONTAINER" --init --gpus all -p "$API_PORT:$API_PORT" \
-      --shm-size=32g -v "$DATA_DIR:/data" \
-      -e PYTHONUNBUFFERED=1 -e TOKENIZERS_PARALLELISM=false \
-      -e TINKER_API_KEY=$DEV_API_KEY -e TINKERCLOUD_BACKEND="$BACKEND" \
-      -e ALLOW_PARTIAL_BATCHES=true -e HF_HOME=/data/.cache/huggingface \
-      -e CUDA_DEVICE_MAX_CONNECTIONS=1 -e NCCL_NVLS_ENABLE=0 \
-      -e NCCL_IGNORE_DISABLED_P2P=1 \
+      --shm-size=32g -v "$DATA_DIR:/data" "${docker_env[@]}" \
       "$IMAGE" bash -c "sleep infinity & wait"   # bash as PID 1 reaps orphans; sleep does not
   fi
 else
@@ -520,6 +528,7 @@ for _ in $(seq 1 20); do
 done
 if [ "$CODE" = 200 ]; then
   echo "==> DONE: TinkerCloud healthy (target=$TARGET, source=$SOURCE, log=$SERVER_LOG)"
+  [ "$TARGET" != slurm ] || echo "    job $JOB on node $(SL "squeue -h -j $JOB -o %N" < /dev/null), API port $API_PORT"
 else
   echo "==> FAILED health check; last server log lines:"
   EX "tail -20 $SERVER_LOG"

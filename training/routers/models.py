@@ -185,8 +185,14 @@ async def unload_model(
     Returns an async operation that can be polled via retrieve_future.
     The final result is an UnloadModelResponse with model_id and type fields.
     """
-    request_id = generate_request_id()
     model_id = request.model_id
+    try:
+        service.require_held(model_id, training_clients)   # an unknown model is 404 at submit, as delete_model's
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except CreateInProgress as e:   # the gateway treats it as not confirmed and retries
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    request_id = generate_request_id()
 
     async def execute():
         await service.delete_model(

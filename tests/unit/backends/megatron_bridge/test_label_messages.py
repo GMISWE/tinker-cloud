@@ -9,7 +9,7 @@ from tinkercloud.training.models.requests import Datum
 
 def _refusal(labels) -> str:
     datum = Datum.model_validate({"model_input": {"tokens": [5, 6, 7]}, "loss_fn_inputs": {"labels": {"data": labels}}})
-    with pytest.raises(ValueError) as caught:  # noqa: PT011  (#193)
+    with pytest.raises(ValueError, match="^datum 0: classification training needs") as caught:
         NeMo2ClassificationDataConverter().forward_backward_to_backend([datum], CLASSIFICATION_CE, {"num_labels": 2})
     return str(caught.value)
 
@@ -21,7 +21,7 @@ def _refusal(labels) -> str:
 def test_a_refused_label_is_reported_without_its_value(labels, said, hidden):
     """The message embedded `repr` of the value: megabytes for a long string or a huge first label."""
     message = _refusal(labels)
-    assert message.startswith("datum 0: ") and said in message
+    assert said in message
     assert hidden not in message and len(message) < 300
 
 
