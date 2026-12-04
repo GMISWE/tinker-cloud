@@ -6,7 +6,7 @@ route is served, so each accessor reads the attribute directly: a missing
 one is a wiring bug (AttributeError), not a request-time condition.
 """
 from typing import Any, Dict, Optional
-from fastapi import Depends, Header, HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 
 from .runtime_state import TrainingRuntimeState
 from ..checkpoints import CheckpointStore
@@ -76,12 +76,9 @@ def get_sampling_service(request: Request) -> SamplingService:
     return request.app.state.sampling_service
 
 
-async def verify_api_key_dep(
-    x_api_key: Optional[str] = Header(None),
-    auth: APIKeyAuth = Depends(get_auth),
-):
-    """Dependency to verify API key"""
-    auth.verify(x_api_key)
+async def verify_api_key_dep(request: Request, auth: APIKeyAuth = Depends(get_auth)):
+    """Verify the key a request carries in the configured header (`AuthConfig.api_key_header`)."""
+    auth.verify(auth.key_in(request.headers))
 
 def known_project(project_id: Optional[str] = None, _: None = Depends(verify_api_key_dep)) -> Optional[str]:
     """The `project_id` query parameter: absent, or the server's one project. Any other
