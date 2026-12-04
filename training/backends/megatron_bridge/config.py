@@ -8,7 +8,7 @@ from typing import Optional
 
 from pydantic import Field
 
-from ..env_config import EnvConfig
+from ...env_config import EnvConfig
 
 
 class MegatronBridgeConfig(EnvConfig):

@@ -25,7 +25,7 @@ tinker SDK / tinker-cookbook ──HTTP──▶ TinkerCloud ──▶ one backe
   protocol against a CPU backend.
 - **Deployable as it stands.** One script deploys to Kubernetes or docker. Ray runs with token
   authentication, the pod ships with a NetworkPolicy that admits only the API port, model
-  repository code runs only for models the operator lists, and `ENV=production` refuses the public
+  repository code runs only for models the operator lists, and `TINKERCLOUD_DEPLOYMENT=production` refuses the public
   dev key.
 - **Portable checkpoints.** Adapters are saved in PEFT layout and can be exported through signed
   download URLs.
@@ -63,8 +63,8 @@ SLURM_CLUSTER=~/my-cluster.yaml HF_TOKEN_FILE=~/.hf_token ./scripts/deploy_tinke
 ./scripts/deploy_tinkercloud.sh --source git --code-only
 ```
 
-The server itself is `python -m training [--backend miles|nemo_rl|...]` (or
-`uvicorn training.api:app`); the deploy script runs it behind a Ray head.
+The server itself is `python -m training [--backend miles|nemo_rl|...]`; the deploy script runs it
+behind a Ray head.
 
 Common knobs:
 
@@ -143,19 +143,21 @@ Server-wide settings (`training/config.py`):
 | `TINKERCLOUD_BACKEND` | `miles`, `nemo_rl`, `automodel`, `verl`, `megatron_bridge`, `fake` (also `python -m training --backend B`) | `miles` |
 | `TINKERCLOUD_BACKEND_OVERRIDES` | JSON object of backend config fields, applied over the environment | unset |
 | `TRAINING_HOST` / `TRAINING_PORT` | Bind address | `0.0.0.0` / `8000` |
-| `TINKER_API_KEY` | API auth key (comma-separated for several); `ENV=production` refuses to start when the list is empty or holds `tml-dev-key`. The deploy and rotate scripts set it from the key file on the target (given once as `API_KEY_FILE`), else to `tml-dev-key`; never from a KEY=VAL | `tml-dev-key` |
+| `TINKERCLOUD_DEPLOYMENT` | `production` or `development`; `production` refuses to start with a development default (the rows below say which). `ENV=production`, the switch's earlier name, refuses to start unless this is set too | `development` |
+| `DEBUG` | A boolean (`1`, `true`, `yes`, `on` or their opposites; another value refuses to start): an unexpected error's 500 carries its message | off |
+| `TINKER_API_KEY` | API auth key (comma-separated for several); `TINKERCLOUD_DEPLOYMENT=production` refuses to start when the list is empty or holds `tml-dev-key`. The deploy and rotate scripts set it from the key file on the target (given once as `API_KEY_FILE`), else to `tml-dev-key`; never from a KEY=VAL | `tml-dev-key` |
 | `RAY_ADDRESS` / `RAY_NAMESPACE` | Ray cluster endpoint / namespace | auto (local head) / `default` |
-| `RAY_AUTH_MODE` | `token`: every Ray process must hold the deployment's token; `ENV=production` refuses to start with anything else. The deploy and rotate scripts set it | unset |
+| `RAY_AUTH_MODE` | `token`: every Ray process must hold the deployment's token; `TINKERCLOUD_DEPLOYMENT=production` refuses to start with anything else. The deploy and rotate scripts set it | unset |
 | `RAY_AUTH_TOKEN_PATH` | The token file Ray reads in token mode (read by Ray and the deploy scripts, not by `config.py`); the deploy writes one per pod at `/data/ray_auth_token` (mode 600) | unset |
 | `METADATA_DIR` | The gateway's sessions and engines DBs; under `engines/<name>/`, each engine's futures DB and its training-run and checkpoint records (an engine of a one-engine deployment moves the ones an earlier release left at the root there) | `/data/metadata` |
 | `TINKERCLOUD_ENGINES` | The gateway's engines table, a JSON list of `{name, backend, gpus, base_models}`: names unique, GPUs disjoint, each base model on one engine, every engine of two or more naming its `base_models`. Unset: one engine of any name serving every base model | unset |
 | `TINKERCLOUD_CHECKPOINT_BASE` | Root of every model's checkpoints (`<model>/{weights,sampler_weights,external_weights}/<name>/`) and native area (`<model>/native/`) | `/data/checkpoints` |
-| `TINKERCLOUD_URL_SIGNING_KEY` | HMAC key for the signed per-file download URLs of `save_weights_external` exports; unset = random per process (URLs die with it); required when `ENV=production` | unset |
+| `TINKERCLOUD_URL_SIGNING_KEY` | HMAC key for the signed per-file download URLs of `save_weights_external` exports; unset = random per process (URLs die with it); required when `TINKERCLOUD_DEPLOYMENT=production` | unset |
 | `TINKERCLOUD_EXTERNAL_URL_TTL_S` | Lifetime of a signed download URL, seconds | `3600` |
 | `TINKERCLOUD_PUBLIC_BASE_URL` | Origin written into signed URLs; unset = the request's own base URL | unset |
 | `SESSION_TIMEOUT_S` / `SESSION_REAP_INTERVAL_S` | Expire silent sessions and free their models (`-1` disables) | `600` / `60` |
-| `ALLOW_PARTIAL_BATCHES` | Pad batches smaller than the DP size | `false` |
-| `KGATEWAY_LOG_LEVEL` / `KGATEWAY_ACCESS_LOG` | Log level / HTTP access log | `INFO` / `false` |
+| `ALLOW_PARTIAL_BATCHES` | Pad batches smaller than the DP size; a boolean, as `DEBUG` | `false` |
+| `KGATEWAY_LOG_LEVEL` / `KGATEWAY_ACCESS_LOG` | Log level / HTTP access log, a boolean as `DEBUG` | `INFO` / `false` |
 | `HF_HOME` | HuggingFace model cache | `/data/models` |
 | `TINKERCLOUD_TRUST_REMOTE_CODE_MODELS` | Comma-separated model ids / paths whose repository code transformers may import (`trust_remote_code`), each as the backend loads it (miles and verl may resolve an id to a local directory); a model whose config, tokenizer or processor config declares custom code (an `auto_map` at any depth) is refused unless listed, as is one the hub cannot answer for or that names no repository the server can read; with the hub library in offline mode (`HF_HUB_OFFLINE`) the cached snapshot is what is checked. The automodel backend applies the list to its tokenizer loads only: its model load and its vLLM server pass no `trust_remote_code` | unset (none) |
 

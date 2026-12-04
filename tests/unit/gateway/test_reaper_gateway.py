@@ -14,9 +14,7 @@ def _create(session_id: str) -> dict:
 
 def test_an_expired_session_has_its_models_deleted_on_the_engine(tmp_path):
     async def main():
-        h = Harness(str(tmp_path))
-        h.cfg.session_timeout_s = 0.6
-        h.cfg.session_reap_interval_s = 0.1
+        h = Harness(str(tmp_path), session_timeout_s=0.6, session_reap_interval_s=0.1)
         try:
             async with serve_uds(h.engine, h.engine_socket):
                 await h.register()
@@ -44,9 +42,7 @@ def test_a_model_created_by_load_is_deleted_with_its_session(tmp_path):
     """create-via-load's id is the SDK's `{session}:train:{seq}`, which names no engine: the delete goes to
     the only engine, as the load that created the model did, and is sent once."""
     async def main():
-        h = Harness(str(tmp_path))
-        h.cfg.session_timeout_s = 0.2
-        h.cfg.session_reap_interval_s = 0.05
+        h = Harness(str(tmp_path), session_timeout_s=0.2, session_reap_interval_s=0.05)
         deleted = asyncio.Event()
 
         def on_delete(request):
@@ -76,9 +72,7 @@ def test_a_model_created_by_load_is_deleted_with_its_session(tmp_path):
 
 def test_a_failed_engine_delete_is_retried(tmp_path):
     async def main():
-        h = Harness(str(tmp_path))
-        h.cfg.session_timeout_s = 0.2
-        h.cfg.session_reap_interval_s = 0.05
+        h = Harness(str(tmp_path), session_timeout_s=0.2, session_reap_interval_s=0.05)
         deletes = []
         retried = asyncio.Event()
 
@@ -180,11 +174,9 @@ def test_two_workers_free_each_expired_model_once(tmp_path):
 
     async def main():
         path = tmp_path / "sessions.db"
-        a = Harness(str(tmp_path), store=SessionStore(path))
-        b = Harness(str(tmp_path / "b"), store=SessionStore(path))
-        for h in (a, b):
-            h.cfg.session_timeout_s = 0.5
-            h.cfg.session_reap_interval_s = 0.05
+        timing = {"session_timeout_s": 0.5, "session_reap_interval_s": 0.05}
+        a = Harness(str(tmp_path), store=SessionStore(path), **timing)
+        b = Harness(str(tmp_path / "b"), store=SessionStore(path), **timing)
         try:
             (tmp_path / "b").mkdir()
             async with serve_uds(a.engine, a.engine_socket):
@@ -209,9 +201,7 @@ def test_a_delete_in_progress_409_is_retried(tmp_path):
     release the claim and delete again later. Counting a 409 as confirmed would drop the reap row while
     the engine's delete can still fail."""
     async def main():
-        h = Harness(str(tmp_path))
-        h.cfg.session_timeout_s = 0.2
-        h.cfg.session_reap_interval_s = 0.05
+        h = Harness(str(tmp_path), session_timeout_s=0.2, session_reap_interval_s=0.05)
         deletes = []
         retried = asyncio.Event()
 

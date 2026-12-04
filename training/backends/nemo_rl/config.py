@@ -7,7 +7,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from pydantic import Field, model_validator
 
-from ..env_config import EnvConfig
+from ...env_config import EnvConfig
 
 
 class NemoRLConfig(EnvConfig):
