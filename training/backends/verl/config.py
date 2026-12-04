@@ -1,7 +1,7 @@
 """verl backend knobs that used to arrive on create_model (specs/025, D17)."""
 from pydantic import Field
 
-from ..env_config import EnvConfig
+from ...env_config import EnvConfig
 
 
 class VerlConfig(EnvConfig):

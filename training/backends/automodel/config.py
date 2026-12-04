@@ -7,7 +7,7 @@ default are required; a server started without them fails at startup.
 """
 from pydantic import Field, model_validator
 
-from ..env_config import EnvConfig
+from ...env_config import EnvConfig
 
 # The ranks vLLM 0.29 accepts for --max-lora-rank (vllm/config/lora.py). An
 # int field checked against this set, not a Literal: env values arrive as

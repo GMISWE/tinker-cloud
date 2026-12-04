@@ -29,10 +29,8 @@ async def _passes(h: Harness, n: int) -> None:
 
 
 def _harness(tmp_path) -> Harness:
-    h = Harness(str(tmp_path))
-    h.cfg.session_timeout_s = 3600          # no session expires: only orphans are reaped
-    h.cfg.session_reap_interval_s = 0.05
-    return h
+    # no session expires: only orphans are reaped
+    return Harness(str(tmp_path), session_timeout_s=3600, session_reap_interval_s=0.05)
 
 
 def test_an_engine_model_no_row_names_is_deleted_and_one_older_than_the_store_is_not(tmp_path):

@@ -10,6 +10,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel
 
 from training.api import create_app
+from training.config import TrainingConfig
 from training.gateway import routing
 
 # these read the raw body themselves (JSON or proto) and carry model_id in it
@@ -29,7 +30,7 @@ def _walk(routes):
 
 
 def _routes():
-    found = [r for r in _walk(create_app().routes) if r.path.startswith("/api/v1/")]
+    found = [r for r in _walk(create_app(TrainingConfig.from_env({"external_weights": {"url_signing_key": "k"}}, environ={})).routes) if r.path.startswith("/api/v1/")]
     assert len(found) >= 30, len(found)   # the route table was read; an empty walk would pass every check below
     return found
 

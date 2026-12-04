@@ -2,14 +2,13 @@
 TinkerCloud training API: FastAPI app factory.
 
 create_app(config) wires storage, the selected TrainingBackend, the services and
-the routers onto app.state; `app` is the environment-configured instance for
-`uvicorn training.api:app`. The CLI lives in training/__main__.py.
+the routers onto app.state. The entry points (training/__main__.py, training/engine/__main__.py)
+load the configuration and call it.
 """
 import asyncio
 import logging
 import os
 import signal
-from typing import Optional
 
 # CRITICAL: Disable Ray auto-init BEFORE importing ray
 os.environ["RAY_DISABLE_AUTO_INIT"] = "1"
@@ -22,7 +21,7 @@ from fastapi.responses import JSONResponse
 from .storage import FuturesStorage, MetadataStorage, SampleFutureStore
 from .checkpoints import CheckpointError, CheckpointStore
 from .storage.futures import DuplicateSeqId
-from .config import get_config, TrainingConfig
+from .config import TrainingConfig
 from .utils import APIKeyAuth
 from .core.runtime_state import TrainingRuntimeState
 from .gateway.reaper import ModelReaper
@@ -30,12 +29,15 @@ from .utils.helpers import engine_name, set_engine_name
 # Configure logging
 logger = logging.getLogger(__name__)
 
-def create_app(config: Optional[TrainingConfig] = None) -> FastAPI:
+def create_app(config: TrainingConfig) -> FastAPI:
     """Application factory for the training API."""
+    # an empty key signs URLs anyone can forge; load_config gives development a key of the process's own
+    if not config.external_weights.url_signing_key:
+        raise ValueError("create_app: no URL signing key; build the configuration with load_config")
     application = FastAPI(title="TinkerCloud training API", version="3.1.0")
 
     # Store config/runtime scaffolding for later use
-    application.state.config = config or get_config()
+    application.state.config = config
     application.state.runtime = TrainingRuntimeState()
     # the engine's client to its gateway (register, heartbeat, samplers); None until the entry point sets it
     application.state.gateway_client = None
@@ -243,7 +245,7 @@ def create_app(config: Optional[TrainingConfig] = None) -> FastAPI:
             status_code=500,
             content={
                 "error": "Internal server error",
-                "detail": str(exc) if os.getenv("DEBUG") else None
+                "detail": str(exc) if application.state.config.server.debug else None
             }
         )
 
@@ -263,9 +265,3 @@ async def _free_model(application: FastAPI, model_id: str, reason: str) -> None:
     except Exception:  # pylint: disable=broad-except
         logger.exception("Failed to free model %s (%s)", model_id, reason)
 
-
-app = create_app()
-
-if __name__ == "__main__":  # `python -m training.api` == `python -m training`
-    from .__main__ import main
-    main()

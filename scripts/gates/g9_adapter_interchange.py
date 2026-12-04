@@ -171,9 +171,9 @@ def _resolve_local(path: str) -> str:
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
     from training.checkpoints import CheckpointRef, CheckpointStore
     from training.checkpoints.interchange import find_hf_adapter
-    from training.config import get_config
+    from training.config import TrainingConfig
 
-    root = str(CheckpointStore(get_config().storage.checkpoint_base, metadata=None).root(CheckpointRef.parse(path)))
+    root = str(CheckpointStore(TrainingConfig.from_env().storage.checkpoint_base, metadata=None).root(CheckpointRef.parse(path)))
     adapter = find_hf_adapter(root)
     if adapter is None:
         raise SystemExit(

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, Generic, List, Optional, Tuple, TypeVar
 
 from ..models.requests import Datum, OptimParams
-from .env_config import EnvConfig
+from ..env_config import EnvConfig
 
 
 class BackendError(Exception):

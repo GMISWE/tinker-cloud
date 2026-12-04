@@ -14,12 +14,13 @@ tinker SDK ──HTTP──▶ routers/ ──▶ services/ ──▶ backends/<
 
 | Path | Role |
 |---|---|
-| `api.py` | `create_app(config)`: wires storage, the selected backend, services and routers onto `app.state`; startup/shutdown hooks (Ray init, session reaper, model teardown). `app` is the env-configured instance for `uvicorn training.api:app`. |
+| `api.py` | `create_app(config)`: wires storage, the selected backend, services and routers onto `app.state`; startup/shutdown hooks (Ray init, session reaper, model teardown). The entry points load the configuration and call it. |
 | `__main__.py` | CLI: `python -m training [--backend B] [--host H] [--port P]`. |
-| `config.py` | `TrainingConfig` (server, storage, Ray, auth, backend selection) from the environment or a JSON/YAML file. |
+| `env_config.py` | `EnvConfig`: a typed config model whose fields take a CLI flag, else an environment variable, else a default. |
+| `config.py` | `TrainingConfig` (server, storage, Ray, auth, backend selection), an `EnvConfig`; `load_config` builds it once per process. |
 | `routers/` | Thin HTTP handlers, one module per area: `training`, `models`, `sampling`, `checkpoints`, `session`, `futures`, `health`. |
 | `services/` | Backend-agnostic orchestration: `model_service`, `training_service`, `sampling_service`, `checkpoint_service`, `session_service`, `ordering` (per-model program order and barriers). |
-| `backends/` | `base.py` ABCs (`TrainingBackend`, `ArgumentBuilder`, `DataConverter`), `factory.py` (`SUPPORTED_BACKENDS`), `env_config.py` (typed per-backend config base), one package per backend: `miles/`, `nemo_rl/`, `verl/`, `megatron_bridge/`, `fake/` (deterministic CPU backend for the protocol suite). |
+| `backends/` | `base.py` ABCs (`TrainingBackend`, `ArgumentBuilder`, `DataConverter`), `factory.py` (`SUPPORTED_BACKENDS`), one package per backend: `miles/`, `nemo_rl/`, `verl/`, `megatron_bridge/`, `fake/` (deterministic CPU backend for the protocol suite). |
 | `core/` | Backend-agnostic: `task_manager` (async futures + result validation), `loss_registry` (`loss_fn` / `loss_fn_config`), `validators`, `dependencies`. |
 | `models/` | Pydantic request and response models; `responses.RESULT_MODELS` is what every async result is validated against. |
 | `storage/` | `FuturesStorage` (SQLite, seq_id idempotency), `SessionStorage`, `MetadataStorage` (checkpoints). |
@@ -53,15 +54,17 @@ requires the API key in the header `auth.api_key_header` names (default `X-API-K
 
 ```bash
 python -m training --backend nemo_rl            # CLI (flag > TINKERCLOUD_BACKEND > miles)
-TINKERCLOUD_BACKEND=miles uvicorn training.api:app --host 0.0.0.0 --port 8000
+TINKERCLOUD_BACKEND=miles python -m training --host 0.0.0.0 --port 8000
 python -m training --backend fake --port 8001   # no Ray, no GPU: the protocol suite's server
 ```
 
-Programmatic: `from training.api import create_app; app = create_app(TrainingConfig.from_file(path))`.
+Programmatic: as the entry points do, `config, _ = load_config(parser, sections, argv)`, then `set_config(config)`
+and `create_app(config)`; `create_app` refuses a configuration without a URL signing key.
 
 ## Configuration
 
-`TrainingConfig` reads the environment (see the table in the repository README).
+`TrainingConfig` takes each setting from its flag, else its environment variable, else its default (see
+the table in the repository README).
 Backend knobs are declared fields on `backends/miles/config.py` (`MilesConfig`,
 `SLIME_*` / `TINKERCLOUD_MILES_*`) and `backends/nemo_rl/config.py`
 (`NemoRLConfig`, `NEMORL_*` / `NRL_*`); `TINKERCLOUD_BACKEND_OVERRIDES` (a JSON

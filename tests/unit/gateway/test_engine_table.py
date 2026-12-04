@@ -46,8 +46,8 @@ def _paths(engine: RecordingEngine) -> list:
 class Two:
     """A gateway over TABLE, engines `a` and `b` on their own sockets, both registered."""
 
-    def __init__(self, tmp: str, engines=TABLE, client: str = "aiohttp") -> None:
-        self.h = Harness(tmp, client, engines=engines)
+    def __init__(self, tmp: str, engines=TABLE, client: str = "aiohttp", **timing) -> None:
+        self.h = Harness(tmp, client, engines=engines, **timing)
         self.a, self.b = RecordingEngine(), RecordingEngine()
         self.sock = {"a": os.path.join(tmp, "a.1.sock"), "b": os.path.join(tmp, "b.1.sock")}
 
@@ -272,9 +272,7 @@ def test_a_create_via_load_id_routes_by_the_gateways_record(tmp_path):
     that holds it, an unrecorded one sent anywhere, its reap's delete sent elsewhere, and a load whose base
     model the table gives another engine than its checkpoint's."""
     async def main():
-        t = Two(str(tmp_path))
-        t.h.cfg.session_timeout_s = 0.2
-        t.h.cfg.session_reap_interval_s = 0.05
+        t = Two(str(tmp_path), session_timeout_s=0.2, session_reap_interval_s=0.05)
         async with t.serving() as h:
             sid = await h.create_session()
             r = await h.post_json("/api/v1/load_weights", {"session_id": sid, "model_seq_id": 0,
@@ -373,9 +371,7 @@ def test_a_reap_reads_the_registry_again_before_it_takes_a_down_row_as_the_model
 def test_two_engines_refuse_to_start_over_an_earlier_releases_files(tmp_path):
     """Catches a gateway of several engines serving while a model has no engine to route to, or while an
     earlier release's records sit where no engine reads them (a checkpoint answers "not found")."""
-    cfg = TrainingConfig()
-    cfg.storage.metadata_dir = tmp_path
-    cfg.engines = TABLE
+    cfg = TrainingConfig.from_env({"storage": {"metadata_dir": tmp_path}, "engines": TABLE}, environ={})
     _null_engine_store(tmp_path / "sessions.db")
     with pytest.raises(GatewayRefused, match=re.escape("1 model(s)")):
         open_shared(cfg)

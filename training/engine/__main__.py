@@ -10,12 +10,10 @@ import sys
 from typing import TYPE_CHECKING, Optional
 
 from ..api import create_app
-from ..backends.factory import SUPPORTED_BACKENDS
-from ..config import TrainingConfig, get_config, set_config
+from ..config import TrainingConfig, load_config, set_config
 from ..gateway.signal_free_server import on_stop_signals, signal_free_server
 from ..gateway.sockets import SocketBusy, bind_engine_socket
 from ..storage.engine_dir import EngineDir, EngineDirRefused
-from ..utils.helpers import valid_engine_name
 from .register import RegisterClient
 
 if TYPE_CHECKING:   # the single process passes its gateway; a lone engine imports none of it
@@ -24,56 +22,27 @@ if TYPE_CHECKING:   # the single process passes its gateway; a lone engine impor
 SOCKET_DIR = "/run/tinkercloud"
 
 
-def _gpus(arg: str) -> list:
-    try:
-        return [int(g) for g in arg.split(",")]
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(f"--gpus {arg!r}: comma-separated integers") from exc
-
-
-def _name(arg: str) -> str:
-    try:
-        return valid_engine_name(arg)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(str(exc)) from exc
-
-
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(prog="python -m training.engine", description="TinkerCloud engine")
-    parser.add_argument("--name", required=True, type=_name,
-                        help="engine name (lowercase letters, digits, underscores); every request and model id carries it")
-    parser.add_argument("--backend", choices=list(SUPPORTED_BACKENDS), default=None,
-                        help="training backend (default: TINKERCLOUD_BACKEND, else miles)")
     parser.add_argument("--socket-dir", default=SOCKET_DIR,
                         help=f"directory of the unix socket this start serves on, <name>.<random>.sock (default: {SOCKET_DIR})")
-    parser.add_argument("--control-socket", default=None, help="the gateway's control socket to register with (default: TINKERCLOUD_CONTROL_SOCKET, else none)")
-    parser.add_argument("--heartbeat-interval", type=float, default=None, help="seconds between heartbeats")
-    parser.add_argument("--num-gpus", type=int, default=None, help="GPUs the in-process Ray head owns (default: Ray detects)")
-    parser.add_argument("--gpus", type=_gpus, default=None,
-                        help="GPU indices this engine states in its registration, e.g. 0,1,2,3 (default: not stated)")
-    parser.add_argument("--ray-temp-dir", default=None, help="Ray temp dir (default: /tmp/ray-<name>)")
-    args = parser.parse_args(argv)
-
-    config = get_config()
-    if args.backend:
-        config.backend.backend_type = args.backend
-    config.engine.name = args.name
-    config.engine.control_socket = args.control_socket or config.engine.control_socket
-    if args.heartbeat_interval is not None:
-        config.engine.heartbeat_interval_s = args.heartbeat_interval
-    config.engine.ray_local = True
-    config.engine.num_gpus = args.num_gpus
-    config.engine.gpus = args.gpus
-    config.engine.ray_temp_dir = args.ray_temp_dir or f"/tmp/ray-{args.name}"
-    set_config(config)
+    config, args = load_config(parser, ["backend", "engine"], argv)   # --socket-dir is not a setting
+    socket_dir = args.socket_dir
+    name = config.engine.name
+    if name is None:
+        parser.error("an engine needs a name: --name or TINKERCLOUD_ENGINE_NAME")
+    config = config.replace(("engine", "ray_local"), True)   # an engine is its own Ray head
+    if config.engine.ray_temp_dir is None:
+        config = config.replace(("engine", "ray_temp_dir"), f"/tmp/ray-{name}")
 
     try:
-        own = EngineDir(config.storage, args.name, config.one_engine())   # before the socket: a refused start never registers
-        sock = bind_engine_socket(os.path.abspath(args.socket_dir), args.name)
+        own = EngineDir(config.storage, name, config.one_engine())   # before the socket: a refused start never registers
+        sock = bind_engine_socket(os.path.abspath(socket_dir), name)
     except (EngineDirRefused, SocketBusy) as exc:
-        print(f"engine {args.name}: {exc}", file=sys.stderr)
+        print(f"engine {name}: {exc}", file=sys.stderr)
         sys.exit(1)
-    config.engine.socket = sock.getsockname()
+    config = config.replace(("engine", "socket"), sock.getsockname())
+    set_config(config)
     try:
         asyncio.run(serve(config, sock))
     finally:

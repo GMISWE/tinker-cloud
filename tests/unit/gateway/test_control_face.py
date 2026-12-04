@@ -123,8 +123,7 @@ def test_a_store_that_cannot_open_closes_the_registry_opened_before_it(tmp_path,
             closed.append(self.path)
             super().close()
     monkeypatch.setattr(gateway_app, "Registry", Recording)
-    cfg = config()
-    cfg.storage.metadata_dir = tmp_path
+    cfg = config().replace(("storage", "metadata_dir"), tmp_path)
     (tmp_path / "sessions.db").mkdir()   # a directory where the store's file goes
     with pytest.raises(sqlite3.OperationalError, match=re.escape("unable to open database file")):
         open_shared(cfg)

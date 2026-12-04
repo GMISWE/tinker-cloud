@@ -65,7 +65,7 @@ class Server:
         self.engine = None
         if mode == "single":
             self.proc = subprocess.Popen(
-                [sys.executable, "-m", "training.api", "--backend", backend,
+                [sys.executable, "-m", "training", "--backend", backend,
                  "--host", "127.0.0.1", "--port", str(self.port)],
                 cwd=str(REPO_ROOT), env=env, stdout=self.log, stderr=subprocess.STDOUT,
             )
