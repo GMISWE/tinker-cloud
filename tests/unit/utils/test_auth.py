@@ -24,12 +24,12 @@ def test_a_rejected_key_is_not_logged(caplog):
     assert "Invalid API key" in caplog.text and "tml-real" not in caplog.text
 
 
-@pytest.mark.parametrize("setting", ["tml-a,tml-ä", "tml-\udcff"])   # non-ASCII; invalid UTF-8 from the environment
-def test_a_non_ascii_key_is_refused_at_config_load(setting):
+def test_a_key_that_is_not_utf8_is_refused_at_config_load():
     """Accepted, a key that does not encode (a lone surrogate from an environment variable's invalid UTF-8) made
-    key_matches raise on every request: a 500 where a 200 or 401 was due."""
-    with pytest.raises(ValueError, match="must be ASCII"):
-        AuthConfig(api_key=setting)
+    key_matches raise on every request: a 500 where a 200 or 401 was due. A non-ASCII key that encodes stays valid."""
+    with pytest.raises(ValueError, match="must be valid UTF-8"):
+        AuthConfig(api_key="tml-a,tml-\udcff")
+    assert AuthConfig(api_key="tml-ä").parsed_keys() == (frozenset({"tml-ä"}), "tml-ä")
 
 
 def test_a_key_matches_only_a_configured_key_whole():
