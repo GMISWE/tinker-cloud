@@ -218,8 +218,13 @@ class AuthConfig(BaseModel):
 
     @validator("api_key", always=True)
     def validate_api_key(cls, v):
-        """Production needs a key and refuses the dev key among the keys the setting names."""
+        """Production needs a key and refuses the dev key among the keys the setting names. A key encodes as
+        UTF-8, as key_matches compares it; invalid UTF-8 in the environment reads as lone surrogates, which do not."""
         keys = split_csv_setting(v)
+        try:
+            v.encode()
+        except UnicodeEncodeError as e:
+            raise ValueError("An API key must be valid UTF-8") from e
         if not keys or DEV_API_KEY in keys:
             if is_production():
                 raise ValueError("Production requires a secure API key")
