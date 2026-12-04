@@ -5,9 +5,10 @@ This module provides API key verification and authentication helpers.
 """
 import hmac
 import logging
-from typing import AbstractSet, Mapping, Optional
+from typing import AbstractSet, Optional
 
 from fastapi import HTTPException
+from starlette.datastructures import Headers
 
 from ..config import AuthConfig
 
@@ -74,8 +75,8 @@ class APIKeyAuth:
             detail="Invalid API key"
         )
 
-    def key_in(self, headers: Mapping[str, str]) -> Optional[str]:
-        """The key a request carries: its `api_key_header` header (Starlette's headers match the name in any case)."""
+    def key_in(self, headers: Headers) -> Optional[str]:
+        """The key a request carries: its `api_key_header` header, the name matched in any case."""
         return headers.get(self.header_name)
 
     def is_valid(self, provided_key: Optional[str]) -> bool:

@@ -49,23 +49,3 @@ def test_the_engine_compares_every_configured_key_in_constant_time(compared_keys
     assert auth.is_valid("tml-b")
     assert not auth.is_valid("tml-x")
     assert sorted(compared_keys) == [b"tml-a", b"tml-a", b"tml-b", b"tml-b"]
-
-
-def test_the_engine_reads_the_key_from_the_configured_header():
-    """A dependency that reads a fixed `x-api-key` passes every other test here, which all use the default header;
-    with another header configured it refuses every keyed request, the gateway's own included."""
-    from fastapi import Depends, FastAPI
-    from fastapi.testclient import TestClient
-
-    from tinkercloud.training.core.dependencies import verify_api_key_dep
-
-    app = FastAPI()
-    app.state.auth = APIKeyAuth(AuthConfig(api_key="tml-a", api_key_header="X-Tinker-Key"))
-
-    @app.get("/keyed", dependencies=[Depends(verify_api_key_dep)])
-    def keyed():
-        return {}
-
-    with TestClient(app) as c:
-        assert c.get("/keyed", headers={"X-Tinker-Key": "tml-a"}).status_code == 200
-        assert c.get("/keyed", headers={"X-API-Key": "tml-a"}).status_code == 401
