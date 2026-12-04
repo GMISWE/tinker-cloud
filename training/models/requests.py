@@ -197,31 +197,26 @@ class SamplingParams(BaseModel):
     # silently truncated every turn to 256; no cap — the model context is the
     # only limit, enforced per request (SampleRequestError) against the engine.
     max_tokens: int = Field(..., ge=1, description="Maximum tokens to generate (required)")
-    stop: Optional[List[str]] = Field(default=None, description="Stop sequences")
+    # The SDK's forms: one string, strings, or token ids. normalize_stop leaves strings here and ids in
+    # stop_token_ids. StrictInt: a bool in stop is refused, not moved as id 1.
+    stop: Optional[Union[str, List[StrictInt], List[str]]] = Field(default=None, description="Stop sequences")
     stop_token_ids: Optional[List[int]] = Field(default=None, description="Stop token IDs")
     # SDK SamplingParams carries seed; without this field pydantic silently
     # drops it and seeded sampling is non-reproducible (found in verl M2 G8)
     seed: Optional[int] = Field(default=None, description="Random seed for reproducible generation")
 
-    @model_validator(mode="before")
-    def normalize_stop(cls, values):
+    @model_validator(mode="after")
+    def normalize_stop(self):
         """
         A single string in 'stop' becomes one stop sequence, as the SDK's SamplingParams.stop allows.
         Integers in 'stop' move to 'stop_token_ids': clients pass token IDs in the stop field.
         """
-        if not isinstance(values, dict):
-            return values
-        stop = values.get("stop")
-        if isinstance(stop, str):
-            values["stop"] = stop = [stop]
-        if stop is not None and stop and isinstance(stop[0], int):
-            # Move integers from stop to stop_token_ids
-            existing_stop_token_ids = values.get("stop_token_ids", [])
-            if existing_stop_token_ids is None:
-                existing_stop_token_ids = []
-            values["stop_token_ids"] = existing_stop_token_ids + stop
-            values["stop"] = None  # Clear the stop field
-        return values
+        if isinstance(self.stop, str):
+            self.stop = [self.stop]
+        elif self.stop and isinstance(self.stop[0], int):
+            self.stop_token_ids = (self.stop_token_ids or []) + self.stop
+            self.stop = None
+        return self
 
 
 class GetInfoRequest(BaseModel):
