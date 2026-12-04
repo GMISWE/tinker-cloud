@@ -198,9 +198,10 @@ class SamplingParams(BaseModel):
     # only limit, enforced per request (SampleRequestError) against the engine.
     max_tokens: int = Field(..., ge=1, description="Maximum tokens to generate (required)")
     # The SDK's forms: one string, strings, or token ids. normalize_stop leaves strings here and ids in
-    # stop_token_ids. StrictInt: a bool in stop is refused, not moved as id 1.
+    # stop_token_ids. StrictInt: a bool in either field, or a string or float in stop_token_ids, is refused, not
+    # taken as an id.
     stop: Optional[Union[str, List[StrictInt], List[str]]] = Field(default=None, description="Stop sequences")
-    stop_token_ids: Optional[List[int]] = Field(default=None, description="Stop token IDs")
+    stop_token_ids: Optional[List[StrictInt]] = Field(default=None, description="Stop token IDs")
     # SDK SamplingParams carries seed; without this field pydantic silently
     # drops it and seeded sampling is non-reproducible (found in verl M2 G8)
     seed: Optional[int] = Field(default=None, description="Random seed for reproducible generation")
@@ -437,13 +438,10 @@ class ForwardBackwardRequest(BaseModel):
     @classmethod
     def wrap_old_format(cls, values):
         """Convert old format to new format for backward compatibility."""
-        if isinstance(values, dict):
-            # flat {data, loss_fn} form -> nested forward_backward_input
-            if 'data' in values and 'forward_backward_input' not in values:
-                values['forward_backward_input'] = {
-                    'data': values.pop('data'),
-                    'loss_fn': values.pop('loss_fn', 'cross_entropy')
-                }
+        if isinstance(values, dict) and 'data' in values and 'forward_backward_input' not in values:
+            # flat {data, loss_fn} form -> nested forward_backward_input, in a new dict: the caller's stays as sent
+            values = {k: v for k, v in values.items() if k not in ('data', 'loss_fn')} | {
+                'forward_backward_input': {'data': values['data'], 'loss_fn': values.get('loss_fn', 'cross_entropy')}}
         return values
 
     @validator('forward_backward_input', always=True)
