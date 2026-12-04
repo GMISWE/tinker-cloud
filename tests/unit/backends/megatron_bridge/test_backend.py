@@ -98,7 +98,7 @@ def test_forward_only_without_labels():
 
 
 @pytest.mark.parametrize("labels", [
-    None, [], [1, 0], [1.9], [True], ["1"], [[1]], [None], [float("nan")], [-1], [2], [7],
+    None, [], [1, 0], [1.9], [True], ["1"], [[1]], [None], [float("nan")], [-1], [2],
 ])
 def test_training_refuses_a_label_it_would_have_to_invent_cut_or_guess(labels):
     """The label is the training target. Missing, extra, fractional, non-numeric and out-of-range classes are
@@ -110,12 +110,13 @@ def test_training_refuses_a_label_it_would_have_to_invent_cut_or_guess(labels):
         conv.forward_backward_to_backend([_datum([5, 6], [1]), bad], CLASSIFICATION_CE, {"num_labels": 2})
 
 
-@pytest.mark.parametrize("labels, expected", [([1], 1), ([0], 0), ([1.0], 1)])
-def test_training_builds_the_batch_from_the_checked_classes(labels, expected):
+def test_a_whole_number_float_label_is_taken_as_that_class():
+    """A converter that refuses a whole-number float class (1.0) passes every other test:
+    test_seq_cls_batch_shapes builds only int classes."""
     conv = NeMo2ClassificationDataConverter()
-    batch = conv.forward_backward_to_backend([_datum([5, 6, 7], labels), _datum([8], [0])], CLASSIFICATION_CE,
+    batch = conv.forward_backward_to_backend([_datum([5, 6, 7], [1.0]), _datum([8], [0])], CLASSIFICATION_CE,
                                              {"num_labels": 2})
-    assert batch["labels"].tolist() == [expected, 0]
+    assert batch["labels"].tolist() == [1, 0]
 
 
 def test_the_backend_gives_the_converter_the_models_class_count(monkeypatch):
@@ -143,26 +144,30 @@ def test_training_needs_the_class_count_so_a_missing_one_is_an_error_not_an_unch
     """The backend always passes num_labels. A caller that leaves it out would otherwise get no range check and
     no way to tell: 'range not checked' must not look like 'range checked'."""
     conv = NeMo2ClassificationDataConverter()
-    for args in ({}, None, {"seq_length": 4}):
-        with pytest.raises((KeyError, TypeError, ValueError)):
-            conv.forward_backward_to_backend([_datum([5, 6], [1])], CLASSIFICATION_CE, args)
+    with pytest.raises(KeyError, match="num_labels"):
+        conv.forward_backward_to_backend([_datum([5, 6], [1])], CLASSIFICATION_CE, {"seq_length": 4})
+    with pytest.raises(TypeError, match="not subscriptable"):
+        conv.forward_backward_to_backend([_datum([5, 6], [1])], CLASSIFICATION_CE, None)
 
 
 def test_an_integer_too_large_for_a_float_is_refused_with_the_datum_index():
-    """float(10**400) raises OverflowError before any check, which would carry no datum index."""
+    """float(10**400) raises OverflowError, so a converter that calls float() before the type check refuses it
+    with no datum index, or as a non-whole number; the class must reach the out-of-range check."""
     conv = NeMo2ClassificationDataConverter()
     bad = Datum.model_validate({"model_input": {"tokens": [5, 6, 7]}, "loss_fn_inputs": {"labels": {"data": [10 ** 400]}}})
-    with pytest.raises(ValueError, match="datum 1: "):
+    with pytest.raises(ValueError, match=r"datum 1: class \d{20}\.\.\. \(401 digits\) is outside \[0, 2\)") as caught:
         conv.forward_backward_to_backend([_datum([5, 6], [1]), bad], CLASSIFICATION_CE, {"num_labels": 2})
+    assert len(str(caught.value)) < 120   # the integer is not echoed back to the client
 
 
-def test_the_error_does_not_echo_a_huge_integer_back_to_the_client():
+def test_the_error_does_not_echo_a_huge_float_back_to_the_client():
+    """The float twin of the case above: a whole float that int() turns into a huge class reaches the same
+    out-of-range check, and its message is cut the same way."""
     conv = NeMo2ClassificationDataConverter()
-    for value in (10 ** 400, float(10 ** 300)):
-        bad = Datum.model_validate({"model_input": {"tokens": [5, 6, 7]}, "loss_fn_inputs": {"labels": {"data": [value]}}})
-        with pytest.raises(ValueError, match="datum 0: class .* is outside \\[0, 2\\)") as caught:
-            conv.forward_backward_to_backend([bad], CLASSIFICATION_CE, {"num_labels": 2})
-        assert len(str(caught.value)) < 120
+    bad = Datum.model_validate({"model_input": {"tokens": [5, 6, 7]}, "loss_fn_inputs": {"labels": {"data": [float(10 ** 300)]}}})
+    with pytest.raises(ValueError, match="datum 0: class .* is outside \\[0, 2\\)") as caught:
+        conv.forward_backward_to_backend([bad], CLASSIFICATION_CE, {"num_labels": 2})
+    assert len(str(caught.value)) < 120
 
 
 def test_the_error_does_not_echo_a_long_label_list_back_to_the_client():

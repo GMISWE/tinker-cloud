@@ -7,7 +7,9 @@ Design: specs/007-q5-migration/HANDOFF.md §2.1.
 """
 import json
 import os
+import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 import torch
@@ -112,6 +114,69 @@ class TestPeftKeyNormalization:
         with open(weights, "rb") as f:
             assert f.read() == published
 
+
+class TestReadAdapterConfig:
+    """None means the checkpoint publishes no config; a config that is present but damaged raises, so the
+    load path can refuse it by name instead of reading it as absent."""
+
+    def _config_path(self, tmp_path):
+        root = str(tmp_path / "ckpt")
+        _write_adapter(ci.hf_adapter_dir(root))
+        return root, os.path.join(ci.hf_adapter_dir(root), ci.ADAPTER_CONFIG_FILE)
+
+    def test_a_published_config_is_read(self, tmp_path):
+        """A read that answers None or raises for a present config refuses every valid checkpoint."""
+        root, _ = self._config_path(tmp_path)
+        assert ci.read_adapter_config(root) == {"peft_type": "LORA", "r": 32, "lora_alpha": 32}
+
+    def test_an_adapter_without_a_config_reads_as_none(self, tmp_path):
+        """A raise on an absent config would refuse it as damaged, not as missing."""
+        root, path = self._config_path(tmp_path)
+        os.remove(path)
+        assert ci.read_adapter_config(root) is None
+
+    def test_a_config_that_cannot_be_parsed_raises(self, tmp_path):
+        """An `except ValueError` that answers None reads a truncated config as no config."""
+        root, path = self._config_path(tmp_path)
+        with open(path, "w") as f:
+            f.write('{"r": 32,')
+        with pytest.raises(json.JSONDecodeError):
+            ci.read_adapter_config(root)
+
+    @pytest.mark.parametrize("text", ["null", "[1, 2]"])
+    def test_a_config_that_is_not_an_object_raises(self, tmp_path, text):
+        """Returned as parsed, `null` reads as no config and a list reaches a caller that indexes a dict."""
+        root, path = self._config_path(tmp_path)
+        with open(path, "w") as f:
+            f.write(text)
+        with pytest.raises(ValueError, match="is not a JSON object"):
+            ci.read_adapter_config(root)
+
+    def test_a_config_that_cannot_be_opened_raises(self, tmp_path, monkeypatch):
+        """An `except OSError` that answers None reads a config the server may not open as no config."""
+        root, _ = self._config_path(tmp_path)
+
+        def refused(*args, **kwargs):
+            raise PermissionError("permission denied")
+
+        monkeypatch.setattr(ci, "open", refused, raising=False)
+        with pytest.raises(PermissionError):
+            ci.read_adapter_config(root)
+
+    def test_a_utf8_config_is_read_under_an_ascii_locale(self, tmp_path):
+        """open() without an encoding decodes with the locale's: under an ASCII locale a valid UTF-8
+        config with a non-ASCII byte fails to decode."""
+        root, path = self._config_path(tmp_path)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"r": 32, "base_model_name_or_path": "模型"}, f, ensure_ascii=False)
+        repo = Path(__file__).resolve().parents[3]
+        script = ("import codecs, locale, sys; from training.checkpoints import interchange as ci; "
+                  "assert codecs.lookup(locale.getpreferredencoding(False)).name == 'ascii', 'not an ASCII locale'; "
+                  "assert ci.read_adapter_config(sys.argv[1])['r'] == 32")
+        env = {**os.environ, "PYTHONPATH": str(repo), "LC_ALL": "C", "PYTHONCOERCECLOCALE": "0"}
+        r = subprocess.run([sys.executable, "-X", "utf8=0", "-c", script, root], cwd=str(repo), env=env,
+                           capture_output=True, text=True, timeout=100)
+        assert r.returncode == 0, r.stderr[-2000:]
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

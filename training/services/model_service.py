@@ -117,7 +117,7 @@ class ModelService:
         # Whichever backend loads the model, its repository's code runs only for a model the operator trusts.
         await check_model_code(self.backend, base_model)
 
-        num_gpus = detect_num_gpus()
+        num_gpus = detect_num_gpus() if self.backend.needs_gpus else 0
         if parallelism_config:
             num_gpus = parallelism_config.get("num_gpus", num_gpus)
 
