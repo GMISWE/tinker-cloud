@@ -28,9 +28,12 @@ write the change and its unit tests; they run it on hardware and report back on 
 
 CI runs the `lint` and `tests` jobs of [.github/workflows/lint.yml](.github/workflows/lint.yml) on
 every pull request. Everything below runs on a machine with no GPU, under Python 3.12. Install the
-package versions that workflow pins, so your results match CI.
+packages with the `pip install` lines of that workflow, CPU torch index included, so your results
+match CI. The unit tests also need `git` on the `PATH`.
 
 ### Lint and types
+
+The Python checks of the `lint` job:
 
 ```bash
 ruff check training/ tests/
@@ -38,9 +41,11 @@ pyright
 scripts/check_tree.sh
 ```
 
-`scripts/check_tree.sh` checks the rules ruff cannot see: a test path named in a file exists, a
-test directory is a package, and each `noqa` is counted in `scripts/suppression_baseline.tsv`. It
-needs bash 4 and GNU grep. macOS ships bash 3.2 and BSD grep, so run it in a Linux container there.
+The job also runs the shell scripts' own tests and `shellcheck`; a change to a `.sh` file needs
+those too, and the `lint` job's steps list them.
+
+`scripts/check_tree.sh` checks the rules ruff cannot see; its header lists them, with the form a
+`noqa` suppression must take. It needs bash 4 and GNU grep. macOS ships bash 3.2 and BSD grep, so run it in a Linux container there.
 
 ### Unit tests
 
@@ -48,7 +53,7 @@ The tests import the checkout as the `tinkercloud` package (see [tests/README.md
 so link it under that name first:
 
 ```bash
-mkdir -p /tmp/ns && ln -s "$PWD" /tmp/ns/tinkercloud
+mkdir -p /tmp/ns && ln -sfn "$PWD" /tmp/ns/tinkercloud
 PYTHONPATH=/tmp/ns python -m pytest tests/unit -q
 ```
 
@@ -63,4 +68,4 @@ Install the SDK release that `tests/conformance/test_sdk_version.py` names, then
 NUM_GPUS=1 PYTHONPATH=/tmp/ns python -m pytest tests/conformance -q
 ```
 
-`NUM_GPUS=1` lets the server start on a machine with no GPU.
+`NUM_GPUS=1` gives a model create its GPU count, which a machine with no GPU cannot report.
