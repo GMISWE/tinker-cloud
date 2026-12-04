@@ -3,7 +3,10 @@
 The workers are processes, so the file is the source of truth and each worker caches only
 samplers, which never change once written, and the stamps of the reap claims it took. A session
 row is claimed for expiry inside one transaction, so N workers running the reaper free each model
-once; a claim its worker did not settle is taken again once it is CLAIM_LEASE_S old.
+once; a claim its worker did not settle is taken again once it is CLAIM_LEASE_S old. A model whose
+create a running worker still waits on is not claimed until that create has its answer. A model an
+engine holds that no row names is queued for deletion too, unless it is older than the store's recorded
+birth (the first open of the file by a release that records it).
 """
 import contextlib
 import json
@@ -16,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from ..utils.helpers import engine_name_of
 from .dbfile import opened_alone
 
 logger = logging.getLogger(__name__)
@@ -37,7 +41,7 @@ def _worker() -> str:
     """This process as a holder of pending create requests: its pid and its start time, so a later
     process that is given the same pid is a different worker."""
     global _process
-    if _process[0] != os.getpid():   # first call, or the first after a fork
+    if _process[0] != os.getpid():   # first call in this process
         stat = _stat(os.getpid())
         if stat is None:
             raise RuntimeError("/proc/self/stat is unreadable; worker identity reads the host's /proc")
@@ -57,13 +61,18 @@ def _stat(pid: int) -> Optional[Tuple[str, str]]:
 
 
 def _worker_alive(worker: str) -> bool:
-    """Whether the process that recorded `worker` still runs. Every worker of one gateway is a fork of
+    """Whether the process that recorded `worker` still runs. Every worker of one gateway is a child of
     one supervisor, so all share one pid namespace and one /proc: the worker runs when its pid is held
     by a process with its start time that is not a zombie (a dead process its parent has not reaped
     yet still holds its pid). A pid reused by any other process has another start time."""
     pid, started = worker.split(":", 1)
     stat = _stat(int(pid))
     return stat is not None and stat[1] == started and stat[0] != "Z"
+
+
+def _expired(session_id: str) -> str:
+    """The reap reason of a model whose session expired or is gone."""
+    return f"session {session_id} expired"
 
 
 def _now() -> str:
@@ -128,8 +137,17 @@ class SessionStore:
         c.execute("""CREATE TABLE IF NOT EXISTS session_models (
             session_id TEXT NOT NULL, model_id TEXT NOT NULL, model_seq_id INTEGER, base_model TEXT, model_path TEXT,
             created_at TEXT NOT NULL, PRIMARY KEY (session_id, model_id))""")
-        c.execute("""CREATE TABLE IF NOT EXISTS model_reaps (
-            model_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, claimed_at TEXT)""")
+        # models queued for deletion, each with why: its session expired, or no row names it on its engine
+        c.execute("""CREATE TABLE IF NOT EXISTS reaps (
+            model_id TEXT PRIMARY KEY, reason TEXT NOT NULL, claimed_at TEXT)""")
+        self._rebuild_model_reaps()
+        # when the first open of this file by a release that records it happened: an engine model older than
+        # that may belong to a store that was lost, and is not this store's to delete
+        c.execute("CREATE TABLE IF NOT EXISTS store_birth (created_at TEXT NOT NULL)")
+        c.execute("INSERT INTO store_birth (created_at) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM store_birth)", (_now(),))
+        # the engine of each model whose id names none (create-via-load), kept after the model is dropped: its
+        # checkpoints, named tinker://<model_id>/..., stay on that engine
+        c.execute("CREATE TABLE IF NOT EXISTS model_engines (model_id TEXT PRIMARY KEY, engine TEXT NOT NULL)")
         # a model's create requests that have no answer yet, per worker that forwarded them
         c.execute("""CREATE TABLE IF NOT EXISTS model_requests (
             model_id TEXT NOT NULL, worker TEXT NOT NULL, pending INTEGER NOT NULL, PRIMARY KEY (model_id, worker))""")
@@ -140,11 +158,25 @@ class SessionStore:
         # confirmed: the engine accepted a request that creates the model (a row from before the column
         # is an accepted model). A file written by an earlier release also has an unused `pending` column.
         self._add_missing_columns("session_models", {"engine": "TEXT", "confirmed": "INTEGER NOT NULL DEFAULT 1"})
+        # the engine a queued model lives on: a create-via-load id names none, and its row is gone once queued
+        self._add_missing_columns("reaps", {"engine": "TEXT"})
         c.execute("CREATE INDEX IF NOT EXISTS idx_samplers_session ON samplers(session_id)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_sessions_heartbeat ON sessions(last_heartbeat)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_session_models_seq ON session_models(session_id, model_seq_id)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_session_models_model ON session_models(model_id)")
-        c.execute("CREATE INDEX IF NOT EXISTS idx_model_reaps_claimed ON model_reaps(claimed_at)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_reaps_claimed ON reaps(claimed_at)")
+
+    def _rebuild_model_reaps(self) -> None:
+        """An earlier release queued reaps in `model_reaps(model_id, session_id NOT NULL, claimed_at)`. Its rows
+        move to `reaps` with their session as the reason, and the old table goes: ALTER TABLE cannot drop
+        a NOT NULL column, so this rebuilds where _add_missing_columns only adds."""
+        if not self._read("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'model_reaps'"):
+            return
+        with self._transaction():
+            for model_id, session_id, claimed_at in self._read("SELECT model_id, session_id, claimed_at FROM model_reaps"):
+                self._write("INSERT OR IGNORE INTO reaps (model_id, reason, claimed_at) VALUES (?, ?, ?)",
+                            (model_id, _expired(session_id), claimed_at))
+            self._write("DROP TABLE model_reaps")
 
     def _add_missing_columns(self, table: str, columns: Dict[str, str]) -> None:
         present = {row[1] for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -223,9 +255,13 @@ class SessionStore:
         return self.get_session(session_id)
 
     def claim_expired(self, timeout_s: float, lease_s: float = CLAIM_LEASE_S) -> List[Tuple[str, List[str]]]:
-        """Drop sessions silent for longer than `timeout_s` and claim their models for deletion.
-        An active model claim stays hidden from the other workers until a failed delete releases it,
-        or until it is `lease_s` old (its worker died or its delete is stuck): the model is claimed again."""
+        """Drop sessions silent for longer than `timeout_s`, queue every model row whose session is gone
+        (expired now, or deleted before a create's `add_model` wrote the row) and claim the queued models
+        for deletion. A model a running worker still waits on a create for is left queued, whatever
+        `lease_s`, with a warning each pass: until the create has its answer the engine may not have seen
+        the id, and its 404 would not mean "gone". An active model claim stays hidden from the other
+        workers until a failed delete releases it, or until it is `lease_s` old (its worker died or its
+        delete is stuck): the model is claimed again."""
         now = datetime.now(timezone.utc)
         stamp = now.isoformat()
         cutoff = (now - timedelta(seconds=timeout_s)).isoformat()
@@ -233,21 +269,27 @@ class SessionStore:
         claimed: Dict[str, List[str]] = {}
         with self._transaction():
             for (session_id,) in self._read("SELECT session_id FROM sessions WHERE last_heartbeat < ?", (cutoff,)):
-                models = [m[0] for m in self._read("SELECT model_id FROM session_models WHERE session_id = ?", (session_id,))]
-                for model_id in models:
-                    self._write("INSERT OR IGNORE INTO model_reaps (model_id, session_id) VALUES (?, ?)",
-                                (model_id, session_id))
                 self._write("DELETE FROM samplers WHERE session_id = ?", (session_id,))
-                self._write("DELETE FROM session_models WHERE session_id = ?", (session_id,))
                 self._write("DELETE FROM sessions WHERE session_id = ?", (session_id,))
-            rows = self._read("SELECT session_id, model_id, claimed_at FROM model_reaps "
-                              "WHERE claimed_at IS NULL OR claimed_at < ? ORDER BY session_id, model_id", (abandoned,))
-            for session_id, model_id, claimed_at in rows:
+            # every model row whose session is gone: expired now, or deleted before a create's add_model wrote it
+            sessionless = "FROM session_models WHERE session_id NOT IN (SELECT session_id FROM sessions)"
+            for model_id, session_id, engine in self._read(f"SELECT model_id, session_id, engine {sessionless}"):
+                self._write("INSERT OR IGNORE INTO reaps (model_id, reason, engine) VALUES (?, ?, ?)",
+                            (model_id, _expired(session_id), engine))
+            self._write(f"DELETE {sessionless}")
+            rows = self._read("SELECT reason, model_id, claimed_at FROM reaps "
+                              "WHERE claimed_at IS NULL OR claimed_at < ? ORDER BY reason, model_id", (abandoned,))
+            for reason, model_id, claimed_at in rows:
+                holders = self._live_holders(model_id)
+                if holders:   # its create is still on its way to the engine, whose 404 would not mean "gone"
+                    logger.warning("Model %s is reaped, but its create from worker(s) %s has no answer yet; "
+                                   "its reap waits", model_id, ", ".join(holders))
+                    continue
                 if claimed_at is not None:
                     logger.warning("Model %s was claimed for deletion at %s and never settled (its worker died "
                                    "or its delete is stuck); claiming it again", model_id, claimed_at)
-                self._write("UPDATE model_reaps SET claimed_at = ? WHERE model_id = ?", (stamp, model_id))
-                claimed.setdefault(session_id, []).append(model_id)
+                self._write("UPDATE reaps SET claimed_at = ? WHERE model_id = ?", (stamp, model_id))
+                claimed.setdefault(reason, []).append(model_id)
         for model_ids in claimed.values():
             self._claims.update(dict.fromkeys(model_ids, stamp))
         return list(claimed.items())
@@ -257,8 +299,23 @@ class SessionStore:
         the lease ran out another worker may have claimed the model, and that claim stands."""
         claimed_at = self._claims.pop(model_id, None)
         if claimed_at is not None:
-            self._write("UPDATE model_reaps SET claimed_at = NULL WHERE model_id = ? AND claimed_at = ?",
+            self._write("UPDATE reaps SET claimed_at = NULL WHERE model_id = ? AND claimed_at = ?",
                         (model_id, claimed_at))
+
+    def queue_orphans(self, engine: str, created_at: Dict[str, str]) -> List[str]:
+        """Queue for deletion, and return, each of `engine`'s models (id -> when the engine accepted its
+        create, read from the engine before this call) that no model row nor reap names and that is newer
+        than this store. A model's row is written before its create is forwarded, and an id is never
+        reused, so a model the engine listed had its row before the list was read: one with no row now
+        lost it, or was made around the gateway. A model whose delete ended after the list was read is
+        queued again; its second delete gets 404 and drops the reap."""
+        born = datetime.fromisoformat(self._read("SELECT created_at FROM store_birth")[0][0])
+        known = {r[0] for r in self._read("SELECT model_id FROM session_models UNION SELECT model_id FROM reaps")}
+        orphans = sorted(m for m, t in created_at.items() if m not in known and datetime.fromisoformat(t) > born)
+        for model_id in orphans:
+            self._write("INSERT OR IGNORE INTO reaps (model_id, reason, engine) VALUES (?, ?, ?)",
+                        (model_id, f"no gateway row on engine {engine}", engine))
+        return orphans
 
     # ------------------------------------------------------------------ models
 
@@ -267,11 +324,15 @@ class SessionStore:
         create-via-load, or another load racing it, finds the row the first one wrote and leaves it as
         it is. settle_model ends each request. A create the engine fails later is dropped when the
         engine reports it (a report that itself fails leaves the row to its delete or the reaper); a
-        delete of a model the engine never had gets the engine's 404 and drops the row."""
+        delete of a model the engine never had gets the engine's 404 and drops the row, unless a running
+        worker waited on a create for it when the delete was sent or still does."""
         with self._transaction():
             self._write("INSERT INTO session_models (session_id, model_id, model_seq_id, base_model, created_at, engine, confirmed) "
                         "VALUES (?, ?, ?, ?, ?, ?, 0) ON CONFLICT (session_id, model_id) DO NOTHING",
                         (session_id, model_id, model_seq_id, base_model, _now(), engine))
+            if engine_name_of(model_id) is None:
+                self._write("INSERT INTO model_engines (model_id, engine) VALUES (?, ?) "
+                            "ON CONFLICT (model_id) DO NOTHING", (model_id, engine))
             self._write("INSERT INTO model_requests (model_id, worker, pending) VALUES (?, ?, 1) "
                         "ON CONFLICT (model_id, worker) DO UPDATE SET pending = pending + 1", (model_id, _worker()))
 
@@ -289,17 +350,29 @@ class SessionStore:
             if accepted is True:
                 self._write("UPDATE session_models SET confirmed = 1 WHERE model_id = ?", (model_id,))
             elif accepted is False:
-                holders = [w for (w,) in self._read("SELECT worker FROM model_requests WHERE model_id = ?", (model_id,))]
-                for gone in [w for w in holders if not _worker_alive(w)]:
-                    self._write("DELETE FROM model_requests WHERE model_id = ? AND worker = ?", (model_id, gone))
-                    holders.remove(gone)
-                if not holders:
+                if not self._live_holders(model_id):
                     self._write("DELETE FROM session_models WHERE model_id = ? AND confirmed = 0", (model_id,))
+
+    def create_pending(self, model_id: str) -> bool:
+        """Whether a running worker still waits on a create request for `model_id`: until it has an
+        answer the engine may not have seen the id. A read only, so a delete takes no write lock; a gone
+        worker's rows count for nothing here, and are dropped where a refused create or a claim reads them."""
+        workers = self._read("SELECT worker FROM model_requests WHERE model_id = ?", (model_id,))
+        return any(_worker_alive(w) for (w,) in workers)
+
+    def _live_holders(self, model_id: str) -> List[str]:
+        """The running workers still waiting on a create request for `model_id`; a gone worker's
+        requests are dropped here, since they hold nothing."""
+        holders = [w for (w,) in self._read("SELECT worker FROM model_requests WHERE model_id = ?", (model_id,))]
+        for gone in [w for w in holders if not _worker_alive(w)]:
+            self._write("DELETE FROM model_requests WHERE model_id = ? AND worker = ?", (model_id, gone))
+            holders.remove(gone)
+        return holders
 
     def remove_model(self, model_id: str) -> Optional[str]:
         """Drop the model and pending reap rows; the session that owned it, or None."""
         rows = self._read("SELECT session_id FROM session_models WHERE model_id = ?", (model_id,))
-        self._write("DELETE FROM model_reaps WHERE model_id = ?", (model_id,))
+        self._write("DELETE FROM reaps WHERE model_id = ?", (model_id,))
         self._write("DELETE FROM model_requests WHERE model_id = ?", (model_id,))
         self._claims.pop(model_id, None)
         if not rows:
@@ -311,8 +384,35 @@ class SessionStore:
         rows = self._read("SELECT session_id FROM session_models WHERE model_id = ?", (model_id,))
         return rows[0][0] if rows else None
 
+    def engine_of_model(self, model_id: str) -> Optional[str]:
+        """The engine the model's row names, its reap's once queued, or the one recorded for its id after it
+        was dropped; None without any, or for a row from before the column."""
+        rows = self._read("SELECT engine FROM session_models WHERE model_id = ? UNION ALL "
+                          "SELECT engine FROM reaps WHERE model_id = ? UNION ALL "
+                          "SELECT engine FROM model_engines WHERE model_id = ?", (model_id, model_id, model_id))
+        return rows[0][0] if rows else None
+
     def model_ids(self) -> List[str]:
         return [r[0] for r in self._read("SELECT model_id FROM session_models")]
+
+    def unassigned_models(self) -> List[str]:
+        """Model ids recorded or queued without an engine, whose id names none either: a create-via-load id
+        an earlier release recorded before the store named engines."""
+        rows = self._read("SELECT model_id FROM session_models WHERE engine IS NULL UNION "
+                          "SELECT model_id FROM reaps WHERE engine IS NULL")
+        return sorted(r[0] for r in rows if engine_name_of(r[0]) is None)
+
+    def fill_engine(self, engine: str) -> int:
+        """Record `engine` for every `unassigned_models` id: in a one-engine deployment they live on it."""
+        ids = self.unassigned_models()
+        for model_id in ids:
+            self._write("UPDATE session_models SET engine = ? WHERE model_id = ? AND engine IS NULL", (engine, model_id))
+            self._write("UPDATE reaps SET engine = ? WHERE model_id = ? AND engine IS NULL", (engine, model_id))
+            self._write("INSERT INTO model_engines (model_id, engine) VALUES (?, ?) ON CONFLICT (model_id) DO NOTHING",
+                        (model_id, engine))
+        if ids:
+            logger.info("Recorded engine %s for %d model(s) an earlier release left without one", engine, len(ids))
+        return len(ids)
 
     # ---------------------------------------------------------------- samplers
 

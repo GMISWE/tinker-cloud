@@ -1,5 +1,5 @@
-"""/health asks the engine: its model list is the engine's, the engines the gateway knows are listed,
-and an engine that does not answer makes the gateway say so within 2 s."""
+"""/health is the gateway's own: 200 with or without engines; the model list is the UP engines',
+each engine is listed UP or DOWN, and an engine that does not answer is named within 2 s."""
 import asyncio
 import time
 
@@ -11,7 +11,7 @@ def test_health_reports_the_engines_models_and_the_registry(tmp_path):
         h = Harness(str(tmp_path))
         try:
             r = await h.sdk.get("/health")
-            assert r.status_code == 503 and r.json()["error"] == "no engine registered"
+            assert r.status_code == 200 and r.json()["engines"] == [], r.text
             async with serve_uds(h.engine, h.engine_socket):
                 await h.register()
                 h.engine.model_ids = ["model_fake_0000000000000001", "model_fake_0000000000000002"]
@@ -23,17 +23,17 @@ def test_health_reports_the_engines_models_and_the_registry(tmp_path):
                     doc = r.json()
                     assert doc["status"] == "healthy" and doc["model_ids"] == h.engine.model_ids and doc["active_training_clients"] == 2
                     assert doc["engines"] == [{"name": "fake", "state": "UP"}]
-            # the engine's socket is gone but its registration is still there
+            # the engine's socket is gone but its registration is still there: DOWN, the gateway still healthy
             t0 = time.monotonic()
             r = await h.sdk.get("/health")
-            assert r.status_code == 503 and time.monotonic() - t0 < 2.0
-            assert r.json()["error"].startswith("engine fake unreachable"), r.text
+            assert r.status_code == 200 and time.monotonic() - t0 < 2.0
+            assert r.json()["engines"] == [{"name": "fake", "state": "DOWN"}], r.text
         finally:
             await h.close()
     run(main())
 
 
-def test_an_engine_that_accepts_and_never_answers_is_503_naming_it_within_two_seconds(tmp_path):
+def test_an_engine_that_accepts_and_never_answers_is_named_within_two_seconds(tmp_path):
     async def main():
         h = Harness(str(tmp_path))
         hung = []
@@ -48,8 +48,9 @@ def test_an_engine_that_accepts_and_never_answers_is_503_naming_it_within_two_se
             t0 = time.monotonic()
             r = await h.sdk.get("/health")
             took = time.monotonic() - t0
-            assert r.status_code == 503 and took < 2.0, (r.text, took)
-            assert r.json()["error"].startswith("engine fake unreachable"), r.text
+            assert r.status_code == 200 and took < 2.0, (r.text, took)
+            [entry] = r.json()["engines"]
+            assert entry["state"] == "UP" and entry["error"].startswith("engine fake unreachable"), r.text
         finally:
             for w in hung:
                 w.close()

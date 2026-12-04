@@ -62,6 +62,7 @@ from ..models.responses import (
 from fastapi import Response
 from ..services.checkpoint_service import CHECKPOINT_TYPES
 from ..utils import generate_request_id
+from ..utils.helpers import create_via_load_id
 from ..utils import signed_urls
 
 logger = logging.getLogger(__name__)
@@ -341,7 +342,7 @@ async def _create_via_load(
     the first one's future, before or after it has run, or after its create failed; after
     the model it made was deleted, and to another load naming the model, it is refused."""
     assert request.session_id is not None and request.model_seq_id is not None  # creates() checked both
-    model_id = f"{request.session_id}:train:{request.model_seq_id}"
+    model_id = create_via_load_id(request.session_id, request.model_seq_id)
     taken: Optional[DuplicateSeqId] = None   # another load, with another body, took the id first
     try:
         first = futures_storage.filed(model_id, CREATE_VIA_LOAD_SEQ_ID, "load_weights", request.dict())
@@ -407,8 +408,8 @@ async def _create_via_load(
             training_clients=training_clients, metadata_storage=metadata_storage,
         )
 
-    request_id = task_manager.create_task(
-        request_id=request_id, operation="load_weights", model_id=model_id,
+    request_id = model_service.submit_create(
+        task_manager, request_id=request_id, operation="load_weights", model_id=model_id,
         payload=request.dict(), seq_id=CREATE_VIA_LOAD_SEQ_ID, task_func=execute,
     )
     return AsyncOperationResponse(request_id=request_id, model_id=model_id)

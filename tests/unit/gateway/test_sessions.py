@@ -112,22 +112,17 @@ def test_many_workers_open_one_new_store_file_at_once(tmp_path):
     """A cold start with N workers: every one creates and migrates the same file; none sees another's
     half-done schema (a duplicate-column error) and all end up with the columns."""
     import threading
+    from concurrent.futures import ThreadPoolExecutor
     path = tmp_path / "sessions.db"
-    errors = []
-    go = threading.Barrier(8)
+    workers = 8
+    go = threading.Barrier(workers, timeout=30)   # a pool smaller than this times out, and the assert below reports it
 
     def open_store():
-        try:
-            go.wait()
-            SessionStore(path).close()
-        except BaseException as exc:   # the failure under test: reported, not swallowed  # noqa: BLE001  (#193)
-            errors.append(exc)
-    threads = [threading.Thread(target=open_store) for _ in range(8)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert errors == []
+        go.wait()
+        SessionStore(path).close()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        opened = [pool.submit(open_store) for _ in range(workers)]
+    assert [one.exception() for one in opened] == [None] * workers
     store = SessionStore(path)
     sid = store.create_session([], {}, "t", None)
     assert store.get_session(sid) is not None

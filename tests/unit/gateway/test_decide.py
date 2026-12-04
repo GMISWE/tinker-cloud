@@ -7,7 +7,7 @@ from fastapi import FastAPI
 
 from training.config import GatewayConfig
 from training.gateway import forward
-from training.gateway.app import build_app
+from training.gateway.app import build_faces
 from training.gateway.decide import Decider, Reject, Route
 from training.gateway.registry import Registry
 from training.gateway.sessions import SamplerCache, SessionStore
@@ -20,8 +20,8 @@ HEADERS = [(b"host", b"sdk:8000"), (b"x-api-key", API_KEY.encode()), (b"content-
 
 def _decider():
     registry, store = Registry(), SessionStore(None)
-    registry.register("fake", "fake", [], "/tmp/fake.sock", 1, False)
-    return Decider({API_KEY}, "X-API-Key", registry, SamplerCache(store), store), store
+    registry.register("fake", "fake", [], "/tmp/fake.sock", 1, False, [])
+    return Decider({API_KEY}, "X-API-Key", registry, config().engines, SamplerCache(store), store), store
 
 
 def test_decide_is_synchronous_and_covers_every_shape():
@@ -51,7 +51,7 @@ def test_decide_is_synchronous_and_covers_every_shape():
 
 
 def test_the_sdk_face_is_one_fastapi_app_and_the_config_names_no_server():
-    assert isinstance(build_app(config(), Registry(), SessionStore(None)), FastAPI)
+    assert isinstance(build_faces(config(), Registry(), SessionStore(None)).sdk, FastAPI)
     assert "server" not in GatewayConfig.model_fields
 
 

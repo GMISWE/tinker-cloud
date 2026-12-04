@@ -1,4 +1,6 @@
 """Every async result is checked against its response model before it is stored."""
+import re
+
 import pytest
 
 from tinkercloud.training.models.responses import RESULT_MODELS, ResultShapeError, validate_result
@@ -58,7 +60,7 @@ def test_deferred_and_classification_shapes_pass():
     ("create_model", {"base_model": "Qwen/x"}, "model_id"),
 ])
 def test_malformed_results_fail_naming_the_field(op, result, loc):
-    with pytest.raises(ResultShapeError, match=rf"{op} result does not match \w+: .*{loc}"):
+    with pytest.raises(ResultShapeError, match=rf"{op} result does not match \w+: .*" + re.escape(loc)):
         validate_result(op, result)
 
 
@@ -68,7 +70,7 @@ def test_forward_metric_keys_need_a_known_reduction(key):
     by the suffix; a bare name fails there with an unpacking error, so it fails
     here first, naming the key."""
     for op in ("forward_backward", "forward"):
-        with pytest.raises(ResultShapeError, match=rf"metric keys \['{key}'\] lack a `:reduction` suffix"):
+        with pytest.raises(ResultShapeError, match=re.escape(f"metric keys ['{key}'] lack a `:reduction` suffix")):
             validate_result(op, {**FB, "metrics": {"loss:sum": 1.0, key: 0.0}})
     # optim_step metrics are not reduced by the SDK: bare names stay legal there
     assert validate_result("optim_step", {"metrics": {"grad_norm": 1.0}})["metrics"] == {"grad_norm": 1.0}
