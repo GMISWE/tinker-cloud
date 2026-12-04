@@ -1,0 +1,12 @@
+version: 2
+updates:
+  # GitHub Actions only (actions/checkout, actions/setup-python), in one monthly pull request, as
+  # #247 asked. The server packages .github/server-requirements.txt pins follow the pod image
+  # (scripts/pod_state.sh prints them); the CI tool pins (ruff, pyright) are not watched.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      github-actions:
+        patterns: ["*"]

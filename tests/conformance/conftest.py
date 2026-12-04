@@ -70,16 +70,16 @@ class Server:
                 cwd=str(REPO_ROOT), env=env, stdout=self.log, stderr=subprocess.STDOUT,
             )
             return
-        engine_sock, gateway_sock = tmp / "fake.sock", tmp / "gateway.sock"
+        control_sock = tmp / "control.sock"
         self.engine_log = open(self.engine_log_path, "w")
         self.engine = subprocess.Popen(
             [sys.executable, "-m", "training.engine", "--name", "fake", "--backend", "fake",
-             "--socket", str(engine_sock), "--gateway-socket", str(gateway_sock), "--heartbeat-interval", "1"],
+             "--socket-dir", str(tmp), "--control-socket", str(control_sock), "--heartbeat-interval", "1"],
             cwd=str(REPO_ROOT), env=env, stdout=self.engine_log, stderr=subprocess.STDOUT,
         )
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "training.gateway", "--host", "127.0.0.1", "--port", str(self.port),
-             "--engines-socket", str(gateway_sock), "--workers", "2"],
+             "--control-socket", str(control_sock), "--workers", "2"],
             cwd=str(REPO_ROOT), env=env, stdout=self.log, stderr=subprocess.STDOUT,
         )
 
@@ -90,7 +90,9 @@ class Server:
                 if proc is not None and proc.poll() is not None:
                     raise RuntimeError(f"{log.name} process exited early; log:\n{log.read_text()[-4000:]}")
             try:
-                if requests.get(self.base_url + "/health", timeout=2).status_code == 200:
+                r = requests.get(self.base_url + "/health", timeout=2)
+                # the gateway answers 200 with no engine registered: ready once every engine it knows is UP
+                if r.status_code == 200 and r.json()["engines"] and all(e["state"] == "UP" for e in r.json()["engines"]):
                     return
             except requests.RequestException:
                 pass

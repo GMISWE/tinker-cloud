@@ -56,7 +56,10 @@ HF_TOKEN_FILE=~/.hf_token ./scripts/deploy_tinkercloud.sh --source git --target 
 # Onto a docker GPU box
 HF_TOKEN_FILE=~/.hf_token ./scripts/deploy_tinkercloud.sh --source git --target docker
 
-# Redeploy code + restart the server on an existing pod/container
+# As a Slurm job (pyxis + enroot) on a cluster described by a cluster file
+SLURM_CLUSTER=~/my-cluster.yaml HF_TOKEN_FILE=~/.hf_token ./scripts/deploy_tinkercloud.sh --source git --target slurm
+
+# Redeploy code + restart the server on an existing pod, container or job
 ./scripts/deploy_tinkercloud.sh --source git --code-only
 ```
 
@@ -73,6 +76,7 @@ Common knobs:
 | `IMAGE` | Base image (default `nvcr.io/nvidia/nemo-rl:v0.7.0`) |
 | `TINKER_CLOUD_REF`, `RL_REF`, `TINKER_GMI_REF`, `COOKBOOK_REF` | Pinned git refs, default `main` (`*_REPO` to override URLs) |
 | `KUBECONFIG`, `NS`, `POD`, `NODE` | k8s target placement: kubeconfig path, namespace, pod name, node name |
+| `SLURM_CLUSTER` | slurm target: the cluster file (YAML). Required keys `login` (the command that hands a script to a POSIX shell on a login node, e.g. `ssh login1`), `data_dir` (must exist on the compute nodes), `squash_dir` (the image cache), `time_limit` (quoted); optional `partition`, `account`, `hf_cache_dir`, `registry_credentials` (an enroot netrc; absent, the user's own enroot config on the node). Reading it needs `python3` with PyYAML on this machine. The job takes its node whole and is named `POD`; `scripts/lib/slurm.sh` holds the details |
 | `CONTAINER`, `DATA_DIR`, `DOCKER` | docker target: container name, host data dir mounted at `/data`, docker command (`DOCKER="sg docker -c"` if your shell lacks the docker group) |
 
 k8s note: `GPUS` must fit the node's *unallocated* `nvidia.com/gpu` (idle pods
@@ -143,7 +147,8 @@ Server-wide settings (`training/config.py`):
 | `RAY_ADDRESS` / `RAY_NAMESPACE` | Ray cluster endpoint / namespace | auto (local head) / `default` |
 | `RAY_AUTH_MODE` | `token`: every Ray process must hold the deployment's token; `ENV=production` refuses to start with anything else. The deploy and rotate scripts set it | unset |
 | `RAY_AUTH_TOKEN_PATH` | The token file Ray reads in token mode (read by Ray and the deploy scripts, not by `config.py`); the deploy writes one per pod at `/data/ray_auth_token` (mode 600) | unset |
-| `METADATA_DIR` | Futures DB, sessions DB, checkpoint metadata | `/data/metadata` |
+| `METADATA_DIR` | The gateway's sessions and engines DBs; under `engines/<name>/`, each engine's futures DB and its training-run and checkpoint records (an engine of a one-engine deployment moves the ones an earlier release left at the root there) | `/data/metadata` |
+| `TINKERCLOUD_ENGINES` | The gateway's engines table, a JSON list of `{name, backend, gpus, base_models}`: names unique, GPUs disjoint, each base model on one engine, every engine of two or more naming its `base_models`. Unset: one engine of any name serving every base model | unset |
 | `TINKERCLOUD_CHECKPOINT_BASE` | Root of every model's checkpoints (`<model>/{weights,sampler_weights,external_weights}/<name>/`) and native area (`<model>/native/`) | `/data/checkpoints` |
 | `TINKERCLOUD_URL_SIGNING_KEY` | HMAC key for the signed per-file download URLs of `save_weights_external` exports; unset = random per process (URLs die with it); required when `ENV=production` | unset |
 | `TINKERCLOUD_EXTERNAL_URL_TTL_S` | Lifetime of a signed download URL, seconds | `3600` |

@@ -9,7 +9,7 @@ import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
-from .support import SOURCE, done as _done, engine as _engine, traced
+from .support import SOURCE, done as _done, engine as _engine, own_dir, traced
 
 
 def _creates(tmp):
@@ -19,7 +19,7 @@ def _creates(tmp):
 def _age_future(tmp, request_id):
     """Age the scratch SQLite row so the engine's cleanup at the allowed minimum reaches it."""
     old = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=4)).isoformat()
-    with closing(sqlite3.connect(tmp / "meta" / "futures.db")) as conn:
+    with closing(sqlite3.connect(own_dir(tmp) / "futures.db")) as conn:
         assert conn.execute("UPDATE futures SET created_at = ?, updated_at = ? WHERE request_id = ?",
                             (old, old, request_id)).rowcount == 1
         conn.commit()
@@ -47,7 +47,7 @@ def test_a_retried_create_via_load_is_the_first_requests_future(tmp_path):
 
 
 class _Gateway(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    """The gateway's engines face as the engine sees it: every call answered 200, each `model_failed`
+    """The gateway's control face as the engine sees it: every call answered 200, each `model_failed`
     (DELETE /engines/<name>/models/<id>) recorded, and the reply to the first one held while `hold` is set."""
     daemon_threads = True
 

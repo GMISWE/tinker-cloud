@@ -1,13 +1,14 @@
 """Which engine a request names, read from the id in its path, query or body."""
 import re
-from typing import Any, Optional, Tuple
-from urllib.parse import parse_qs, unquote
+from typing import Any, Iterator, Optional, Tuple
+from urllib.parse import parse_qs, quote, unquote
 
 import orjson
+import zstandard
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 from google.protobuf.message import DecodeError
 
-from ..utils.helpers import engine_name_of
+from ..utils.helpers import engine_name_of, is_create_via_load_id
 
 # the ops whose JSON body carries model_id, request_id, or a tinker:// path that starts with a model id
 # (proto bodies carry model_id in field 1)
@@ -60,6 +61,45 @@ def _named(id_: Any) -> Optional[Tuple[str, str]]:
     return (id_, name) if name else None
 
 
+def model_of_path(path: str) -> Optional[str]:
+    """The model id a tinker:// path starts with; None for another kind of path."""
+    m = _TINKER_URI.match(path)
+    return m.group(1) if m else None
+
+
+# how much of a zstd body is decompressed to read its model_id; the id is field 1, which a protobuf
+# serializer writes first, and an id is a few dozen bytes
+_ZSTD_PREFIX_BYTES = 64 << 10
+
+
+def _zstd_proto_model_id(body: bytes) -> Iterator[str]:
+    """The model_id (field 1) of a zstd-compressed proto body, read from the start of its decompressed bytes
+    only; nothing when they do not start with field 1 or do not decode (the engine answers those)."""
+    try:
+        with zstandard.ZstdDecompressor().stream_reader(body) as reader:
+            head = reader.read(_ZSTD_PREFIX_BYTES)
+    except zstandard.ZstdError:
+        return
+    if not head or head[0] != 0x0A:   # field 1, length-delimited
+        return
+    length, shift, i = 0, 0, 1
+    while i < len(head) and shift < 64:
+        b = head[i]
+        length |= (b & 0x7F) << shift
+        i += 1
+        if not b & 0x80:
+            break
+        shift += 7
+    else:
+        return
+    if i + length > len(head):
+        return
+    try:
+        yield head[i:i + length].decode()
+    except UnicodeDecodeError:
+        return
+
+
 def json_doc(content_type: bytes, content_encoding: bytes, body: bytes) -> Optional[dict]:
     """The body as a JSON object, or None when it is not one the gateway opens: a proto or
     compressed body, or one the engine will reject with 422."""
@@ -72,32 +112,74 @@ def json_doc(content_type: bytes, content_encoding: bytes, body: bytes) -> Optio
     return doc if isinstance(doc, dict) else None
 
 
-def named_engine(path: str, query: bytes, content_type: bytes, content_encoding: bytes,
-                 body: Optional[bytes], doc: Optional[dict] = None) -> Optional[Tuple[str, str]]:
-    """(id, engine name) for the id the request carries, or None when it names no engine
-    (sessions, create_model, health, ids in another shape). `doc` is the body already parsed
-    by `json_doc`, so a request is opened once."""
+def _carried(path: str, query: bytes, content_type: bytes, content_encoding: bytes,
+             body: Optional[bytes], doc: Optional[dict]) -> Iterator[str]:
+    """The ids a request carries, in the order they are read: path (already `canonical_path`'s, decoded), query,
+    proto field 1, JSON fields."""
     m = PATH_ID.match(path)
     if m:
-        return _named(unquote(m.group(1)))
+        yield m.group(1)
+        return
     if path == "/api/v1/get_tokenizer":
-        ids = parse_qs(query.decode()).get("model_id")
-        return _named(ids[0]) if ids else None
-    if body is None or path not in BODY_ID_OPS or content_encoding:
-        return None   # a compressed body is not opened here; the engine decompresses it
+        yield from parse_qs(query.decode()).get("model_id", [])[:1]
+        return
+    if body is None or path not in BODY_ID_OPS:
+        return
+    if content_encoding:
+        if content_encoding == b"zstd" and content_type.startswith(PROTO_CONTENT_TYPE):
+            yield from _zstd_proto_model_id(body)
+        return   # another encoding is not opened here; the engine decodes it or refuses it
     if content_type.startswith(PROTO_CONTENT_TYPE):
         route = _ModelRoute()
         try:
             route.ParseFromString(body)
         except DecodeError:
-            return None   # the engine rejects it with 422
-        return _named(route.model_id)
+            return   # the engine rejects it with 422
+        yield route.model_id
+        return
     if doc is None:   # no parsed body handed in (a direct caller); from decide, None means json_doc refused it and refuses again
         doc = json_doc(content_type, content_encoding, body)
         if doc is None:
-            return None
+            return
     for field in ID_FIELDS:
-        named = _named(doc.get(field))
+        value = doc.get(field)
+        if isinstance(value, str):
+            yield value
+
+
+def canonical_path(raw_path: str) -> str:
+    """The path the engine routes on: percent-decoded (Starlette matches the decoded path, so `training%5Fruns`
+    is `training_runs` to it) and without trailing slashes (it redirects `/x/` to `/x`). Every decision here
+    matches a path exactly, so one taken on another spelling would send a request where its path does not."""
+    return unquote(raw_path).rstrip("/") or "/"
+
+
+def wire_path(path: str) -> str:
+    """`canonical_path`'s result encoded for the request line: a decoded `?`, `#` or `%` stays in the path, and
+    the engine decodes it back to `path`."""
+    return quote(path, safe="/:@!$&'()*+,;=~")
+
+
+def routed_id(path: str, query: bytes, content_type: bytes, content_encoding: bytes,
+              body: Optional[bytes], doc: Optional[dict] = None) -> Optional[Tuple[str, Optional[str]]]:
+    """The first id the request carries that decides its engine, in `_carried`'s order: (id, engine name) for
+    an id that names its engine, (model id, None) for a create-via-load model id (`{session}:train:{seq}`,
+    whose engine is the gateway's record), None for neither. A tinker:// path stands for the model it starts
+    with. `doc` is the body already parsed by `json_doc`, so a request is opened once."""
+    for id_ in _carried(path, query, content_type, content_encoding, body, doc):
+        named = _named(id_)
         if named:
             return named
+        m = _TINKER_URI.match(id_)
+        model_id = m.group(1) if m else id_
+        if is_create_via_load_id(model_id):
+            return model_id, None
     return None
+
+
+def named_engine(path: str, query: bytes, content_type: bytes, content_encoding: bytes,
+                 body: Optional[bytes], doc: Optional[dict] = None) -> Optional[Tuple[str, str]]:
+    """(id, engine name) when the id that decides the request's engine (`routed_id`) names it; None otherwise
+    (sessions, create_model, health, a create-via-load id, ids in another shape)."""
+    found = routed_id(path, query, content_type, content_encoding, body, doc)
+    return (found[0], found[1]) if found is not None and found[1] is not None else None

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Run pytest suites on a cluster pod against the LOCAL working tree, without touching
+# Run pytest suites on a cluster pod against the LOCAL working tree (or, with BEFORE, its tests against
+# the code at a commit), without touching
 # the deployed /app. The default is the CPU-only suites (tests/unit, and
 # tests/conformance on the fake backend); tests/gpu args run the GPU suites.
 #
 #   scripts/pod_pytest.sh [pod] [pytest args...]
 #   scripts/pod_pytest.sh tinkercloud-nemorl tests/conformance tests/unit/core -q
 #
-# The tree is tarred (training/ tests/ gates/ pyproject.toml, and every script (.sh, .py) a test names by its scripts/ path), pushed with
+# The tree (run_tree builds it) is tarred (training/ tests/ gates/ pyproject.toml, and every script (.sh, .py) a test names by its scripts/ path), pushed with
 # sha256 verified on both sides, unpacked under /tmp/pytest-<user>-<run>/app (one directory
 # per run, removed after it, so two runs on one pod never share a tree) and
 # aliased as the `tinkercloud` package the tests import. Default args run
@@ -23,11 +24,17 @@
 # timeout's 124): a skipped file is a run that did not happen. A -q run is not checked (pytest prints no
 # count), and its log verdict says so; the default suites run with -q.
 #
+# BEFORE=<commit> runs the tests as they are now against the code as it was at that commit (every pushed
+# file outside tests/: scripts/lib/run_tree.sh), to show a new test fails before the change it guards; the
+# local tree is not touched.
+#
 # Every run appends `date pod args | verdict` to ~/.cache/tinkercloud/pod_pytest.log,
 # also one that stops before pytest (tunnel down, push failed, Ray head up).
 set -euo pipefail
 # shellcheck source=scripts/lib/cluster.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/cluster.sh"   # KUBECONFIG, NS, kx, require_tunnel, refuse_if_gpus_busy, EX_TIMEOUT, ray_head, SERVER_STOP
+# shellcheck source=scripts/lib/run_tree.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/run_tree.sh"   # run_tree
 POD="${1:-tinkercloud-nemorl}"; shift || true
 if [ $# -eq 0 ]; then
   set -- tests/unit tests/conformance -q -p no:cacheprovider
@@ -43,7 +50,7 @@ esac
 KX_TIMEOUT="${KX_TIMEOUT:-$([ "$GPU_RUN" = 1 ] && echo 1800 || echo 600)}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LOG="$HOME/.cache/tinkercloud/pod_pytest.log"; mkdir -p "$(dirname "$LOG")"
-LOGGED=0; ARGS="$*"   # the trap may run inside a function, where $* is that function's
+LOGGED=0; ARGS="${BEFORE:+BEFORE=$BEFORE }$*"   # the trap may run inside a function, where $* is that function's
 TMP="$(mktemp -d)"
 REMOTE="/tmp/pytest-${USER:-u}-${TMP##*.}"   # mktemp's random suffix names this run
 PUSHED=0
@@ -85,8 +92,9 @@ fi
 # so the test runs this tree's copy
 mapfile -t TEST_SCRIPTS < <(grep -rhoE --include='*.py' 'scripts/[A-Za-z0-9_./-]+[.](sh|py)' "$ROOT/tests" | sort -u \
   | while read -r f; do [ -f "$ROOT/$f" ] && echo "$f"; done)
-tar -C "$ROOT" -czf "$TMP/code.tgz" --exclude='__pycache__' --exclude='*.pyc' --exclude='.pytest_cache' \
-    training tests gates pyproject.toml "${TEST_SCRIPTS[@]}"
+TREE_PATHS=$(run_tree "$ROOT" "$TMP/tree" "${BEFORE:-}" training tests gates pyproject.toml "${TEST_SCRIPTS[@]}")
+mapfile -t TREE_PATHS <<< "$TREE_PATHS"
+tar -C "$TMP/tree" -czf "$TMP/code.tgz" "${TREE_PATHS[@]}"
 SHA="$(sha256sum "$TMP/code.tgz" | cut -d' ' -f1)"
 PUSHED=1
 for try in 1 2 3; do
@@ -131,5 +139,5 @@ if [ -n "$SKIPS" ]; then
 elif grep -qE '[0-9]+ skipped' <<< "$VERDICT"; then
   echo "==> tests were skipped on $POD; add -rs to name the reasons" >&2
 fi
-printf '%s %s %s | %s\n' "$(date -u +%FT%TZ)" "$POD" "$*" "${VERDICT:-no pytest summary (rc $RC)}" >> "$LOG"; LOGGED=1
+printf '%s %s %s | %s\n' "$(date -u +%FT%TZ)" "$POD" "$ARGS" "${VERDICT:-no pytest summary (rc $RC)}" >> "$LOG"; LOGGED=1
 exit $RC
