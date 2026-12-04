@@ -236,12 +236,6 @@ class VerlBackend(TrainingBackend[VerlHandle]):
             )
             dp_size = _dp_size(num_gpus, cfg["engine"]["ulysses_sequence_parallel_size"])   # before any actor exists
 
-            # Interchange adapters attach at model build (verl's PEFT path wraps
-            # the module before FSDP), and nothing is loaded at create any more
-            # (D9): a foreign adapter resumes only through load_checkpoint's
-            # native path. verl is UNGATED; see specs/025.
-            adapter_dir = None
-
             trainer_config = await asyncio.to_thread(_compose_actor_rollout_config, cfg)
             worker_group = await asyncio.to_thread(self._boot, trainer_config, model_id, num_gpus)
             handle = VerlHandle(
@@ -259,8 +253,8 @@ class VerlBackend(TrainingBackend[VerlHandle]):
                 lora_rank=int(cfg["model"]["lora_rank"] or 0),
             )
             logger.info(
-                "[%s] verl model %s created (dp=%d, adapter=%s)",
-                request_id, model_id, handle.dp_size, adapter_dir,
+                "[%s] verl model %s created (dp=%d)",
+                request_id, model_id, handle.dp_size,
             )
             return handle
         except BackendError:
@@ -436,14 +430,16 @@ class VerlBackend(TrainingBackend[VerlHandle]):
             await self._quiesce_samplers(handle)
             local_path = str(root)
             if find_hf_adapter(local_path):
-                # PeftModel.from_pretrained wraps pre-FSDP: only create_model
-                # can attach an interchange adapter.
+                # PeftModel.from_pretrained wraps the module before FSDP, so a
+                # PEFT adapter cannot be attached to a running verl model.
                 raise BackendError(
-                    "verl imports an interchange adapter at create_model "
-                    "(lora_adapter_path), not via load_checkpoint",
+                    "verl cannot load an interchange (PEFT) adapter; it loads only "
+                    "checkpoints that verl saved",
                     backend="verl", operation="load_checkpoint",
                 )
             await asyncio.to_thread(handle.worker_group.load_checkpoint, local_path)
+        except BackendError:
+            raise
         except Exception as e:
             raise BackendError(str(e), backend="verl", operation="load_checkpoint", original_error=e) from e
 
@@ -966,10 +962,6 @@ def actor_rollout_overrides(cfg: Dict[str, Any]) -> List[str]:
         f"actor_rollout_ref.model.lora_rank={model['lora_rank']}",
         f"actor_rollout_ref.model.lora_alpha={model['lora_alpha']}",
         f"actor_rollout_ref.model.target_modules={tm_override}",
-        *(
-            [f"actor_rollout_ref.model.lora_adapter_path={model['lora_adapter_path']}"]
-            if model.get("lora_adapter_path") else []
-        ),
         f"actor_rollout_ref.actor.strategy={engine['strategy']}",
         f"actor_rollout_ref.actor.ulysses_sequence_parallel_size={engine['ulysses_sequence_parallel_size']}",
         f"actor_rollout_ref.actor.use_dynamic_bsz={engine['use_dynamic_bsz']}",
