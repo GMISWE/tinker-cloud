@@ -21,7 +21,7 @@ TABLE = [{"name": "a", "backend": "fake", "base_models": ["fake/a"]},
 def _env(tmp: Path, **extra: str) -> dict:
     return {**os.environ, "PYTHONPATH": str(REPO), "METADATA_DIR": str(tmp / "meta"),
             "TINKERCLOUD_CHECKPOINT_BASE": str(tmp / "ckpt"), "TINKER_API_KEY": KEY, "SESSION_TIMEOUT_S": "-1",
-            "RAY_DISABLE_AUTO_INIT": "1", "NUM_GPUS": "1", "TINKERCLOUD_ENGINES": json.dumps(TABLE),
+            "RAY_DISABLE_AUTO_INIT": "1", "TINKERCLOUD_ENGINES": json.dumps(TABLE),
             "FAKE_BACKEND_GATE": str(tmp / "gate"), **extra}
 
 

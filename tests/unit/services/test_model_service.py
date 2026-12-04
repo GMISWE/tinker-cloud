@@ -2,7 +2,6 @@
 and a delete that arrives while the create runs is refused, not answered as an unknown model."""
 import asyncio
 import sqlite3
-import subprocess
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -75,22 +74,9 @@ def _backend_serving(endpoints):
 
 
 @pytest.fixture
-def make_service(tmp_path, monkeypatch):
+def make_service(tmp_path):
     store = SimpleNamespace(native_root=lambda _model_id: tmp_path / "native")
     return lambda backend=None: ModelService(backend=backend or FakeBackend(), store=store, sample_futures=None)
-
-
-@pytest.fixture
-def no_gpu_source(monkeypatch):
-    """A machine detect_num_gpus() has nothing to read on: no env var, no Ray cluster, no nvidia-smi."""
-    monkeypatch.delenv("NUM_GPUS", raising=False)
-    monkeypatch.delenv("SLIME_NUM_GPUS", raising=False)
-    import ray
-    monkeypatch.setattr(ray, "is_initialized", lambda: False)
-
-    def no_binary(*args, **kwargs):
-        raise FileNotFoundError("nvidia-smi")
-    monkeypatch.setattr(subprocess, "run", no_binary)
 
 
 class _Recording(FakeBackend):
@@ -103,6 +89,7 @@ class _Recording(FakeBackend):
 
 
 def test_a_backend_that_needs_no_gpus_is_created_on_a_machine_with_none(make_service, tmp_path, no_gpu_source):
+    """Catches a create that still asks detect_num_gpus() for a backend with needs_gpus False."""
     backend = _Recording()
     service, clients, runs = make_service(backend), {}, {}
     asyncio.run(_create(service, MetadataStorage(tmp_path / "meta"), clients, runs))
@@ -110,6 +97,7 @@ def test_a_backend_that_needs_no_gpus_is_created_on_a_machine_with_none(make_ser
 
 
 def test_a_backend_that_needs_gpus_is_still_refused_on_a_machine_with_none(make_service, tmp_path, no_gpu_source):
+    """Catches a create that skips detection for every backend: a GPU backend would be built with num_gpus=0."""
     class NeedsGpus(_Recording):
         needs_gpus = True
 
