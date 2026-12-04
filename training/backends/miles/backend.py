@@ -11,8 +11,9 @@ import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import ray
 from ray.exceptions import RayError
@@ -125,38 +126,58 @@ def _engine_context_length(hf_path: str) -> Optional[int]:
 
 async def _tear_down_group(controller: Any, train_group: Any, rollout_manager: Any,
                            placement_group: Optional[Dict[str, Any]]) -> List[str]:
-    """Stop and kill the multi-LoRA controller (if any), then free the group's workers; return what
-    was freed. A failed remote stop is logged. Any other error, or a cancellation, propagates after
-    everything is freed: a delete that leaves the GPUs held blocks the next create."""
-    freed: List[str] = []
+    """Stop the multi-LoRA controller (if any), then release the group (_release_group); return what
+    was released. A failed remote stop is logged. Any other stop error, or a cancellation, propagates
+    after every release was tried, with a release error logged and attached as a note: a delete that
+    leaves the GPUs held blocks the next create."""
     try:
         if controller is not None:
             try:
                 await controller.stop.remote()
             except RayError:
                 logger.warning("Multi-LoRA controller stop failed; killing", exc_info=True)
-    finally:
-        if controller is not None:
-            ray.kill(controller, no_restart=True)
-            freed.append("multi_lora_controller")
-        freed += _free_workers(train_group, rollout_manager, placement_group)
-    return freed
+    except BaseException as e:
+        try:
+            _release_group(controller, train_group, rollout_manager, placement_group)
+        except Exception as release_error:
+            logger.error("release after an interrupted or failed controller stop failed", exc_info=True)
+            e.add_note(f"the release after this error also failed: {release_error!r}")
+        raise
+    return _release_group(controller, train_group, rollout_manager, placement_group)
 
 
-def _free_workers(train_group: Any, rollout_manager: Any,
-                  placement_group: Optional[Dict[str, Any]]) -> List[str]:
-    """Kill the train actors and the rollout manager and remove the placement groups."""
-    freed: List[str] = []
-    for actor in train_group._actor_handles:
-        ray.kill(actor, no_restart=True)
-        freed.append("actor")
+def _release_group(controller: Any, train_group: Any, rollout_manager: Any,
+                   placement_group: Optional[Dict[str, Any]]) -> List[str]:
+    """Kill the controller, the train actors and the rollout manager, then remove the placement groups
+    (their removal also reaps actors placed in them); a None part is skipped. Every release is tried; a
+    failed one, Ray refusing included, is logged, and the first is raised after the last release with each
+    later one attached as a note. Returns the labels released."""
+    kill = partial(ray.kill, no_restart=True)
+    steps: List[Tuple[str, Callable[[Any], None], Any]] = []
+    if controller is not None:
+        steps.append(("controller", kill, controller))
+    if train_group is not None:
+        steps += [("train actor", kill, actor) for actor in train_group._actor_handles]
     if rollout_manager is not None:
-        ray.kill(rollout_manager, no_restart=True)
-        freed.append("rollout_manager")
-    for pg in _distinct_placement_groups(placement_group):
-        ray.util.remove_placement_group(pg)
-        freed.append("placement_group")
-    return freed
+        steps.append(("rollout manager", kill, rollout_manager))
+    steps += [("placement group", ray.util.remove_placement_group, pg)
+              for pg in _distinct_placement_groups(placement_group)]
+    released: List[str] = []
+    error: Optional[Exception] = None
+    for label, release, resource in steps:
+        try:
+            release(resource)
+        except Exception as e:
+            logger.error("teardown: %s %r not released", label, resource, exc_info=True)
+            if error is None:
+                error = e
+            else:
+                error.add_note(f"releasing {label} {resource!r} also failed: {e!r}")
+        else:
+            released.append(label)
+    if error is not None:
+        raise error
+    return released
 
 
 def _distinct_placement_groups(pgs: Optional[Dict[str, Any]]) -> List[Any]:
@@ -722,40 +743,28 @@ class MilesBackend(TrainingBackend[MilesHandle]):
             logger.info("[%s] Miles model %s created successfully", request_id, model_id)
             return handle
 
-        except BackendError:
-            await asyncio.to_thread(self._teardown_partial, _cleanup)
-            raise
-        except Exception as e:
-            await asyncio.to_thread(self._teardown_partial, _cleanup)
-            raise BackendError(
-                str(e), backend="miles", operation="create_model", original_error=e,
-            ) from e
+        except BaseException as e:
+            # No handle reaches the service, so nothing else can release what this create booted. The
+            # create's error stays the one raised; a teardown error is logged and attached as a note.
+            error = e if isinstance(e, BackendError) or not isinstance(e, Exception) else BackendError(
+                str(e), backend="miles", operation="create_model", original_error=e)
+            try:
+                await asyncio.to_thread(self._teardown_partial, _cleanup)
+            except Exception as teardown_error:
+                logger.error("[%s] create_model failure teardown failed", request_id, exc_info=True)
+                error.add_note(f"the teardown after this failed create also failed: {teardown_error!r}")
+            if error is e:
+                raise
+            raise error from e
 
     @staticmethod
     def _teardown_partial(cleanup: Dict[str, Any]) -> None:
-        """Best-effort release of partially-booted resources (create_model
-        failure path). PG removal also reaps actors placed in them."""
-        train_group = cleanup.get("train_group")
-        if train_group is not None:
-            for actor in getattr(train_group, "_actor_handles", None) or []:
-                try:
-                    ray.kill(actor, no_restart=True)
-                except Exception:  # noqa: BLE001  (#189)
-                    logger.warning("teardown: train actor %r not killed", actor, exc_info=True)
-        for key in ("rollout_manager", "controller"):
-            actor = cleanup.get(key)
-            if actor is not None:
-                try:
-                    ray.kill(actor, no_restart=True)
-                except Exception:  # noqa: BLE001  (#189)
-                    logger.warning("teardown: %s not killed", key, exc_info=True)
-        for pg_obj in _distinct_placement_groups(cleanup.get("pgs")):   # absent: create failed before the pgs
-            try:
-                ray.util.remove_placement_group(pg_obj)
-            except Exception:  # noqa: BLE001  (#189)
-                logger.warning("teardown: placement group %r not removed", pg_obj, exc_info=True)
+        """Release what a failed create_model had booted (_release_group): an absent key is a part the
+        create never reached."""
+        released = _release_group(cleanup.get("controller"), cleanup.get("train_group"),
+                                  cleanup.get("rollout_manager"), cleanup.get("pgs"))
         if cleanup:
-            logger.info("create_model failure teardown: released %s", sorted(cleanup))
+            logger.info("create_model failure teardown: released %s", released)
 
     # ---- Pool queue: the pool's serializer and the co-batch window ----
 
