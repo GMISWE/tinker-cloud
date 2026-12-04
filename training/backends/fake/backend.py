@@ -189,7 +189,10 @@ class FakeBackend(TrainingBackend[FakeHandle]):
         """Runs a pass the scheduler hands over. Its admission joins nothing, so a run holds one request."""
         if key.kind == "forward":
             return [self._forward(handle, p.data, key.loss_fn, p.loss_fn_config) for p in payloads]
-        return [self._forward_backward(handle, p.data, key.loss_fn, p.loss_fn_config) for p in payloads]
+        elif key.kind == "forward_backward":
+            return [await self._forward_backward(handle, p.data, key.loss_fn, p.loss_fn_config) for p in payloads]
+        else:
+            raise BackendError(f"no pass of kind {key.kind!r}", backend="fake", operation="schedule")
 
     # --- training --------------------------------------------------------
     def _outputs(self, data: List[Datum]):
@@ -220,8 +223,8 @@ class FakeBackend(TrainingBackend[FakeHandle]):
         return await handle.scheduler.submit_pass(
             pass_key(handle.model_id, "forward_backward", loss_fn, loss_fn_config), _PassInput(data, loss_fn_config))
 
-    def _forward_backward(self, handle: FakeHandle, data: List[Datum], loss_fn: str,
-                          loss_fn_config: Optional[Dict[str, float]]) -> Dict[str, Any]:
+    async def _forward_backward(self, handle: FakeHandle, data: List[Datum], loss_fn: str,
+                                loss_fn_config: Optional[Dict[str, float]]) -> Dict[str, Any]:
         h = self._handle(handle, "forward_backward")
         if self._gate:
             while (Path(self._gate) / f"{h.model_id}.fb.hold").exists():

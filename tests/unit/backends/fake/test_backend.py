@@ -6,6 +6,7 @@ import json
 import pytest
 
 from tinkercloud.training.backends.base import BackendError
+from tinkercloud.training.backends.common.scheduler import pass_key
 from tinkercloud.training.backends.fake.backend import FakeBackend, logprobs_for, topk_for
 from tinkercloud.training.models.requests import AdamParams
 from tinkercloud.training.models.responses import validate_result
@@ -87,4 +88,50 @@ def test_a_deleted_model_refuses_what_waited_behind_the_delete_and_what_comes_af
             await behind
         with pytest.raises(BackendError, match="is closed: model deleted"):
             await b.forward_backward(h, [ce_datum([1, 2])], "cross_entropy")
+    asyncio.run(main())
+
+
+def test_a_second_delete_of_a_model_is_refused():
+    """Without the delete closing the scheduler, a second delete did nothing and reported success."""
+    async def main():
+        b = FakeBackend()
+        h = await b.create_model("m", "r", "fake/tiny", 0, optimizer="adamw")
+        await b.delete_model(h)
+        with pytest.raises(BackendError, match="is closed: model deleted"):
+            await b.delete_model(h)
+    asyncio.run(main())
+
+
+def test_server_shutdown_refuses_what_waits_behind_a_running_save(tmp_path):
+    """Without close() closing each model's scheduler, a pass queued at shutdown runs after it."""
+    slow = tmp_path / "slow-c1"   # the fake writes a "slow-" save after save_delay_s
+    slow.mkdir()
+
+    async def main():
+        b = FakeBackend({"save_delay_s": 0.2})
+        h = await b.create_model("m", "r", "fake/tiny", 0, optimizer="adamw")
+        save = asyncio.ensure_future(b.save_checkpoint(h, slow, step=1))
+        await asyncio.sleep(0)
+        while h.scheduler.queued():   # the worker has taken the save
+            await asyncio.sleep(0.005)
+        behind = asyncio.ensure_future(b.forward_backward(h, [ce_datum([1, 2])], "cross_entropy"))
+        while h.scheduler.queued() != 1:   # the pass waits behind the running save
+            await asyncio.sleep(0.005)
+        await b.close()
+        await save
+        with pytest.raises(BackendError, match="is closed: server shutdown"):
+            await behind
+    asyncio.run(main())
+
+
+def test_a_pass_of_an_unknown_kind_is_refused():
+    """Without the raising branch, a pass of any kind but forward ran as forward_backward."""
+    from tinkercloud.training.backends.fake.backend import _PassInput   # here: main's fake has none
+
+    async def main():
+        b = FakeBackend()
+        h = await b.create_model("m", "r", "fake/tiny", 0, optimizer="adamw")
+        with pytest.raises(BackendError, match="no pass of kind 'sample'"):
+            await h.scheduler.submit_pass(pass_key("m", "sample", "cross_entropy", None),
+                                          _PassInput([ce_datum([1, 2])], None))
     asyncio.run(main())
