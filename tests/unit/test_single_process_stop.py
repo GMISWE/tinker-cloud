@@ -17,7 +17,7 @@ def test_sigterm_unregisters_the_engine_before_the_gateway_stops(tmp_path):
     port = _free_port()
     env = {**os.environ, "PYTHONPATH": str(REPO), "METADATA_DIR": str(tmp_path / "meta"),
            "TINKERCLOUD_CHECKPOINT_BASE": str(tmp_path / "ckpt"), "TINKER_API_KEY": "k", "SESSION_TIMEOUT_S": "-1",
-           "RAY_DISABLE_AUTO_INIT": "1", "NUM_GPUS": "1"}
+           "RAY_DISABLE_AUTO_INIT": "1"}
     log = tmp_path / "server.log"
     proc = subprocess.Popen([sys.executable, "-m", "training", "--backend", "fake", "--host", "127.0.0.1",
                              "--port", str(port)], cwd=str(REPO), env=env, stdout=open(log, "w"),
