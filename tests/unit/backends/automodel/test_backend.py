@@ -5,6 +5,7 @@ seam: what a save writes, what a load refuses before it
 touches a rank, and the publish after a load."""
 import asyncio
 import json
+import re
 
 import httpx
 import pytest
@@ -716,7 +717,7 @@ def test_checkpoint_load_refuses_a_root_without_adapter_or_for_another_lora(tmp_
         backend, ranks, handle = wired(tmp_path)
         empty = tmp_path / "weights" / "empty"
         empty.mkdir(parents=True)
-        with pytest.raises(BackendError, match="holds no hf_adapter/adapter_model.safetensors"):
+        with pytest.raises(BackendError, match=re.escape("holds no hf_adapter/adapter_model.safetensors")):
             await backend.load_checkpoint(handle, empty)
         cases = (({**ADAPTER_CONFIG, "r": 4}, r"r: 4 vs 8"),
                  ({**ADAPTER_CONFIG, "lora_alpha": 32}, r"lora_alpha: 32 vs 16"),
@@ -729,7 +730,7 @@ def test_checkpoint_load_refuses_a_root_without_adapter_or_for_another_lora(tmp_
                  ({**ADAPTER_CONFIG, "lora_alpha": None}, r"lora_alpha: None vs 16"),
                  ({**ADAPTER_CONFIG, "target_modules": None}, r"target_modules: None vs"),
                  ({**ADAPTER_CONFIG, "target_modules": "q_proj"}, r"target_modules: 'q_proj' vs"),
-                 ([1, 2], r"adapter_config.json is not a JSON object"))
+                 ([1, 2], r"adapter_config\.json is not a JSON object"))
         for i, (config, field) in enumerate(cases):
             root = write_root(tmp_path / "weights" / f"other{i}", config)
             with pytest.raises(BackendError, match=f"another LoRA \\({field}"):

@@ -12,7 +12,8 @@ from ..core.tensor_values import is_array, list_or_array
 
 # loss_fn_config values: numbers, or text on the keys core.loss_registry declares
 # as text (the SDK's loss_fn_config_v2 carries both).
-LossFnConfig = Dict[str, Union[float, str]]
+# Preserve booleans so the registry can reject them instead of seeing 0.0/1.0.
+LossFnConfig = Dict[str, Union[float, str, bool]]
 
 
 class LoraConfig(BaseModel):
@@ -203,14 +204,16 @@ class SamplingParams(BaseModel):
     seed: Optional[int] = Field(default=None, description="Random seed for reproducible generation")
 
     @model_validator(mode="before")
-    def convert_integer_stop_to_token_ids(cls, values):
+    def normalize_stop(cls, values):
         """
-        If integers were passed to 'stop', move them to 'stop_token_ids'.
-        This handles the common case where clients pass token IDs to the stop field.
+        A single string in 'stop' becomes one stop sequence, as the SDK's SamplingParams.stop allows.
+        Integers in 'stop' move to 'stop_token_ids': clients pass token IDs in the stop field.
         """
         if not isinstance(values, dict):
             return values
         stop = values.get("stop")
+        if isinstance(stop, str):
+            values["stop"] = stop = [stop]
         if stop is not None and stop and isinstance(stop[0], int):
             # Move integers from stop to stop_token_ids
             existing_stop_token_ids = values.get("stop_token_ids", [])
@@ -571,7 +574,7 @@ LOCAL_OWNER = "urn:tinkercloud:owner:local"
 DEFAULT_PROJECT = "default"
 
 
-# The largest page the offset-paged list routes (training runs, checkpoints) return: the
+# The largest page the offset-paged list routes (training runs, checkpoints, sessions) return: the
 # SDK CLI's `checkpoint list` asks for pages of 1000 (tinker cli/commands/checkpoint.py).
 MAX_PAGE_LIMIT = 1000
 

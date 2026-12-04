@@ -4,6 +4,7 @@ op uses to take the engine; the op waits for admitted samples before sleeping; a
 import asyncio
 import importlib.util
 import logging
+import re
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -14,6 +15,7 @@ from tinkercloud.training.backends.nemo_rl import backend as nb
 from tinkercloud.training.models.requests import AdamParams
 from tinkercloud.training.backends.nemo_rl.backend import NemoRLHandle
 from tests.datums import ce_datum, make_synthetic_batch
+from tests.fakes.nemo_rl_cluster import Cluster, stub_builder
 
 HAS_NEMO_RL = importlib.util.find_spec("nemo_rl") is not None
 
@@ -77,7 +79,7 @@ def test_create_model_detects_a_vlm_from_config_json(monkeypatch):
     image_utils.ImagePreprocessor = lambda hf_path: SimpleNamespace(hf_path=hf_path)
     monkeypatch.setitem(sys.modules, image_utils.__name__, image_utils)
     backend = nb.NemoRLBackend()
-    backend._builder = SimpleNamespace(build_args=lambda **_: ({}, "fake/tiny"))
+    backend._builder = stub_builder()
 
     async def run():
         handle = await backend.create_model("m", "r", "fake/tiny", 1, optimizer="adamw")
@@ -99,12 +101,8 @@ def test_delete_model_warns_and_releases_the_cluster_when_generation_reports_fai
         def shutdown(self):
             return False
 
-    class Cluster:
-        def shutdown(self):
-            calls.append("cluster")
-
     handle = NemoRLHandle(model_id="m", backend_type="nemo_rl", policy=Policy(),
-                          policy_generation=Generation(), cluster=Cluster())
+                          policy_generation=Generation(), cluster=Cluster("cluster", calls))
     backend = nb.NemoRLBackend()
 
     async def run():
@@ -131,12 +129,8 @@ def test_delete_model_raises_when_generation_shutdown_raises():
         def shutdown(self):
             raise RuntimeError("worker died")
 
-    class Cluster:
-        def shutdown(self):
-            calls.append("cluster")
-
     handle = NemoRLHandle(model_id="m", backend_type="nemo_rl", policy=Policy(),
-                          policy_generation=Generation(), cluster=Cluster())
+                          policy_generation=Generation(), cluster=Cluster("cluster", calls))
     backend = nb.NemoRLBackend()
 
     async def run():
@@ -496,5 +490,5 @@ def test_learning_rate_rpc_failure_is_a_backend_error():
     class _Policy:
         worker_group = _WorkerGroup()
 
-    with pytest.raises(BackendError, match="could not set learning rate 0.5"):
+    with pytest.raises(BackendError, match=re.escape("could not set learning rate 0.5")):
         _set_learning_rate(_Policy(), 0.5)

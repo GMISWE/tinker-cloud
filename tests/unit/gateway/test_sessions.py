@@ -37,6 +37,26 @@ def test_session_lifecycle_is_the_gateways(tmp_path):
     run(main())
 
 
+def test_a_session_page_outside_the_bounds_is_422(tmp_path):
+    """SQLite reads a negative LIMIT or OFFSET as none, so -1 listed every session; past 2**63 it was a 500."""
+    async def main():
+        h = Harness(str(tmp_path))
+        try:
+            async with serve_uds(h.engine, h.engine_socket):
+                await h.register()
+                sids = [await h.create_session() for _ in range(3)]
+                for query in ("limit=-1", "limit=0", "limit=1001", f"limit={2**63}", "offset=-1", f"offset={2**63}"):
+                    r = await h.get(f"/api/v1/sessions?{query}")
+                    assert r.status_code == 422, (query, r.status_code, r.text)
+                r = await h.get("/api/v1/sessions?limit=1&offset=1")
+                assert r.status_code == 200 and len(r.json()["sessions"]) == 1 and r.json()["sessions"][0] in sids
+                r = await h.get(f"/api/v1/sessions?offset={2**63 - 1}")
+                assert r.status_code == 200 and r.json()["sessions"] == []
+        finally:
+            await h.close()
+    run(main())
+
+
 def test_samplers_are_minted_joined_and_read_at_the_gateway(tmp_path):
     async def main():
         h = Harness(str(tmp_path))
@@ -92,22 +112,17 @@ def test_many_workers_open_one_new_store_file_at_once(tmp_path):
     """A cold start with N workers: every one creates and migrates the same file; none sees another's
     half-done schema (a duplicate-column error) and all end up with the columns."""
     import threading
+    from concurrent.futures import ThreadPoolExecutor
     path = tmp_path / "sessions.db"
-    errors = []
-    go = threading.Barrier(8)
+    workers = 8
+    go = threading.Barrier(workers, timeout=30)   # a pool smaller than this times out, and the assert below reports it
 
     def open_store():
-        try:
-            go.wait()
-            SessionStore(path).close()
-        except BaseException as exc:   # the failure under test: reported, not swallowed  # noqa: BLE001  (#193)
-            errors.append(exc)
-    threads = [threading.Thread(target=open_store) for _ in range(8)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert errors == []
+        go.wait()
+        SessionStore(path).close()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        opened = [pool.submit(open_store) for _ in range(workers)]
+    assert [one.exception() for one in opened] == [None] * workers
     store = SessionStore(path)
     sid = store.create_session([], {}, "t", None)
     assert store.get_session(sid) is not None

@@ -16,7 +16,8 @@ KEY = "k"
 def _env(tmp: Path) -> dict:
     return {**os.environ, "PYTHONPATH": str(REPO), "METADATA_DIR": str(tmp / "meta"),
             "TINKERCLOUD_CHECKPOINT_BASE": str(tmp / "ckpt"), "TINKER_API_KEY": KEY, "SESSION_TIMEOUT_S": "-1",
-            "RAY_DISABLE_AUTO_INIT": "1", "NUM_GPUS": "1"}   # the fake backend takes any count; a runner without GPUs detects none
+            "RAY_DISABLE_AUTO_INIT": "1", "NUM_GPUS": "1",
+            "TINKERCLOUD_BACKEND": "fake"}   # the gateway's one-engine table is named after it   # the fake backend takes any count; a runner without GPUs detects none
 
 
 def _fresh(port: int, method: str, path: str, **kw) -> httpx.Response:
@@ -53,17 +54,17 @@ def _future(port: int, request_id: str) -> dict:
 
 def test_three_workers_share_the_registry_the_sessions_and_the_samplers(tmp_path):
     port = _free_port()
-    gw_sock, e_sock = tmp_path / "gw.sock", tmp_path / "e.sock"
+    gw_sock = tmp_path / "gw.sock"
     gateway = subprocess.Popen([sys.executable, "-m", "training.gateway", "--host", "127.0.0.1", "--port", str(port),
-                                "--engines-socket", str(gw_sock), "--workers", "3"],
+                                "--control-socket", str(gw_sock), "--workers", "3"],
                                cwd=str(REPO), env=_env(tmp_path), stdout=open(tmp_path / "gateway.log", "w"), stderr=subprocess.STDOUT)
     engine = None
     try:
-        _wait(gateway, lambda: _fresh(port, "GET", "/health").status_code == 503, tmp_path / "gateway.log")
+        _wait(gateway, lambda: _fresh(port, "GET", "/health").json()["engines"] == [], tmp_path / "gateway.log")
         engine = subprocess.Popen([sys.executable, "-m", "training.engine", "--name", "fake", "--backend", "fake",
-                                   "--socket", str(e_sock), "--gateway-socket", str(gw_sock), "--heartbeat-interval", "1"],
+                                   "--socket-dir", str(tmp_path), "--control-socket", str(gw_sock), "--heartbeat-interval", "1"],
                                   cwd=str(REPO), env=_env(tmp_path), stdout=open(tmp_path / "engine.log", "w"), stderr=subprocess.STDOUT)
-        _wait(engine, lambda: _fresh(port, "GET", "/health").status_code == 200, tmp_path / "engine.log")
+        _wait(engine, lambda: _fresh(port, "GET", "/health").json()["engines"] == [{"name": "fake", "state": "UP"}], tmp_path / "engine.log")
         time.sleep(1.0)   # every worker's registry refresh has run
         statuses = [_fresh(port, "GET", "/health").status_code for _ in range(60)]
         assert statuses == [200] * 60, statuses

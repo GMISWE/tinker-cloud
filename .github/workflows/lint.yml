@@ -9,15 +9,22 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels the run of its previous push. Any other run (today a push to
+# main) gets a group of its own (the run id), so every commit on main keeps its run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install ruff==0.15.11 pyright==1.1.405
+      # pyyaml: scripts/lib/slurm.sh reads the Slurm cluster file with it (slurm_test.sh)
+      - run: pip install ruff==0.15.11 pyright==1.1.405 pyyaml==6.0.2
       - run: ruff check training/ tests/
       # Type check of the backend seam (pyproject [tool.pyright]); engine
       # packages are not installed here, so only our own types are checked.
@@ -27,6 +34,9 @@ jobs:
       # that script's own cases, on seeded trees; they read the output of the ruff pinned above
       - run: scripts/check_tree_test.sh
       - run: scripts/lib/cluster_wait_test.sh
+      - run: scripts/lib/slurm_test.sh
+      - run: scripts/lib/run_tree_test.sh
+      - run: scripts/lib/server_health_test.sh
       # the runner ships shellcheck; `source=` directives resolve from the repo root
       - run: shellcheck -S warning $(git ls-files '*.sh')
 
@@ -36,13 +46,13 @@ jobs:
     # tests/conformance needs the tinker SDK, which is not installable here.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
       # server deps pinned to the pod image (scripts/pod_state.sh prints them); keep in step
-      - run: pip install pytest pytest-timeout uvicorn==0.38.0 fastapi==0.141.1 pydantic==2.12.3 httpx==0.27.2 aiohttp==3.14.3 safetensors numpy orjson ray torch huggingface_hub==1.9.2
+      - run: pip install pytest pytest-timeout uvicorn==0.38.0 fastapi==0.141.1 pydantic==2.12.3 httpx==0.27.2 aiohttp==3.14.3 safetensors numpy orjson 'zstandard>=0.24' ray torch huggingface_hub==1.9.2
                  --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
       # the tests import the tree as the `tinkercloud` package (as pod_pytest.sh aliases it)
       - run: mkdir -p /tmp/ns && ln -s "$PWD" /tmp/ns/tinkercloud

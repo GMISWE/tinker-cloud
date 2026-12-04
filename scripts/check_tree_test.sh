@@ -108,6 +108,15 @@ seeded xfail-no-raises "$t" 'import pytest\n\n\n@pytest.mark.xfail(strict=True, 
 seeded xfail-in-param "$t" 'import pytest\n\n\n@pytest.mark.parametrize("x", [pytest.param(1, marks=pytest.mark.xfail(reason="r"))])\ndef test_c(x):\n    assert x\n' 1 "^$t:4: TREE001 $untagged"
 seeded xfail-with-raises-clean "$t" 'import pytest\n\n\n@pytest.mark.xfail(raises=AssertionError, reason="r")\ndef test_c():\n    pytest.xfail("r")\n' 0 ''
 
+# TREE003: an empty argument that becomes a filled default
+seeded or-filled-dict "$c" 'def f(x=None):\n    return x or {"t": 1}\n' 1 "^$c:2: TREE003 $untagged"
+seeded or-comprehension "$c" 'def f(*, x=None):\n    return x or [a for a in (1, 2)]\n' 1 "^$c:2: TREE003 $untagged"
+seeded or-empty-clean "$c" 'def f(x=None):\n    return x or {}\n' 0 ''
+seeded or-after-a-required-param "$c" 'def f(a, x=None):\n    return x or {"t": 1}\n' 1 "^$c:2: TREE003 $untagged"
+seeded or-on-the-required-param-clean "$c" 'def f(x, y=None):\n    return x or {"t": 1}\n' 0 ''
+seeded or-number "$c" 'def f(timeout=None):\n    return timeout or 30\n' 1 "^$c:2: TREE003 $untagged"
+seeded or-not-a-param-clean "$c" 'def f(y=None):\n    x = y\n    return x or {"t": 1}\n' 0 ''
+
 # TREE002: an import guard
 # shellcheck disable=SC2059
 seeded guard-importerror "$c" "$(printf "$GUARD" '')" 1 "^$c:3: TREE002 $untagged"

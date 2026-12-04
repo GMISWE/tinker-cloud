@@ -8,8 +8,8 @@ import httpx
 import orjson
 import uvicorn
 
-from training.config import TrainingConfig
-from training.gateway.app import build_app
+from training.config import EngineEntry, EnginesTable, TrainingConfig
+from training.gateway.app import build_faces
 from training.gateway.registry import Registry
 from training.gateway.sessions import SessionStore
 from training.gateway.sockets import bind_unix_socket
@@ -20,12 +20,17 @@ HEX = "0123456789abcdef"
 MODEL = f"model_fake_{HEX}"
 
 
-def config(client: str = "aiohttp", **gateway: Any) -> TrainingConfig:
+ONE_ENGINE = EnginesTable(entries=[EngineEntry(name="fake", backend="fake")])
+
+
+def config(client: str = "aiohttp", engines: Optional[EnginesTable] = ONE_ENGINE, **gateway: Any) -> TrainingConfig:
+    """`engines` None: TINKERCLOUD_ENGINES unset."""
     cfg = TrainingConfig()
     cfg.auth.api_key = API_KEY
     cfg.gateway.client = client
     cfg.gateway.connect_timeout_s = 1.0
     cfg.session_timeout_s = -1
+    cfg.engines = engines
     for k, v in gateway.items():
         setattr(cfg.gateway, k, v)
     return cfg
@@ -41,6 +46,7 @@ class RecordingEngine:
     def __init__(self) -> None:
         self.requests: List[Dict[str, Any]] = []
         self.model_ids: List[str] = []
+        self.created_at: Dict[str, str] = {}   # what /health reports as model_created_at
         self.target: Dict[str, Any] = {"model_id": MODEL, "pinned_version": 3, "base_model": "fake/tiny"}
         self.gone: set = set()
         self.answers: Dict[str, int] = {}   # path -> status to answer with an error body, whatever the route
@@ -80,9 +86,11 @@ class RecordingEngine:
             await send({"type": "http.response.body", "body": b""})
         elif path in ("/health", "/api/v1/health"):
             # as the engine does: the ids only to the key, so a gateway call that loses its key sees null
-            model_ids = list(self.model_ids) if headers.get("x-api-key") == API_KEY else None
+            keyed = headers.get("x-api-key") == API_KEY
             await _json(send, 200, {"status": "healthy", "version": "t", "ray_initialized": False,
-                                    "active_training_clients": len(self.model_ids), "model_ids": model_ids, "futures_count": 0})
+                                    "active_training_clients": len(self.model_ids),
+                                    "model_ids": list(self.model_ids) if keyed else None,
+                                    "model_created_at": dict(self.created_at) if keyed else None, "futures_count": 0})
         elif path == "/api/v1/resolve_sampler_target":
             await _json(send, 200, self.target)
         elif path == "/api/v1/create_model":
@@ -131,25 +139,31 @@ async def serve_uds(app, path: str):
 class Harness:
     """A gateway (one client variant) over an in-memory registry and store, an engine on a socket, and HTTP clients for both faces."""
 
-    def __init__(self, tmp: str, client: str = "aiohttp", store: Optional[SessionStore] = None, **gateway: Any) -> None:
+    def __init__(self, tmp: str, client: str = "aiohttp", store: Optional[SessionStore] = None,
+                 engines: Optional[EnginesTable] = ONE_ENGINE, registry: Optional[Registry] = None,
+                 **gateway: Any) -> None:
+        """`registry`: one that already holds rows, as engines.db does when the gateway restarts."""
         self.tmp = tmp
-        self.registry = Registry()
+        self.registry = registry if registry is not None else Registry()
         self.store = store if store is not None else SessionStore(None)
-        self.cfg = config(client, **gateway)
-        self.app = build_app(self.cfg, self.registry, self.store)
+        self.cfg = config(client, engines, **gateway)
+        faces = build_faces(self.cfg, self.registry, self.store)
+        self.app = faces.sdk
         self.gateway = self.app.state.gateway
         self.sdk = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://gateway", timeout=30)
-        self.engines = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app.state.engines), base_url="http://gateway",
+        self.control = httpx.AsyncClient(transport=httpx.ASGITransport(app=faces.control), base_url="http://gateway",
                                          headers={"X-API-Key": API_KEY})   # engines hold the key too
         self.engine = RecordingEngine()
         self.engine_socket = os.path.join(tmp, "fake.sock")
 
     # the fake engine on its own socket ("" = engine_socket)
     async def register(self, name: str = "fake", socket: str = "", pid: int = 4242,
-                       base_model_sampling: bool = False) -> httpx.Response:   # as the fake without base_models
-        return await self.engines.post("/engines/register", json={
+                       base_model_sampling: bool = False, supported_models: Optional[List[str]] = None) -> httpx.Response:
+        """`supported_models`: the base models the engine declares (none by default)."""
+        return await self.control.post("/engines/register", json={
             "name": name, "backend": "fake", "gpus": [], "socket": socket or self.engine_socket, "pid": pid,
-            "base_model_sampling": base_model_sampling})
+            "base_model_sampling": base_model_sampling,
+            "supported_models": [{"model_name": m, "max_context_length": 512} for m in supported_models or []]})
 
     async def post(self, path: str, body: bytes = b"", key: str = API_KEY, **headers: str) -> httpx.Response:
         h = {"X-API-Key": key} if key else {}
@@ -169,7 +183,7 @@ class Harness:
 
     async def close(self) -> None:
         await self.sdk.aclose()
-        await self.engines.aclose()
+        await self.control.aclose()
         await self.gateway.stop()
 
 

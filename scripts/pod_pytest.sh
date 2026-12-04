@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Run the CPU-only pytest suites (tests/unit, and tests/conformance on the fake
-# backend) on a cluster pod against the LOCAL working tree, without touching the
-# deployed /app.
+# Run pytest suites on a cluster pod against the LOCAL working tree (or, with BEFORE, its tests against
+# the code at a commit), without touching
+# the deployed /app. The default is the CPU-only suites (tests/unit, and
+# tests/conformance on the fake backend); tests/gpu args run the GPU suites.
 #
 #   scripts/pod_pytest.sh [pod] [pytest args...]
 #   scripts/pod_pytest.sh tinkercloud-nemorl tests/conformance tests/unit/core -q
 #
-# The tree is tarred (training/ tests/ gates/ pyproject.toml, and the rotate script a test reads), pushed with
+# The tree (run_tree builds it) is tarred (training/ tests/ gates/ pyproject.toml, and every script (.sh, .py) a test names by its scripts/ path), pushed with
 # sha256 verified on both sides, unpacked under /tmp/pytest-<user>-<run>/app (one directory
 # per run, removed after it, so two runs on one pod never share a tree) and
 # aliased as the `tinkercloud` package the tests import. Default args run
@@ -23,11 +24,17 @@
 # timeout's 124): a skipped file is a run that did not happen. A -q run is not checked (pytest prints no
 # count), and its log verdict says so; the default suites run with -q.
 #
+# BEFORE=<commit> runs the tests as they are now against the code as it was at that commit (every pushed
+# file outside tests/: scripts/lib/run_tree.sh), to show a new test fails before the change it guards; the
+# local tree is not touched.
+#
 # Every run appends `date pod args | verdict` to ~/.cache/tinkercloud/pod_pytest.log,
 # also one that stops before pytest (tunnel down, push failed, Ray head up).
 set -euo pipefail
 # shellcheck source=scripts/lib/cluster.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/cluster.sh"   # KUBECONFIG, NS, kx, require_tunnel, refuse_if_gpus_busy, EX_TIMEOUT, ray_head, SERVER_STOP
+# shellcheck source=scripts/lib/run_tree.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/run_tree.sh"   # run_tree
 POD="${1:-tinkercloud-nemorl}"; shift || true
 if [ $# -eq 0 ]; then
   set -- tests/unit tests/conformance -q -p no:cacheprovider
@@ -43,7 +50,7 @@ esac
 KX_TIMEOUT="${KX_TIMEOUT:-$([ "$GPU_RUN" = 1 ] && echo 1800 || echo 600)}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LOG="$HOME/.cache/tinkercloud/pod_pytest.log"; mkdir -p "$(dirname "$LOG")"
-LOGGED=0; ARGS="$*"   # the trap may run inside a function, where $* is that function's
+LOGGED=0; ARGS="${BEFORE:+BEFORE=$BEFORE }$*"   # the trap may run inside a function, where $* is that function's
 TMP="$(mktemp -d)"
 REMOTE="/tmp/pytest-${USER:-u}-${TMP##*.}"   # mktemp's random suffix names this run
 PUSHED=0
@@ -81,8 +88,13 @@ if [ "$GPU_RUN" = 1 ]; then
   esac
 fi
 
-tar -C "$ROOT" -czf "$TMP/code.tgz" --exclude='__pycache__' --exclude='*.pyc' --exclude='.pytest_cache' \
-    training tests gates pyproject.toml scripts/pod_rotate_server.sh
+# every script a test names by its path from the root ("scripts/<path>", in its code or its docstring),
+# so the test runs this tree's copy
+mapfile -t TEST_SCRIPTS < <(grep -rhoE --include='*.py' 'scripts/[A-Za-z0-9_./-]+[.](sh|py)' "$ROOT/tests" | sort -u \
+  | while read -r f; do [ -f "$ROOT/$f" ] && echo "$f"; done)
+TREE_PATHS=$(run_tree "$ROOT" "$TMP/tree" "${BEFORE:-}" training tests gates pyproject.toml "${TEST_SCRIPTS[@]}")
+mapfile -t TREE_PATHS <<< "$TREE_PATHS"
+tar -C "$TMP/tree" -czf "$TMP/code.tgz" "${TREE_PATHS[@]}"
 SHA="$(sha256sum "$TMP/code.tgz" | cut -d' ' -f1)"
 PUSHED=1
 for try in 1 2 3; do
@@ -93,11 +105,12 @@ for try in 1 2 3; do
 done
 kx exec "$POD" -- bash -c "rm -rf '$REMOTE/app' && mkdir -p '$REMOTE/app' && tar -C '$REMOTE/app' -xzf '$REMOTE.tgz' && ln -sfn '$REMOTE/app' '$REMOTE/tinkercloud'"
 echo "==> $POD:$REMOTE/app (sha $SHA)"
-# only the fake backend and CPU suites run here; keep the pod's real backend env out
+# the tests pick their own backend and Ray head; keep the pod's real backend env out
+# NUM_GPUS: passed through, so the conformance server boots on a pod without GPUs (NUM_GPUS=1)
 # not retried: a non-zero exit here is pytest's verdict, not a dropped connection
 # SDK_PYTHONPATH: a candidate tinker SDK (src dir, plus its deps) to shadow the pod's installed one
 RC=0
-timeout "$KX_TIMEOUT" kubectl -n "$NS" exec "$POD" -- bash -c "cd '$REMOTE/app' && env -u TINKERCLOUD_BACKEND -u RAY_ADDRESS PYTHONPATH='${SDK_PYTHONPATH:+$SDK_PYTHONPATH:}$REMOTE' python -m pytest $(printf '%q ' "$@")" \
+timeout "$KX_TIMEOUT" kubectl -n "$NS" exec "$POD" -- bash -c "cd '$REMOTE/app' && env -u TINKERCLOUD_BACKEND -u RAY_ADDRESS ${NUM_GPUS:+NUM_GPUS='$NUM_GPUS'} PYTHONPATH='${SDK_PYTHONPATH:+$SDK_PYTHONPATH:}$REMOTE' python -m pytest $(printf '%q ' "$@")" \
   | tee "$TMP/run.log" || RC=$?
 # the verdict is pytest's summary line ("N passed, M skipped in ...", "N tests collected", "no tests ran", "ERROR: ...")
 VERDICT="$(grep -E '^(=+ )?([0-9]+ (passed|failed|errors?|skipped|tests? collected|deselected)|no tests ran|ERROR)' "$TMP/run.log" | tail -1 | tr -d '=' | sed 's/^ *//;s/ *$//' || true)"
@@ -126,5 +139,5 @@ if [ -n "$SKIPS" ]; then
 elif grep -qE '[0-9]+ skipped' <<< "$VERDICT"; then
   echo "==> tests were skipped on $POD; add -rs to name the reasons" >&2
 fi
-printf '%s %s %s | %s\n' "$(date -u +%FT%TZ)" "$POD" "$*" "${VERDICT:-no pytest summary (rc $RC)}" >> "$LOG"; LOGGED=1
+printf '%s %s %s | %s\n' "$(date -u +%FT%TZ)" "$POD" "$ARGS" "${VERDICT:-no pytest summary (rc $RC)}" >> "$LOG"; LOGGED=1
 exit $RC

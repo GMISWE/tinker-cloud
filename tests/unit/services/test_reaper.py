@@ -40,7 +40,7 @@ def test_tick_frees_each_model_in_its_own_task():
         reaper = ModelReaper(frees)
         loop = asyncio.get_running_loop()
         t0 = loop.time()
-        n = reaper.tick(expired(("sa", ["a"]), ("sb", ["b"])), live={"a", "b"})
+        n = reaper.tick(expired(("session sa expired", ["a"]), ("session sb expired", ["b"])), live={"a", "b"})
         assert n == 2 and loop.time() - t0 < INTERVAL / 10, "the tick returned without waiting on a free"
         await asyncio.wait_for(reaper._frees["b"], timeout=INTERVAL)
         assert frees.done == ["b"], "b was freed while a's free is still blocked"
@@ -93,6 +93,10 @@ def test_shutdown_cancels_inflight_frees_then_frees_all_at_once():
     asyncio.run(main())
 
 
+async def _nothing():
+    pass
+
+
 def test_run_forever_ticks_on_the_interval_and_survives_a_failing_tick():
     async def main():
         frees = Frees()
@@ -105,7 +109,7 @@ def test_run_forever_ticks_on_the_interval_and_survives_a_failing_tick():
                 raise RuntimeError("storage hiccup")
             return expired(("s", ["m"]))
 
-        task = asyncio.create_task(reaper.run_forever(0.01, expired_fn, lambda: {"m"}))
+        task = asyncio.create_task(reaper.run_forever(0.01, expired_fn, lambda: {"m"}, _nothing))
         for _ in range(200):
             if frees.done:
                 break

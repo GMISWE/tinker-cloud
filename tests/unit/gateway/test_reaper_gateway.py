@@ -116,7 +116,8 @@ def test_a_failed_reap_is_durable_and_not_claimed_twice(tmp_path):
     session_id = first.create_session([], {}, "t", None)
     model_id = "model_fake_0123456789abcdef"
     first.add_model(session_id, model_id, 0, "fake/tiny", "fake")
-    claimed = [(session_id, [model_id])]
+    first.settle_model(model_id, True)   # the engine accepted the create before the session expired
+    claimed = [(f"session {session_id} expired", [model_id])]
     assert first.claim_expired(-1) == claimed
     assert second.claim_expired(-1) == []
     first.retry_reap(model_id)
@@ -138,7 +139,8 @@ def test_a_claim_its_worker_never_settled_is_taken_again_once_stale(tmp_path):
     session_id = killed.create_session([], {}, "t", None)
     model_id = "model_fake_0123456789abcdef"
     killed.add_model(session_id, model_id, 0, "fake/tiny", "fake")
-    claimed = [(session_id, [model_id])]
+    killed.settle_model(model_id, True)   # the engine accepted the create before the session expired
+    claimed = [(f"session {session_id} expired", [model_id])]
     assert killed.claim_expired(-1) == claimed
     killed.close()   # no remove_model, no retry_reap: the worker is gone
     survivor = SessionStore(path)
@@ -159,7 +161,8 @@ def test_a_late_failure_releases_only_its_own_claim(tmp_path):
     session_id = a.create_session([], {}, "t", None)
     model_id = "model_fake_0123456789abcdef"
     a.add_model(session_id, model_id, 0, "fake/tiny", "fake")
-    claimed = [(session_id, [model_id])]
+    a.settle_model(model_id, True)   # the engine accepted the create before the session expired
+    claimed = [(f"session {session_id} expired", [model_id])]
     assert a.claim_expired(-1) == claimed
     assert b.claim_expired(-1, lease_s=0) == claimed   # A's delete is still running when the lease runs out
     a.retry_reap(model_id)
@@ -186,7 +189,7 @@ def test_two_workers_free_each_expired_model_once(tmp_path):
             (tmp_path / "b").mkdir()
             async with serve_uds(a.engine, a.engine_socket):
                 await a.register()
-                b.registry.register("fake", "fake", [], a.engine_socket, 4242, False)
+                b.registry.register("fake", "fake", [], a.engine_socket, 4242, False, [])
                 sid = await a.create_session()
                 models = [(await a.post_json("/api/v1/create_model", {**_create(sid), "model_seq_id": i})).json()["model_id"] for i in range(3)]
                 await a.gateway.start()
@@ -253,11 +256,11 @@ def test_a_tick_logs_only_the_frees_it_starts(caplog):
 
         reaper = ModelReaper(free)
         with caplog.at_level(logging.WARNING, logger="training.gateway.reaper"):
-            assert reaper.tick([("s", ["m"])], live={"m"}) == 1
+            assert reaper.tick([("session s expired", ["m"])], live={"m"}) == 1
             await asyncio.sleep(0)
-            assert [r.getMessage() for r in caplog.records] == ["Session s expired: freeing 1 model(s)"]
+            assert [r.getMessage() for r in caplog.records] == ["session s expired: freeing 1 model(s)"]
             caplog.clear()
-            assert reaper.tick([("s", ["m"])], live={"m"}) == 0   # the lease ran out; the free still runs
+            assert reaper.tick([("session s expired", ["m"])], live={"m"}) == 0   # the lease ran out; the free still runs
             await asyncio.sleep(0)
             assert caplog.records == []
         assert calls == ["m"]

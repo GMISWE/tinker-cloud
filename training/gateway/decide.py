@@ -1,10 +1,13 @@
 """The routing decision: pure CPU, returns a destination or a status, never bytes.
 
 `Decider.decide` reads the API key, the id the request carries (path, query, JSON field or
-field 1 of the proto skeleton), the sampler cache and the registry, and answers with a
-`Route` (the engine, the headers to add, what to record) or a `Reject` (a status and a
-message). It never awaits; the store it touches is the control path's (sessions on
-`create_model`), and a sampler lookup reads the store only on a cache miss.
+field 1 of the proto skeleton, a zstd body's decompressed start), the sampler cache, the
+registry and the engines table, and answers with a `Route` (the engine, the headers to add,
+what to record) or a `Reject` (a status and a message). It never awaits. It reads the store
+for a session on `create_model` and a create-via-load, for a create-via-load id's engine on
+every request that carries one, and for a sampler on a cache miss; it re-reads the registry
+when the engine an id names is missing or DOWN, and, with the table unset, before it names a DOWN
+engine for an id that names none.
 """
 from dataclasses import dataclass
 from typing import AbstractSet, List, Optional, Tuple, Union
@@ -12,7 +15,9 @@ from typing import AbstractSet, List, Optional, Tuple, Union
 from pydantic import ValidationError
 
 from ..models.requests import CreateModelRequest, LoadWeightsRequest
-from ..utils.helpers import BASE_MODEL_HEADER, BASE_MODEL_SAMPLING_UNSUPPORTED, MODEL_ID_HEADER, PINNED_VERSION_HEADER, mint_id
+from ..config import EnginesTable, one_engine
+from ..utils.helpers import (BASE_MODEL_HEADER, BASE_MODEL_SAMPLING_UNSUPPORTED, MODEL_ID_HEADER, PINNED_VERSION_HEADER,
+                             create_via_load_id, engine_name_of, is_create_via_load_id, mint_id)
 from . import routing
 from .registry import EngineRow, Registry
 from .sessions import SamplerCache, SessionStore
@@ -29,6 +34,10 @@ LOAD_WEIGHTS = "/api/v1/load_weights"
 SAMPLE_OPS = frozenset({"/api/v1/asample", "/api/v1/sample", "/api/v1/create_sampling_client"})
 RETRIEVE_FUTURES = "/api/v1/retrieve_futures"
 DROP_MODEL_OPS = frozenset({"/api/v1/delete_model", "/api/v1/unload_model"})
+# views over every engine's records: with a table of two engines or more, one engine's answer would miss the others'
+# records, whether or not the others have registered
+CROSS_ENGINE_ROUTES = frozenset({"/api/v1/training_runs", "/api/v1/checkpoints",
+                                 "/api/v1/billing/usage/checkpoints/current", "/api/v1/cleanup_futures"})
 _MODEL_ID_HEADER = MODEL_ID_HEADER.lower().encode()
 _PINNED_HEADER = PINNED_VERSION_HEADER.lower().encode()
 _BASE_MODEL_HEADER = BASE_MODEL_HEADER.lower().encode()
@@ -66,7 +75,8 @@ def _header(headers: Headers, name: bytes) -> bytes:
 
 class Decider:
     def __init__(self, keys: Optional[AbstractSet[str]], key_header: str, registry: Registry,
-                 samplers: SamplerCache, sessions: SessionStore) -> None:
+                 engines: Optional[EnginesTable], samplers: SamplerCache, sessions: SessionStore) -> None:
+        self._engines = engines                        # None: TINKERCLOUD_ENGINES unset, one engine of any name
         self._keys = keys                              # None: auth disabled
         self._key_header = key_header.lower().encode()
         self._registry = registry
@@ -89,7 +99,8 @@ class Decider:
         return self._keys is None or _header(headers, self._key_header).decode("latin-1") in self._keys
 
     def decide(self, path: str, query: bytes, headers: Headers, body: Optional[bytes]) -> Union[Route, Reject]:
-        """`body` is the whole body when `routing.reads_body(path)`, else None (it streams past the decision)."""
+        """`path` is `routing.canonical_path`'s. `body` is the whole body when `routing.reads_body(path)`, else None
+        (it streams past the decision)."""
         denied = self.authorized(path, headers)
         if denied is not None:
             return Reject(401, denied)
@@ -98,49 +109,145 @@ class Decider:
         content_type = _header(headers, b"content-type")
         content_encoding = _header(headers, b"content-encoding")
         doc = routing.json_doc(content_type, content_encoding, body) if body is not None and routing.reads_body(path) else None
-        named = routing.named_engine(path, query, content_type, content_encoding, body, doc)
-        engine = self._registry.engine_for(named[0] if named is not None else None)
-        if engine is None:
-            if named is not None and self._registry.rows():
-                return Reject(404, f"no engine named {named[1]!r} is registered for id {named[0]!r}")
-            return Reject(503, "no engine registered")
+        target = self._target(path, query, content_type, content_encoding, body, doc)
+        if isinstance(target, Reject):
+            return target
+        engine, add = target
         if doc is None:
-            return Route(engine, [])
+            return Route(engine, add)
         # `doc` is the SDK's body as sent; what a missing key means is each branch's to say
-        if path in SAMPLE_OPS:
-            return self._sampling(engine, doc.get("sampling_session_id"))   # absent: the engine resolves model_path or base_model itself
-        if path == RETRIEVE_FUTURES:
-            target = doc.get("target")   # absent: the engine's 422
-            sid = target.get("sampling_session_id") if isinstance(target, dict) else None   # absent: the engine's 422
-            if isinstance(sid, str) and self._samplers.lookup(sid) is None:
-                return Reject(404, f"Unknown sampling_session_id: {sid}")
-            return Route(engine, [])
         if path == CREATE_MODEL:
             return self._create_model(engine, doc)
         if path == LOAD_WEIGHTS and "session_id" in doc:
             return self._create_via_load(engine, doc)
         if path in DROP_MODEL_OPS:
             model_id = doc.get("model_id")   # absent: the engine's 422, and no row is named
-            return Route(engine, [], drop_model=model_id if isinstance(model_id, str) else None)
-        return Route(engine, [])
+            return Route(engine, add, drop_model=model_id if isinstance(model_id, str) else None)
+        return Route(engine, add)
 
-    def _sampling(self, engine: EngineRow, sid: object) -> Union[Route, Reject]:
-        """A sampler names its model and the version it pinned; both travel as headers. A
-        base-model sampler (no model) names its base model. A request that names no sampler
-        (model_path, base_model) is the engine's to resolve."""
-        if not isinstance(sid, str) or not sid:
-            return Route(engine, [])
+    def model_engine_name(self, model_id: str) -> Optional[str]:
+        """The engine `model_id` lives on: the one its id names, or for a create-via-load id the one recorded
+        at submit; else, in a one-engine deployment, that engine (a model an earlier release made or dropped
+        has an id that names none and may have no record); None otherwise."""
+        name = engine_name_of(model_id)
+        if name is None and is_create_via_load_id(model_id):
+            name = self._sessions.engine_of_model(model_id)
+        if name is None and one_engine(self._engines):
+            name = self._only_engine_name()
+        return name
+
+    def engine_of_model(self, model_id: str) -> Union[EngineRow, Reject]:
+        """The UP engine that holds `model_id`. A model on a DOWN engine is gone: 404."""
+        name = self.model_engine_name(model_id)
+        if name is None:
+            if one_engine(self._engines):   # the table is unset and no engine is registered
+                return Reject(503, "no engine registered")
+            return Reject(404, f"model {model_id!r} names no engine and is not recorded")
+        return self._model_engine(name, model_id)
+
+    def _only_engine_name(self) -> Optional[str]:
+        """The one engine's name: the table's entry, or with the table unset the one UP (registration admits one
+        UP name then; DOWN rows of other names stay), else the first DOWN row by name; None while none is."""
+        if self._engines is not None:
+            return self._engines.entries[0].name
+        if self._registry.first_up() is None:
+            self._registry.refresh()   # another worker may hold the registration
+        rows = self._registry.rows()
+        return min(rows, key=lambda r: (not r.up, r.name)).name if rows else None
+
+    def current_row(self, name: str) -> Optional[EngineRow]:
+        """`name`'s registration, re-read from engines.db when this worker's copy has none or has it DOWN: another
+        worker may have taken a registration since this one's last refresh. RegistryUnavailable when busy."""
+        engine = self._registry.get(name)
+        if engine is None or not engine.up:
+            self._registry.refresh()
+            engine = self._registry.get(name)
+        return engine
+
+    def _model_engine(self, name: str, id_: str) -> Union[EngineRow, Reject]:
+        engine = self.current_row(name)   # read again before a 404, which is final for the SDK
+        if engine is None:
+            if not self._registry.rows():
+                return Reject(503, "no engine registered")
+            return Reject(404, f"no engine named {name!r} is registered for id {id_!r}")
+        if not engine.up:
+            return Reject(404, f"engine {name!r} is down: {id_!r} went with it")
+        return engine
+
+    def base_model_engine(self, base_model: str) -> Union[EngineRow, Reject]:
+        """The engine the engines table gives `base_model`, or with no table the one registered engine: 400 for a
+        base model no engine serves, 503 while its engine is not registered or DOWN."""
+        name = self._base_model_engine_name(base_model)
+        if isinstance(name, Reject):
+            return name
+        engine = self.current_row(name)
+        if engine is None or not engine.up:
+            return Reject(503, f"engine {name!r}, which serves {base_model!r}, is not up")
+        return engine
+
+    def _base_model_engine_name(self, base_model: str) -> Union[str, Reject]:
+        if self._engines is None:
+            name = self._only_engine_name()
+            return name if name is not None else Reject(503, "no engine registered")
+        name = self._engines.engine_for_base_model(base_model)
+        return Reject(400, f"base model {base_model!r} is not served here") if name is None else name
+
+    def _target(self, path: str, query: bytes, content_type: bytes, content_encoding: bytes, body: Optional[bytes],
+                doc: Optional[dict]) -> Union[Tuple[EngineRow, Headers], Reject]:
+        """The engine a request goes to and the headers the gateway adds, or the gateway's own answer."""
+        found = routing.routed_id(path, query, content_type, content_encoding, body, doc)
+        if found is not None:
+            id_, name = found
+            engine = self._model_engine(name, id_) if name is not None else self.engine_of_model(id_)
+            return engine if isinstance(engine, Reject) else (engine, [])
+        if doc is not None and path in SAMPLE_OPS:
+            sid = doc.get("sampling_session_id")   # absent: model_path (named above) or base_model
+            if isinstance(sid, str) and sid:
+                return self._sampling(sid)
+            base_model = doc.get("base_model")
+            if isinstance(base_model, str):
+                engine = self.base_model_engine(base_model)
+                return engine if isinstance(engine, Reject) else (engine, [])
+        if doc is not None and path == RETRIEVE_FUTURES:
+            target = doc.get("target")   # absent: the engine's 422
+            sid = target.get("sampling_session_id") if isinstance(target, dict) else None   # absent: the engine's 422
+            if isinstance(sid, str):
+                sampled = self._sampling(sid)
+                return sampled if isinstance(sampled, Reject) else (sampled[0], [])
+        if doc is not None and (path == CREATE_MODEL or (path == LOAD_WEIGHTS and "session_id" in doc)) \
+                and isinstance(doc.get("base_model"), str):
+            engine = self.base_model_engine(doc["base_model"])
+            return engine if isinstance(engine, Reject) else (engine, [])
+        if path in CROSS_ENGINE_ROUTES and not one_engine(self._engines):
+            return Reject(501, f"{path} is not served while two or more engines are registered in the engines "
+                                f"table: one engine's answer would miss the others' records")
+        engine = self._registry.first_up()
+        if engine is None:
+            return Reject(503, "no engine registered" if not self._registry.rows() else "no engine is up")
+        return engine, []
+
+    def _sampling(self, sid: str) -> Union[Tuple[EngineRow, Headers], Reject]:
+        """A sampler names its model and the version it pinned; both travel as headers, to the model's
+        engine. A base-model sampler (no model) names its base model, served by the engine the table gives it."""
         sampler = self._samplers.lookup(sid)
         if sampler is None:
             return Reject(404, f"Unknown sampling_session_id: {sid}")
         if not sampler.model_id:   # a base-model sampler: served only by an engine that declared it
-            if not engine.base_model_sampling or not sampler.base_model:
+            if not sampler.base_model:
                 return Reject(400, BASE_MODEL_SAMPLING_UNSUPPORTED)
-            return Route(engine, [(_BASE_MODEL_HEADER, sampler.base_model.encode())])
+            engine = self.base_model_engine(sampler.base_model)
+            if isinstance(engine, Reject):
+                return engine
+            if not engine.base_model_sampling:
+                return Reject(400, BASE_MODEL_SAMPLING_UNSUPPORTED)
+            return engine, [(_BASE_MODEL_HEADER, sampler.base_model.encode())]
+        engine = self.engine_of_model(sampler.model_id)
+        if isinstance(engine, Reject):
+            return engine
         add: Headers = [(_MODEL_ID_HEADER, sampler.model_id.encode())]
         if sampler.pinned_version is not None:
             add.append((_PINNED_HEADER, str(sampler.pinned_version).encode()))
-        return Route(engine, add)
+        return engine, add
 
     def _create_model(self, engine: EngineRow, doc: dict) -> Union[Route, Reject]:
         """The gateway mints the model id and records the model before the engine sees the request;
@@ -170,5 +277,12 @@ class Decider:
         assert req.session_id is not None and req.model_seq_id is not None  # creates() checked both
         if not self._sessions.exists(req.session_id):
             return Reject(404, f"Session not found: {req.session_id}")
-        model_id = f"{req.session_id}:train:{req.model_seq_id}"
+        if req.base_model is not None:   # None: the checkpoint's own base model, which its engine serves
+            serving = self._base_model_engine_name(req.base_model)
+            if isinstance(serving, Reject):
+                return serving
+            if serving != engine.name:
+                return Reject(400, f"base model {req.base_model!r} is served by engine {serving!r}; the checkpoint "
+                                   f"{req.path!r} is on engine {engine.name!r}")
+        model_id = create_via_load_id(req.session_id, req.model_seq_id)
         return Route(engine, [], record=ModelRecord(model_id, req.session_id, req.model_seq_id, req.base_model))

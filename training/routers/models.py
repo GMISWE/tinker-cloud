@@ -17,7 +17,7 @@ import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 
 from ..services.checkpoint_service import CheckpointService
-from ..services.model_service import DeleteInProgress, ModelService
+from ..services.model_service import CreateInProgress, DeleteInProgress, ModelService
 from ..core.task_manager import TaskManager
 from ..core.dependencies import (
     verify_api_key_dep,
@@ -119,13 +119,15 @@ async def create_model(
             await report_create_failed(http_request, model_id)
             raise
 
-    # Create async task
-    task_manager.create_task(
+    # The gateway recorded the model at submit, so a delete while the create runs is refused, not answered
+    # 404. A delete that reaches the engine before this request does (the create still in transit) gets 404.
+    service.submit_create(
+        task_manager,
         request_id=request_id,
         operation="create_model",
         model_id=model_id,
         payload=request.dict(),
-        task_func=execute
+        task_func=execute,
     )
 
     return AsyncOperationResponse(
@@ -164,7 +166,7 @@ async def delete_model(
         return DeleteModelResponse(**result)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
-    except DeleteInProgress as e:   # the gateway treats it as not confirmed and retries
+    except (CreateInProgress, DeleteInProgress) as e:   # the gateway treats it as not confirmed and retries
         raise HTTPException(status_code=409, detail=str(e)) from e
 
 
@@ -183,8 +185,14 @@ async def unload_model(
     Returns an async operation that can be polled via retrieve_future.
     The final result is an UnloadModelResponse with model_id and type fields.
     """
-    request_id = generate_request_id()
     model_id = request.model_id
+    try:
+        service.require_held(model_id, training_clients)   # an unknown model is 404 at submit, as delete_model's
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except CreateInProgress as e:   # the gateway treats it as not confirmed and retries
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    request_id = generate_request_id()
 
     async def execute():
         await service.delete_model(

@@ -9,18 +9,13 @@ import uuid
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+from ..config import valid_engine_name
+
 logger = logging.getLogger(__name__)
 
 
 _ENGINE_NAME: Optional[str] = None
 _ENGINE_ID = re.compile(r"^(?:req|model)_(?P<engine>[a-z0-9_]+)_[0-9a-f]{16}$")
-
-
-def valid_engine_name(name: str) -> str:
-    """`name` if it can live inside an id (lowercase letters, digits, underscores; not empty), else ValueError."""
-    if not re.fullmatch(r"[a-z0-9_]+", name):
-        raise ValueError(f"engine name {name!r}: lowercase letters, digits and underscores only")
-    return name
 
 
 def set_engine_name(name: str) -> None:
@@ -66,6 +61,18 @@ BASE_MODEL_SAMPLING_UNSUPPORTED = (
 MODEL_ID_HEADER = "X-Model-Id"
 PINNED_VERSION_HEADER = "X-Pinned-Version"
 BASE_MODEL_HEADER = "X-Base-Model"
+
+
+_CREATE_VIA_LOAD_ID = re.compile(r"^.+:train:[0-9]+$")
+
+
+def create_via_load_id(session_id: str, model_seq_id: int) -> str:
+    """The model id the SDK derives for a create-via-load (`load_weights` addressed by session)."""
+    return f"{session_id}:train:{model_seq_id}"
+
+
+def is_create_via_load_id(id_: str) -> bool:
+    return bool(_CREATE_VIA_LOAD_ID.match(id_))
 
 
 def engine_name_of(id_: str) -> Optional[str]:

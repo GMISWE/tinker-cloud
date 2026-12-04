@@ -2,9 +2,8 @@
 import asyncio
 
 import orjson
-import pytest
 
-from training.gateway.app import ClientDisconnected, _read_all, build_app
+from training.gateway.app import build_faces
 from training.gateway.registry import Registry
 from training.gateway.sessions import SessionStore
 
@@ -19,22 +18,10 @@ def _scripted(messages):
     return receive
 
 
-def test_read_all_raises_on_a_disconnect_mid_body():
-    async def main():
-        receive = _scripted([{"type": "http.request", "body": b"\n\x1cmodel_fake", "more_body": True},
-                             {"type": "http.disconnect"}])
-        with pytest.raises(ClientDisconnected):
-            await _read_all(receive)
-        receive = _scripted([{"type": "http.request", "body": b"ab", "more_body": True},
-                             {"type": "http.request", "body": b"c"}])
-        assert await _read_all(receive) == b"abc"
-    run(main())
-
-
 def test_the_sdk_face_answers_nobody_and_the_engine_gets_a_cut_off_body(tmp_path):
     async def main():
         registry = Registry()
-        app = build_app(config(), registry, SessionStore(None))
+        app = build_faces(config(), registry, SessionStore(None)).sdk
         sock = str(tmp_path / "e.sock")
         seen = []
 
@@ -49,7 +36,7 @@ def test_the_sdk_face_answers_nobody_and_the_engine_gets_a_cut_off_body(tmp_path
             writer.close()
 
         server = await asyncio.start_unix_server(engine, path=sock)
-        registry.register("fake", "fake", None, sock, 1, False)
+        registry.register("fake", "fake", None, sock, 1, False, [])
         sent = []
 
         async def send(message):

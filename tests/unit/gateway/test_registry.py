@@ -1,22 +1,28 @@
-"""Register, heartbeat, unregister on the engines face; the SDK face answers 503 while no engine is registered;
-a registration is shared through the file with another worker's registry."""
+"""Register, heartbeat, unregister on the control face; a name outside the engines table is refused; the SDK
+face answers 503 while no engine is registered; a registration is shared through the file with another worker's
+registry."""
 import asyncio
 import time
 
 import httpx
 import orjson
 
-from training.gateway.app import engines_face
-from training.gateway.registry import Registry, RegistryConflict
+from training.config import EngineEntry, EnginesTable
+from training.gateway.app import control_face
+from training.gateway.registry import Registry
 
 from .support import Harness, run, serve_uds
 
 
 def _engines(registry: Registry) -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=engines_face(registry)), base_url="http://gateway")
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=control_face(registry, TABLE)), base_url="http://gateway")
 
 
-ROW = {"name": "fake", "backend": "fake", "gpus": [0, 1], "socket": "/tmp/fake.sock", "pid": 7, "base_model_sampling": False}
+TABLE = EnginesTable(entries=[EngineEntry(name="fake", backend="fake", base_models=["fake/tiny"]),
+                              EngineEntry(name="other", backend="fake", base_models=["fake/other"])])
+ROW = {"name": "fake", "backend": "fake", "gpus": [0, 1], "socket": "/tmp/fake.sock", "pid": 7, "base_model_sampling": False,
+       "supported_models": []}
+GONE = {"socket": ROW["socket"]}   # an unregister names the registration it ends
 
 
 def test_register_list_heartbeat_unregister():
@@ -36,41 +42,26 @@ def test_register_list_heartbeat_unregister():
             assert (await c.post("/engines/fake/heartbeat")).status_code == 200
             assert (await c.get("/engines")).json()["engines"][0]["heartbeat_age_s"] < 1.0
             assert (await c.post("/engines/ghost/heartbeat")).status_code == 404
-            assert (await c.delete("/engines/fake")).status_code == 204
+            assert (await c.delete("/engines/fake", params={"socket": "/tmp/earlier.sock"})).status_code == 404
+            assert (await c.delete("/engines/fake", params=GONE)).status_code == 204
             assert (await c.get("/engines")).json() == {"engines": []}
-            assert (await c.delete("/engines/fake")).status_code == 404
-            assert (await c.get("/engines/fake")).status_code == 404
+            assert (await c.delete("/engines/fake", params=GONE)).status_code == 404
+            assert (await c.get("/engines/fake")).status_code == 405   # the path is unregister's, a DELETE
     run(main())
 
 
-def test_second_engine_is_refused_and_a_new_pid_replaces_the_old_row():
+def test_a_second_engine_registers_beside_the_first_and_a_new_pid_replaces_the_old_row():
     dropped = []
     registry = Registry()
     registry.on_drop(dropped.append)
     registry.register(**ROW)
-    try:
-        registry.register(**{**ROW, "name": "other"})
-    except RegistryConflict as exc:
-        assert "fake" in str(exc)  # noqa: PT017  (#193)
-    else:
-        raise AssertionError("a second engine registered")
+    other = registry.register(**{**ROW, "name": "other", "socket": "/tmp/other.sock"})
     row = registry.register(**{**ROW, "pid": 8})
     assert row.pid == 8 and [r.pid for r in dropped] == [7]
-    assert registry.only() == row
-    registry.unregister("fake")
-    assert [r.pid for r in dropped] == [7, 8] and registry.only() is None
-
-
-def test_engine_for_is_the_engine_an_id_names_or_the_only_one():
-    """Requests (Decider.decide) and model deletes (free_model) both ask engine_for: an id that names an
-    engine goes to it; no id, or one in another shape (create-via-load's), goes to the only engine."""
-    registry = Registry()
-    for id_ in (None, "s1:train:0", "model_fake_0123456789abcdef"):
-        assert registry.engine_for(id_) is None, id_
-    row = registry.register(**ROW)
-    for id_ in (None, "s1:train:0", "model_fake_0123456789abcdef", "req_fake_0123456789abcdef"):
-        assert registry.engine_for(id_) == row, id_
-    assert registry.engine_for("model_other_0123456789abcdef") is None
+    assert registry.get("fake") == row and registry.get("other") == other
+    assert registry.first_up() == row   # first by name
+    registry.unregister("fake", ROW["socket"])
+    assert [r.pid for r in dropped] == [7, 8] and registry.first_up() == other
 
 
 def test_a_registration_reaches_another_worker_on_its_refresh(tmp_path):
@@ -79,31 +70,34 @@ def test_a_registration_reaches_another_worker_on_its_refresh(tmp_path):
     dropped = []
     b.on_drop(dropped.append)
     a.register(**ROW)
-    assert b.only() is None
+    assert b.get("fake") is None
     b.refresh()
-    assert b.only() is not None and b.only().pid == 7
+    assert b.get("fake") is not None and b.get("fake").pid == 7
     a.heartbeat("fake")
     a.register(**{**ROW, "pid": 9})
     b.refresh()
-    assert [r.pid for r in dropped] == [7] and b.only().pid == 9
-    a.unregister("fake")
+    assert [r.pid for r in dropped] == [7] and b.get("fake").pid == 9
+    a.unregister("fake", ROW["socket"])
     b.refresh()
-    assert [r.pid for r in dropped] == [7, 9] and b.only() is None
+    assert [r.pid for r in dropped] == [7, 9] and b.get("fake") is None
 
 
-def test_bad_registration_is_400():
+def test_bad_registration_is_422():
+    """A malformed row is refused by the request model (422) before it reaches the registry."""
     async def main():
         async with _engines(Registry()) as c:
-            assert (await c.post("/engines/register", content=b"nope")).status_code == 400
-            assert (await c.post("/engines/register", json={"name": "fake"})).status_code == 400
-            assert (await c.post("/engines/register", json={**ROW, "gpus": "0,1"})).status_code == 400
-            assert (await c.post("/engines/register", json={**ROW, "gpus": ["0"]})).status_code == 400
+            assert (await c.post("/engines/register", content=b"nope")).status_code == 422
+            assert (await c.post("/engines/register", json={"name": "fake"})).status_code == 422
+            assert (await c.post("/engines/register", json={**ROW, "gpus": "0,1"})).status_code == 422
+            assert (await c.post("/engines/register", json={**ROW, "gpus": ["0"]})).status_code == 422
+            assert (await c.post("/engines/register", json={**ROW, "base_model_sampling": "no"})).status_code == 422   # a lax bool would read "no" as False
             r = await c.post("/engines/register", json={**ROW, "gpus": None})   # not stated
             assert r.status_code == 200 and (await c.get("/engines")).json()["engines"][0]["gpus"] is None
-            assert (await c.delete("/engines/fake")).status_code == 204
+            assert (await c.delete("/engines/fake", params=GONE)).status_code == 204
             r = await c.post("/engines/register", json={**ROW, "name": "other"})
             assert r.status_code == 200
-            assert (await c.post("/engines/register", json=ROW)).status_code == 409
+            r = await c.post("/engines/register", json={**ROW, "name": "ghost"})
+            assert r.status_code == 409 and "not in the engines table" in r.json()["error"], r.text
     run(main())
 
 
@@ -114,14 +108,14 @@ def test_sdk_face_is_503_until_an_engine_registers_and_again_after_it_leaves(tmp
             r = await h.post("/api/v1/create_model", orjson.dumps({"session_id": "s"}))
             assert r.status_code == 503 and r.json()["error"] == "no engine registered", r.text
             assert r.json()["path"] == "/api/v1/create_model"
-            assert (await h.sdk.get("/health")).status_code == 503
+            assert (await h.sdk.get("/health")).status_code == 200   # the gateway's own health
             async with serve_uds(h.engine, h.engine_socket):
                 assert (await h.register()).status_code == 200
                 t0 = time.monotonic()
                 r = await h.post("/api/v1/create_model", orjson.dumps({"session_id": "s"}))
                 assert r.status_code == 200 and time.monotonic() - t0 < 1.0
                 assert (await h.sdk.get("/health")).status_code == 200
-                assert (await h.engines.delete("/engines/fake")).status_code == 204
+                assert (await h.control.delete("/engines/fake", params={"socket": h.engine_socket})).status_code == 204
                 t0 = time.monotonic()
                 r = await h.post("/api/v1/create_model", orjson.dumps({"session_id": "s"}))
                 assert r.status_code == 503 and time.monotonic() - t0 < 1.0
@@ -135,9 +129,9 @@ def test_unregister_on_a_worker_that_never_cached_the_row_returns_it(tmp_path):
     """The DELETE takes effect in the file whichever worker serves it; the row comes from the file, not the cache."""
     a, b = Registry(tmp_path / "engines.db"), Registry(tmp_path / "engines.db")
     a.register(**ROW)
-    row = b.unregister("fake")
+    row = b.unregister("fake", ROW["socket"])
     assert row is not None and row.pid == ROW["pid"] and row.gpus == ROW["gpus"]
-    assert a.unregister("fake") is None
+    assert a.unregister("fake", ROW["socket"]) is None
     a.refresh()
     assert a.rows() == []
 

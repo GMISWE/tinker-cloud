@@ -2,7 +2,7 @@
 import asyncio
 import logging
 import os
-from typing import Optional
+from typing import List, Optional
 
 import httpx
 
@@ -19,18 +19,20 @@ class RegisterClient:
         self._row = {"name": engine.name, "backend": backend, "gpus": engine.gpus, "socket": engine.socket,
                      "pid": os.getpid()}
         self._interval = engine.heartbeat_interval_s
-        # the gateway's engines listener takes the same API key as the SDK face (None: auth off)
+        # the gateway's control listener takes the same API key as the SDK face (None: auth off)
         _, key = auth.parsed_keys()
-        self._client = httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=engine.gateway_socket),
+        self._client = httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=engine.control_socket),
                                          base_url="http://gateway", timeout=5.0,
                                          headers={auth.api_key_header: key} if key else None)
         self._task: Optional[asyncio.Task] = None
         self.registered = asyncio.Event()
         self.refused = asyncio.Event()   # the gateway answered 4xx: a conflict or a bad row, not retried
 
-    def start(self, base_model_sampling: bool) -> None:
-        """Begin registering; `base_model_sampling`: the backend serves bare base_model samplers."""
+    def start(self, base_model_sampling: bool, supported_models: List[dict]) -> None:
+        """Begin registering; `base_model_sampling`: the backend serves bare base_model samplers;
+        `supported_models`: what get_server_capabilities lists for this engine."""
         self._row["base_model_sampling"] = base_model_sampling
+        self._row["supported_models"] = supported_models
         self._task = asyncio.create_task(self._run(), name=f"register-{self._name}")
 
     async def _run(self) -> None:
@@ -90,7 +92,8 @@ class RegisterClient:
             self._task = None
             if not self.refused.is_set():
                 try:
-                    await self._client.delete(f"/engines/{self._name}", timeout=1.0)
+                    await self._client.delete(f"/engines/{self._name}", params={"socket": self._row["socket"]},
+                                              timeout=1.0)
                 except httpx.HTTPError as exc:
                     logger.warning("Unregistering %s failed: %s", self._name, exc)
             self.registered.clear()

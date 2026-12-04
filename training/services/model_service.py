@@ -9,8 +9,8 @@ Handles:
 All model lifecycle operations delegate to the TrainingBackend instance.
 """
 import logging
-from datetime import datetime
-from typing import Dict, Any, List, Optional, Set, Tuple
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 from ..backends.base import BackendHandle, TrainingBackend
 from ..models.requests import OptimizerConfig
@@ -20,11 +20,18 @@ from ..storage import MetadataStorage
 from ..storage.sample_futures import SampleFutureStore
 from ..utils.model_config import check_model_code, detect_architecture, detect_num_gpus, remote_code_trusted
 
+if TYPE_CHECKING:
+    from ..core.task_manager import TaskManager   # core.task_manager imports this package
+
 logger = logging.getLogger(__name__)
 
 
 class DeleteInProgress(Exception):
     """A delete of this model is already running; this one did not start."""
+
+
+class CreateInProgress(Exception):
+    """This model's create is still running; this delete did not start."""
 
 
 class ModelService:
@@ -35,6 +42,9 @@ class ModelService:
         self.store = store
         self.sample_futures = sample_futures
         self._deleting: Set[str] = set()   # model ids whose backend delete is running
+        # model id -> when this engine accepted its create (ISO 8601, UTC), while the create task is queued or
+        # running (submit_create); the model's creation time is this, not the create's end
+        self._creating: Dict[str, str] = {}
 
     def require_optimizer(self, optimizer_config: OptimizerConfig) -> None:
         """Raises ValueError (a 400) naming the backend when it does not serve
@@ -43,6 +53,42 @@ class ModelService:
             raise ValueError(
                 f"optimizer family {optimizer_config.type!r} is not served by {type(self.backend).__name__}; "
                 f"{', '.join(sorted(self.backend.SUPPORTED_OPTIMIZERS))} are")
+
+    def submit_create(
+        self,
+        task_manager: "TaskManager",
+        *,
+        request_id: str,
+        operation: str,
+        model_id: str,
+        payload: Dict[str, Any],
+        task_func: Callable[[], Awaitable[Dict[str, Any]]],
+        seq_id: Optional[int] = None,
+    ) -> str:
+        """Queue the task that creates `model_id` and mark the model as creating until `task_func` ends:
+        delete_model refuses it instead of answering "unknown", which the gateway reads as a confirmed
+        delete. Returns the request id that owns the create.
+
+        The mark goes on after the submit, so a submit that raises leaves none, and a resend that
+        `create_task` answers with an earlier request adds none (that request's task owns its own).
+        It still precedes the task's first step: this method does not await. The mark carries the time
+        of this call, which create_model records as the model's creation time: a create can wait for
+        GPUs and take minutes, and the time it was accepted is what the gateway compares."""
+        accepted_at = datetime.now(timezone.utc).isoformat()
+
+        async def creating() -> Dict[str, Any]:
+            try:
+                return await task_func()
+            finally:
+                del self._creating[model_id]
+
+        owner = task_manager.create_task(
+            request_id=request_id, operation=operation, model_id=model_id,
+            payload=payload, task_func=creating, seq_id=seq_id,
+        )
+        if owner == request_id:
+            self._creating[model_id] = accepted_at
+        return owner
 
     async def create_model(
         self,
@@ -60,7 +106,8 @@ class ModelService:
         Create a new training model via the backend abstraction.
 
         `optimizer_config` passed `require_optimizer`; its record form is
-        stored with the model.
+        stored with the model. Runs inside the task `submit_create` queued for
+        `model_id`: the model's creation time is that submit's.
 
         Returns:
             Dict with model_id, base_model, lora_config, status
@@ -75,9 +122,9 @@ class ModelService:
             num_gpus = parallelism_config.get("num_gpus", num_gpus)
 
         # The backend reads everything else from the model's own config.json
-        # and its backend configuration (D17). The URI is an identity; the
-        # backend gets its own private area for this model, and weights arrive
-        # through load_weights (D9), never at create.
+        # and its backend configuration. The URI is an identity; the backend
+        # gets its own private area for this model, and weights arrive through
+        # load_weights, never at create.
         native_root = self.store.native_root(model_id)
 
         handle = await self.backend.create_model(
@@ -130,7 +177,7 @@ class ModelService:
                 "base_model": base_model,
                 "lora_config": lora_config,
                 "optimizer_config": optimizer_record,
-                "created_at": datetime.now().isoformat(),
+                "created_at": self._creating[model_id],   # create_model runs only inside submit_create's task
             }
             training_clients[model_id] = client_info
             if endpoint is not None:
@@ -170,6 +217,14 @@ class ModelService:
         except Exception:
             logger.exception("[%s] Could not release %s after its create failed", request_id, model_id)
 
+    def require_held(self, model_id: str, training_clients: Dict[str, Dict[str, Any]]) -> None:
+        """Raises CreateInProgress while the model's create task runs, KeyError when this engine holds no such
+        model: a delete or an unload is refused before it is queued."""
+        if model_id in self._creating:
+            raise CreateInProgress(f"Model {model_id}: a create is in progress")
+        if model_id not in training_clients:
+            raise KeyError(f"Model {model_id} not found")
+
     async def delete_model(
         self,
         model_id: str,
@@ -178,9 +233,9 @@ class ModelService:
     ) -> Dict[str, Any]:
         """Delete training client and release GPU resources. One delete per model runs at a time:
         another that arrives while it runs raises DeleteInProgress and never reaches the backend,
-        whose teardown would otherwise run twice (the model leaves `training_clients` only after it)."""
-        if model_id not in training_clients:
-            raise KeyError(f"Model {model_id} not found")
+        whose teardown would otherwise run twice (the model leaves `training_clients` only after it).
+        A model whose create task is still running (a create via load: its load too) raises CreateInProgress."""
+        self.require_held(model_id, training_clients)
         if model_id in self._deleting:
             raise DeleteInProgress(f"Model {model_id}: a delete is in progress")
 

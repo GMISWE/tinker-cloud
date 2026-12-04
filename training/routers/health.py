@@ -11,6 +11,9 @@ from fastapi import APIRouter, Depends, Request
 
 # from ..models.responses import ClientConfigResponse, HealthResponse, ServerCapabilities, ModelInfo
 from ..models.responses import (
+    CAPABILITIES_VERSION,
+    HEALTH_VERSION,
+    SERVER_FEATURES,
     ClientConfigResponse,
     ClientDynamicConfigResponse,
     HealthResponse,
@@ -39,16 +42,19 @@ router = APIRouter(
 @router.get("/health", response_model=HealthResponse)
 @router.get("/api/v1/health", response_model=HealthResponse)
 async def health(request: Request):
-    """Health for probes (keyless) and clients: live model ids only for a caller holding the API key."""
+    """Health for probes (keyless) and clients: live model ids, and when each was created, only for a
+    caller holding the API key."""
     training_clients = get_runtime(request).training_clients
     auth = get_auth(request)
+    keyed = auth.is_valid(request.headers.get(auth.header_name))
     return HealthResponse(
         status="healthy",
-        version="3.1.0",
+        version=HEALTH_VERSION,
         timestamp=datetime.now().isoformat(),
         ray_initialized=ray.is_initialized(),
         active_training_clients=len(training_clients),
-        model_ids=list(training_clients.keys()) if auth.is_valid(request.headers.get(auth.header_name)) else None,
+        model_ids=list(training_clients.keys()) if keyed else None,
+        model_created_at={m: c["created_at"] for m, c in training_clients.items()} if keyed else None,
         futures_count=TaskManager.inflight_count()
     )
 
@@ -97,8 +103,8 @@ async def get_server_capabilities(
 
     return ServerCapabilities(
         supported_models=supported_models,
-        features=["gradient_accumulation", "lora", "checkpointing"],
-        version="3.1.0"
+        features=SERVER_FEATURES,
+        version=CAPABILITIES_VERSION
     )
 
 

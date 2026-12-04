@@ -184,59 +184,63 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
                 refit_memory_ratio=self.config.refit_buffer_memory_ratio,
             )
             policy, policy_generation, cluster, inference_cluster, tokenizer, loss_fn, train_dp = components
-            inference_endpoints = _worker_server_roots(policy_generation)
-            if not colocated_inference and policy_generation is not None:
-                # The leader count is the contract the sampler relies on (D13):
-                # one HTTP server per TP group of the inference GPUs.
-                expected = self.config.inference_gpu_count // self.config.split_inference_tp
-                if len(inference_endpoints) != expected:
-                    raise BackendError(
-                        f"{len(inference_endpoints)} vLLM leader(s) reported, expected "
-                        f"{expected} (inference_gpus={self.config.inference_gpus}, "
-                        f"inference_tp={self.config.split_inference_tp})",
-                        backend="nemo_rl", operation="create_model",
+            try:
+                inference_endpoints = _worker_server_roots(policy_generation)
+                if not colocated_inference and policy_generation is not None:
+                    # One vLLM leader, so one HTTP server, per TP group of the inference GPUs.
+                    expected = self.config.inference_gpu_count // self.config.split_inference_tp
+                    if len(inference_endpoints) != expected:
+                        raise BackendError(
+                            f"{len(inference_endpoints)} vLLM leader(s) reported, expected "
+                            f"{expected} (inference_gpus={self.config.inference_gpus}, "
+                            f"inference_tp={self.config.split_inference_tp})",
+                            backend="nemo_rl", operation="create_model",
+                        )
+
+                handle = NemoRLHandle(
+                    model_id=model_id,
+                    backend_type="nemo_rl",
+                    # vLLM max_model_len equals the policy's max_total_sequence_length
+                    context_length=config_dict["policy"]["max_total_sequence_length"],
+                    max_topk_logprobs=self.config.vllm_max_logprobs,
+                    policy=policy,
+                    policy_generation=policy_generation,
+                    cluster=cluster,
+                    inference_cluster=inference_cluster,
+                    train_dp=train_dp,
+                    http_pool=self._http_pool,
+                    config=config_dict,
+                    tokenizer=tokenizer,
+                    loss_fn=loss_fn,
+                    hf_path=hf_path,
+                    colocated_inference=colocated_inference,
+                    refit_memory_ratio=self.config.refit_buffer_memory_ratio,
+                    created_at=datetime.now().isoformat(),
+                    training_run_id=model_id,
+                    debug_train_only=debug_train_only,
+                    staleness_k=staleness_k,
+                    inference_endpoints=inference_endpoints,
+                )
+                if staleness_k > 0:
+                    logger.info(
+                        "[%s] NEMORL_STALENESS_K=%d: inference-engine refit deferred "
+                        "while latest - synced <= k; ver(S) certified per sample",
+                        request_id, staleness_k,
                     )
 
-            handle = NemoRLHandle(
-                model_id=model_id,
-                backend_type="nemo_rl",
-                # vLLM max_model_len == policy max_total_sequence_length (GAP-003)
-                context_length=(config_dict.get("policy") or {}).get("max_total_sequence_length"),
-                max_topk_logprobs=self.config.vllm_max_logprobs,
-                policy=policy,
-                policy_generation=policy_generation,
-                cluster=cluster,
-                inference_cluster=inference_cluster,
-                train_dp=train_dp,
-                http_pool=self._http_pool,
-                config=config_dict,
-                tokenizer=tokenizer,
-                loss_fn=loss_fn,
-                hf_path=hf_path,
-                colocated_inference=colocated_inference,
-                refit_memory_ratio=self.config.refit_buffer_memory_ratio,
-                created_at=datetime.now().isoformat(),
-                training_run_id=model_id,
-                debug_train_only=debug_train_only,
-                staleness_k=staleness_k,
-                inference_endpoints=inference_endpoints,
-            )
-            if staleness_k > 0:
-                logger.info(
-                    "[%s] NEMORL_STALENESS_K=%d: inference-engine refit deferred "
-                    "while latest - synced <= k; ver(S) certified per sample",
-                    request_id, staleness_k,
-                )
 
+                if is_vlm_config(raw_config):
+                    from .image_utils import ImagePreprocessor
+                    handle.image_preprocessor = ImagePreprocessor(hf_path)
+                    logger.info("[%s] VLM detected: %s", request_id, hf_path)
 
-            if is_vlm_config(raw_config):
-                from .image_utils import ImagePreprocessor
-                handle.image_preprocessor = ImagePreprocessor(hf_path)
-                logger.info("[%s] VLM detected: %s", request_id, hf_path)
-
-            self._open_scheduler(handle)
-            logger.info("[%s] NeMo RL model %s created successfully", request_id, model_id)
-            return handle
+                self._open_scheduler(handle)
+                logger.info("[%s] NeMo RL model %s created successfully", request_id, model_id)
+                return handle
+            except BaseException:
+                # No handle reaches the service, so nothing else can release this model.
+                await asyncio.to_thread(_release_clusters, inference_cluster, cluster)
+                raise
 
         except BackendError:
             raise
@@ -791,9 +795,7 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
             finally:
                 # Release the placement groups even when a shutdown above raised; a named group
                 # left to the garbage collector blocks the next create_model (BUG-014).
-                for cluster in (handle.inference_cluster, handle.cluster):
-                    if cluster is not None:
-                        await asyncio.to_thread(cluster.shutdown)
+                await asyncio.to_thread(_release_clusters, handle.inference_cluster, handle.cluster)
 
             handle.torn_down = True
             logger.info("NeMo RL model %s deleted", handle.model_id)
@@ -1353,9 +1355,16 @@ def _init_nemo_rl_components(
     except BaseException:
         # A half-built model must not keep its placement groups: the next
         # create_model would see fewer free GPUs than the pod has.
-        for c in (inference_cluster, cluster):
-            c.shutdown() if c is not None else None
+        _release_clusters(inference_cluster, cluster)
         raise
+
+
+def _release_clusters(*clusters: Any) -> None:
+    """Remove the clusters' placement groups (`RayVirtualCluster.shutdown`). Ray force-kills the actors
+    placed in a removed group (`ray.util.remove_placement_group`), so the policy and vLLM workers go too."""
+    for cluster in clusters:
+        if cluster is not None:
+            cluster.shutdown()
 
 
 def _build_components(

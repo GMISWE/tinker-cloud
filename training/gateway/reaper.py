@@ -1,7 +1,7 @@
 """
 One task per model being freed.
 
-The session reaper's tick and the server's shutdown schedule frees; neither
+The reaper's tick and the server's shutdown schedule frees; neither
 waits on one. A model whose backend delete is stuck (a hung op holding the
 group) holds only its own task: the other expired models are still freed on
 schedule, and shutdown cancels the stuck free, then frees every live model at
@@ -14,7 +14,7 @@ from typing import Awaitable, Callable, Collection, Dict, Iterable, List, Tuple
 logger = logging.getLogger(__name__)
 
 FreeFn = Callable[[str, str], Awaitable[None]]      # (model_id, reason) -> None; never raises
-Expired = Iterable[Tuple[str, List[str]]]            # (session_id, its model ids)
+Expired = Iterable[Tuple[str, List[str]]]            # (why they are reaped, the model ids)
 
 
 class ModelReaper:
@@ -44,27 +44,29 @@ class ModelReaper:
         return task is not None and not task.done()
 
     def tick(self, expired: Expired, live: Collection[str]) -> int:
-        """Schedule a free for every live model of an expired session that is not already being
-        freed, and return at once. Returns, and logs, how many frees it started."""
+        """Schedule a free for every live reaped model that is not already being freed, and return
+        at once. Returns, and logs per reason, how many frees it started."""
         n = 0
-        for session_id, model_ids in expired:
+        for reason, model_ids in expired:
             starting = [m for m in model_ids if m in live and not self._freeing(m)]
             if starting:
-                logger.warning("Session %s expired: freeing %d model(s)", session_id, len(starting))
+                logger.warning("%s: freeing %d model(s)", reason, len(starting))
             for model_id in starting:
-                self.free(model_id, f"session {session_id} expired")
+                self.free(model_id, reason)
             n += len(starting)
         return n
 
     async def run_forever(self, interval_s: float, expired: Callable[[], Expired],
-                          live: Callable[[], Collection[str]]) -> None:
-        """A tick every `interval_s`; a tick that raises is logged, not fatal."""
+                          live: Callable[[], Collection[str]], then: Callable[[], Awaitable[None]]) -> None:
+        """Every `interval_s`, a tick and then `then`, which queues what a later tick claims. A pass that
+        raises is logged, not fatal; a tick that raises skips that pass's `then`."""
         while True:
             await asyncio.sleep(interval_s)
             try:
                 self.tick(expired(), live())
+                await then()
             except Exception:  # pylint: disable=broad-except
-                logger.exception("Session reaper tick failed")
+                logger.exception("Reaper pass failed")
 
     async def shutdown(self, model_ids: Iterable[str], reason: str = "shutdown") -> None:
         """Cancel every free in flight, wait for them to end, then free every
