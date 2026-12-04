@@ -218,8 +218,11 @@ class AuthConfig(BaseModel):
 
     @validator("api_key", always=True)
     def validate_api_key(cls, v):
-        """Production needs a key and refuses the dev key among the keys the setting names."""
+        """Production needs a key and refuses the dev key among the keys the setting names. A key is ASCII:
+        the gateway and the engine read the header as latin-1, so a non-ASCII key could never match."""
         keys = split_csv_setting(v)
+        if not v.isascii():
+            raise ValueError("An API key must be ASCII: a request header carries it as latin-1 bytes")
         if not keys or DEV_API_KEY in keys:
             if is_production():
                 raise ValueError("Production requires a secure API key")

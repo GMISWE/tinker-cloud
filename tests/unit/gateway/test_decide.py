@@ -1,6 +1,5 @@
 """The decision returns a destination or a status, never bytes, and never awaits."""
 import asyncio
-import hmac
 
 import orjson
 
@@ -67,11 +66,8 @@ def test_only_forward_opens_engine_connections():
     assert inspect.isclass(forward.Pool) and inspect.isclass(forward.AiohttpClient)
 
 
-def test_the_gateway_compares_every_configured_key_in_constant_time(monkeypatch):
+def test_the_gateway_compares_every_configured_key_in_constant_time(compared_keys):
     """A set lookup (`key in keys`) passes every other test here; it calls compare_digest for no key."""
-    compared = []
-    real = hmac.compare_digest
-    monkeypatch.setattr(hmac, "compare_digest", lambda a, b: compared.append(b) or real(a, b))
     registry, store = Registry(), SessionStore(None)
     d = Decider({API_KEY, "tml-second"}, "X-API-Key", registry, config().engines, SamplerCache(store), store)
 
@@ -85,4 +81,4 @@ def test_the_gateway_compares_every_configured_key_in_constant_time(monkeypatch)
     assert d.key_valid(key(API_KEY.encode()))
     assert not d.key_valid(key(b"tml-wrong"))
     assert not d.key_valid([])                                                               # no key header
-    assert len(compared) == 12 and set(compared) == {API_KEY.encode(), b"tml-second"}
+    assert len(compared_keys) == 12 and set(compared_keys) == {API_KEY.encode(), b"tml-second"}

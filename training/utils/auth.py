@@ -15,8 +15,8 @@ logger = logging.getLogger(__name__)
 
 
 def key_matches(provided: str, keys: AbstractSet[str]) -> bool:
-    """Whether `provided` is one of `keys`. Every key is compared, each in constant time
-    (`hmac.compare_digest`), so how long the check takes does not depend on the content of `provided`."""
+    """Whether `provided` is one of `keys`. Every configured key is compared, with no early return on a match,
+    and each comparison (`hmac.compare_digest`) does not stop at the first byte that differs."""
     matched = False
     for key in keys:
         matched |= hmac.compare_digest(provided.encode(), key.encode())

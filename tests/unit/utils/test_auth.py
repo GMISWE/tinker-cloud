@@ -1,6 +1,5 @@
 """utils.auth: the valid keys are AuthConfig.parsed_keys(), the one reading of the key setting that the
 engine and the gateway share; no part of a key reaches the logs."""
-import hmac
 import logging
 
 import pytest
@@ -25,6 +24,14 @@ def test_a_rejected_key_is_not_logged(caplog):
     assert "Invalid API key" in caplog.text and "tml-real" not in caplog.text
 
 
+@pytest.mark.parametrize("setting", ["tml-a,tml-ä", "tml-\udcff"])   # non-ASCII; invalid UTF-8 from the environment
+def test_a_non_ascii_key_is_refused_at_config_load(setting):
+    """Accepted, a key that does not encode (a lone surrogate from an environment variable's invalid UTF-8) made
+    key_matches raise on every request: a 500 where a 200 or 401 was due."""
+    with pytest.raises(ValueError, match="must be ASCII"):
+        AuthConfig(api_key=setting)
+
+
 def test_a_key_matches_only_a_configured_key_whole():
     keys = {"tml-a", "tml-b", "tml-c"}
     assert key_matches("tml-b", keys)                                       # right key, one of several
@@ -36,12 +43,9 @@ def test_a_key_matches_only_a_configured_key_whole():
     assert not key_matches("tml-\u00e4", keys)
 
 
-def test_the_engine_compares_every_configured_key_in_constant_time(monkeypatch):
+def test_the_engine_compares_every_configured_key_in_constant_time(compared_keys):
     """A set lookup (`key in valid_keys`) passes every other test here; it calls compare_digest for no key."""
-    compared = []
-    real = hmac.compare_digest
-    monkeypatch.setattr(hmac, "compare_digest", lambda a, b: compared.append(b) or real(a, b))
     auth = APIKeyAuth(AuthConfig(api_key="tml-a,tml-b"))
     assert auth.is_valid("tml-b")
     assert not auth.is_valid("tml-x")
-    assert sorted(compared) == [b"tml-a", b"tml-a", b"tml-b", b"tml-b"]
+    assert sorted(compared_keys) == [b"tml-a", b"tml-a", b"tml-b", b"tml-b"]
