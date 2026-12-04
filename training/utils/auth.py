@@ -5,7 +5,7 @@ This module provides API key verification and authentication helpers.
 """
 import hmac
 import logging
-from typing import AbstractSet, Optional
+from typing import AbstractSet, Mapping, Optional
 
 from fastapi import HTTPException
 
@@ -74,63 +74,10 @@ class APIKeyAuth:
             detail="Invalid API key"
         )
 
+    def key_in(self, headers: Mapping[str, str]) -> Optional[str]:
+        """The key a request carries: its `api_key_header` header (Starlette's headers match the name in any case)."""
+        return headers.get(self.header_name)
+
     def is_valid(self, provided_key: Optional[str]) -> bool:
         """The decision verify() makes, as a boolean that logs nothing (for routes that also serve keyless callers)."""
         return not self.enabled or (bool(provided_key) and key_matches(provided_key, self.valid_keys))
-
-    def add_key(self, api_key: str) -> None:
-        """
-        Add a new valid API key.
-
-        Args:
-            api_key: API key to add
-        """
-        self.valid_keys.add(api_key)
-        logger.info("Added an API key")
-
-    def remove_key(self, api_key: str) -> bool:
-        """
-        Remove an API key.
-
-        Args:
-            api_key: API key to remove
-
-        Returns:
-            True if key was removed, False if not found
-        """
-        if api_key in self.valid_keys:
-            self.valid_keys.remove(api_key)
-            logger.info("Removed an API key")
-            return True
-        return False
-
-    def list_keys(self) -> list[str]:
-        """
-        List all configured API keys (masked).
-
-        Returns:
-            List of masked API keys
-        """
-        return [f"{key[:8]}..." for key in self.valid_keys]
-
-
-# Helper function for backward compatibility
-def verify_api_key(
-    x_api_key: Optional[str] = None,
-    valid_api_key: str = "tml-dev-key"
-) -> None:
-    """
-    Simple API key verification function.
-
-    This is a lightweight wrapper for backward compatibility with
-    the existing api.py implementation.
-
-    Args:
-        x_api_key: Provided API key
-        valid_api_key: Expected API key
-
-    Raises:
-        HTTPException: If API key is invalid
-    """
-    if not x_api_key or x_api_key != valid_api_key:
-        raise HTTPException(status_code=401, detail="Invalid API key")

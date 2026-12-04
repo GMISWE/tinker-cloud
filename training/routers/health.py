@@ -46,7 +46,7 @@ async def health(request: Request):
     caller holding the API key."""
     training_clients = get_runtime(request).training_clients
     auth = get_auth(request)
-    keyed = auth.is_valid(request.headers.get(auth.header_name))
+    keyed = auth.is_valid(auth.key_in(request.headers))
     return HealthResponse(
         status="healthy",
         version=HEALTH_VERSION,

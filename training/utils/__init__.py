@@ -3,7 +3,7 @@ Utility modules for the training API.
 
 Authentication, backend-agnostic model helpers, and common helpers.
 """
-from .auth import APIKeyAuth, verify_api_key
+from .auth import APIKeyAuth
 from .helpers import (
     set_engine_name,
     valid_engine_name,
@@ -25,7 +25,6 @@ from .model_config import (
 __all__ = [
     # Auth
     "APIKeyAuth",
-    "verify_api_key",
     # Helpers
     "set_engine_name",
     "valid_engine_name",
