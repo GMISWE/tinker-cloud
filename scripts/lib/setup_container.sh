@@ -155,12 +155,15 @@ SETUPTOOLS_SCM_PRETEND_VERSION=${SETUPTOOLS_SCM_PRETEND_VERSION:-0.1.0} \
 #  wire, zstd request bodies, pyqwest transport; orjson also the server's
 #  response encoder; chz/termcolor/blobfile/tiktoken/pyrage/tml-renderers: cookbook; sympy/
 #  pylatexenc/math-verify: math_rl recipe extras; pytest-timeout: the suites'
-#  per-test limit, pyproject [tool.pytest.ini_options]). All pure Python or
+#  per-test limit, pyproject [tool.pytest.ini_options]; aiohttp: the gateway's client to the engine, the
+#  version .github/server-requirements.txt pins, which the bundle does not carry; the automodel image ships
+#  3.14.3 and the verl image 3.14.1, which the advisories aiohttp 3.14.4's release notes list affect; nemo_rl
+#  and miles not read). All pure Python or
 #  self-contained wheels: none pulls torch, transformers or numpy along.
 $PIP install -q distro pyqwest orjson 'zstandard>=0.24' 'protobuf>=4.21' click \
   chz termcolor blobfile tiktoken cloudpickle rich anyio \
   'httpx[http2]' sympy pylatexenc math-verify pytest-timeout \
-  sniffio 'pyrage>=1.4.0' 'tml-renderers>=0.4.0'
+  sniffio 'pyrage>=1.4.0' 'tml-renderers>=0.4.0' 'aiohttp==3.14.5'
 # every requirement the SDK and the cookbook declare is installed; names only,
 # the image pins its own versions. A new upstream dependency stops setup here,
 # named, instead of as an import traceback later.
