@@ -319,14 +319,19 @@ class SessionStore:
 
     # ------------------------------------------------------------------ models
 
-    def add_model(self, session_id: str, model_id: str, model_seq_id: int, base_model: Optional[str], engine: str) -> None:
+    def add_model(self, session_id: str, model_id: str, model_seq_id: int, base_model: Optional[str], engine: str) -> Optional[str]:
         """Record a model at submit, and one more request pending for it from this worker: a retried
         create-via-load, or another load racing it, finds the row the first one wrote and leaves it as
         it is. settle_model ends each request. A create the engine fails later is dropped when the
         engine reports it (a report that itself fails leaves the row to its delete or the reaper); a
         delete of a model the engine never had gets the engine's 404 and drops the row, unless a running
-        worker waited on a create for it when the delete was sent or still does."""
+        worker waited on a create for it when the delete was sent or still does. Returns an existing model
+        id when a different model already uses the sequence in the session."""
         with self._transaction():
+            rows = self._read("SELECT model_id FROM session_models WHERE session_id = ? AND model_seq_id = ?",
+                              (session_id, model_seq_id))
+            if rows and rows[0][0] != model_id:
+                return rows[0][0]
             self._write("INSERT INTO session_models (session_id, model_id, model_seq_id, base_model, created_at, engine, confirmed) "
                         "VALUES (?, ?, ?, ?, ?, ?, 0) ON CONFLICT (session_id, model_id) DO NOTHING",
                         (session_id, model_id, model_seq_id, base_model, _now(), engine))
@@ -335,6 +340,7 @@ class SessionStore:
                             "ON CONFLICT (model_id) DO NOTHING", (model_id, engine))
             self._write("INSERT INTO model_requests (model_id, worker, pending) VALUES (?, ?, 1) "
                         "ON CONFLICT (model_id, worker) DO UPDATE SET pending = pending + 1", (model_id, _worker()))
+        return None
 
     def settle_model(self, model_id: str, accepted: Optional[bool]) -> None:
         """A request add_model counted has its answer. True: the engine accepted it, and the row stays.
