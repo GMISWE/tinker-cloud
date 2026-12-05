@@ -258,8 +258,11 @@ class Decider:
             req = CreateModelRequest.model_validate(doc)
         except ValidationError:
             return Route(engine, [])
-        if not self._sessions.exists(req.session_id):
+        session = self._sessions.get_session(req.session_id)
+        if session is None:
             return Reject(404, f"Session not found: {req.session_id}")
+        if session.finished_at is not None:
+            return Reject(410, f"Session finished ({session.finish_reason}): {req.session_id}")
         model_id = mint_id("model", engine.name)
         return Route(engine, [(_MODEL_ID_HEADER, model_id.encode())],
                      record=ModelRecord(model_id, req.session_id, req.model_seq_id, req.base_model))
