@@ -37,6 +37,7 @@ jobs:
       - run: scripts/lib/slurm_test.sh
       - run: scripts/lib/run_tree_test.sh
       - run: scripts/lib/server_health_test.sh
+      - run: scripts/lib/setup_pins_test.sh
       # the runner ships shellcheck; `source=` directives resolve from the repo root
       - run: shellcheck -S warning $(git ls-files '*.sh')
 

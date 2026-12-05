@@ -1,6 +1,8 @@
 # The packages CI installs to run the server's tests (lint.yml's tests and conformance jobs), and the constraints
 # under which the conformance job installs the tinker SDK. Each `==` pin follows the pod image:
-# scripts/pod_state.sh reads them here and prints the pod's version of each.
+# scripts/pod_state.sh reads them here and prints the pod's version of each. A package that
+# scripts/lib/setup_container.sh installs at an exact version goes the other way: the pod gets the pin's
+# version, and scripts/lib/setup_pins_test.sh keeps the two copies equal.
 --index-url https://download.pytorch.org/whl/cpu
 --extra-index-url https://pypi.org/simple
 pytest
@@ -9,7 +11,7 @@ uvicorn==0.38.0
 fastapi==0.141.1
 pydantic==2.12.3
 httpx==0.27.2
-aiohttp==3.14.3
+aiohttp==3.14.5
 huggingface_hub==1.9.2
 safetensors
 numpy
