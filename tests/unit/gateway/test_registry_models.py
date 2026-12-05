@@ -71,6 +71,23 @@ def test_the_model_is_recorded_before_the_engine_answers_and_dropped_on_its_404(
     run(main())
 
 
+def test_a_second_create_with_the_same_model_seq_id_does_not_reach_the_engine(tmp_path):
+    async def main():
+        h = Harness(str(tmp_path))
+        try:
+            async with serve_uds(h.engine, h.engine_socket):
+                await h.register()
+                sid = await h.create_session()
+                first = await h.post_json("/api/v1/create_model", _create(sid))
+                assert first.status_code == 200, first.text
+                second = await h.post_json("/api/v1/create_model", _create(sid))
+                assert second.status_code == 400 and "model_seq_id 0" in second.json()["error"], second.text
+                assert [r["path"] for r in h.engine.requests].count("/api/v1/create_model") == 1
+        finally:
+            await h.close()
+    run(main())
+
+
 def test_a_forged_model_id_header_is_dropped_and_the_minted_id_is_the_one_recorded(tmp_path):
     async def main():
         h = Harness(str(tmp_path))

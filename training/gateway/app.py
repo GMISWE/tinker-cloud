@@ -201,7 +201,9 @@ class Gateway:
             return _create_in_progress(decision.drop_model, path)
         if decision.record is not None:
             r = decision.record
-            self.store.add_model(r.session_id, r.model_id, r.model_seq_id, r.base_model, decision.engine.name)
+            duplicate = self.store.add_model(r.session_id, r.model_id, r.model_seq_id, r.base_model, decision.engine.name)
+            if duplicate is not None:
+                return _error(400, f"model_seq_id {r.model_seq_id} is already used by model {duplicate}", path)
         accepted: Optional[bool] = None   # the engine's answer to a create this request recorded; None: none came
         gone = False                      # the engine's answer confirms the delete this request carried
         send = functools.partial(forward, self.pool.client_for(decision.engine), method, routing.wire_path(path), query, headers,
