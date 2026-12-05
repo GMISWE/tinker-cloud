@@ -20,7 +20,7 @@ def engine_loss(data, logits):
     row per input token of the batch, sequences back to back."""
     backend = VerlBackend()
     handle = VerlHandle(model_id="m", backend_type="verl", config={"engine": ENGINE}, trainer_config=None)  # unread here
-    td = backend._to_tensordict(handle, data, "cross_entropy")
+    td = backend._to_tensordict(handle, data, "cross_entropy", loss_fn_config=None)
     offsets = td["input_ids"].offsets()
     if "target_tokens" in td.keys():
         columns = _loss_dispatch(student_logits=logits.unsqueeze(0), data=td, loss_name="cross_entropy")
