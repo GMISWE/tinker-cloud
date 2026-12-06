@@ -1,5 +1,7 @@
 """PassManager: pipelines, refusal policies, level accounting, hole conservation."""
 
+from dataclasses import fields
+
 from lift import ir
 from lift.ir_test import NEMO, TINKER, VERL, _prog
 from lift.passes import (
@@ -7,7 +9,7 @@ from lift.passes import (
     PERMISSIVE_PIPELINE,
     default_registry,
 )
-from lift.pm import ELevel, PassManager, parse_pipeline
+from lift.pm import ELevel, Outcome, PassManager, parse_pipeline
 
 
 def _pm(pipeline: str) -> PassManager:
@@ -48,6 +50,15 @@ def test_nemo_leak_refused_with_witness_by_default():
     assert rec.refusal.witness["_"] == "Nested"
     assert out.loss == NEMO  # untouched
     assert rpt.leaks == ("mb",)
+
+
+def test_any_node_can_be_a_refusal_witness():
+    """Outcome.refused reads the witness's loc. LinearLR, WarmupLR, Truncate and 16 other node
+    classes declared none, so refusing one of them raised AttributeError instead of refusing."""
+    nodes = [c for c in vars(ir).values() if isinstance(c, type) and issubclass(c, ir.Node) and c is not ir.Node]
+    assert [c.__name__ for c in nodes if "loc" not in {f.name for f in fields(c)}] == []
+    sched = ir.LinearLR(2e-4, loc=ir.Loc("sft.yaml", "policy.scheduler"))
+    assert Outcome.refused("no LR scheduler", sched).refusal.provenance == "sft.yaml:policy.scheduler"
 
 
 def test_nemo_repair_policy_yields_global_mean_at_e2():
