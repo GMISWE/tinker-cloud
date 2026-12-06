@@ -348,3 +348,110 @@ class TestBootSweep:
         d.mkdir(parents=True)
         (d / "stray.json").write_text(json.dumps({"path": "tinker://m/weights/x"}))
         assert store.records("m") == [] and store.sweep_pending() == 0
+
+
+class TestResave:
+    """A save under the name of an existing checkpoint (the SDK's "latest" pattern) leaves that checkpoint whole
+    until the new save completes."""
+
+    def _saved(self, store, text, user_metadata=None):
+        """A completed weights checkpoint "latest" of model m holding `text`."""
+        options = CheckpointSaveOptions(ttl_seconds=None, overwrite=True, user_metadata=user_metadata)
+        t = store.begin_save("m", W, "latest", options=options, optimizer_config=ADAMW)
+        (t.root / "weights").write_text(text)
+        store.complete(t.ref)
+        return t
+
+    def test_a_failed_resave_leaves_the_old_checkpoint_as_it_was(self, store):
+        """begin_save removed the old bytes before the new save ran, so a re-save that failed lost both."""
+        old = self._saved(store, "v1", user_metadata={"run": "first"})
+        record = store.get(old.ref)
+        new = store.begin_save("m", W, "latest", options=SAVE_OPTIONS, optimizer_config=ADAMW)
+        (new.root / "weights").write_text("half of v2")
+        store.fail(new.ref, "disk full")
+        assert (store.require(old.ref) / "weights").read_text() == "v1"
+        assert store.get(old.ref) == record   # its status, counter and user_metadata, as before the re-save
+        assert list((store.model_dir("m") / ".replaced").glob("*")) == []
+
+    def test_a_completed_resave_replaces_the_bytes_and_keeps_none_aside(self, store):
+        """Catches a complete() that leaves the replaced checkpoint's bytes under .replaced/ for good."""
+        self._saved(store, "v1")
+        new = store.begin_save("m", W, "latest", options=SAVE_OPTIONS, optimizer_config=ADAMW)
+        (new.root / "weights").write_text("v2")
+        store.complete(new.ref)
+        assert [p.name for p in store.require(new.ref).iterdir()] == ["weights"]
+        assert (store.require(new.ref) / "weights").read_text() == "v2"
+        rec = store.get(new.ref)
+        assert rec["step"] == 2 and "replaces" not in rec and "replaced_root" not in rec
+        assert list((store.model_dir("m") / ".replaced").glob("*")) == []
+
+    def test_a_resave_cut_off_by_a_restart_puts_the_old_checkpoint_back(self, store, tmp_path):
+        """sweep_pending marked the interrupted re-save failed, and its begin_save had removed the old bytes."""
+        old = self._saved(store, "v1")
+        new = store.begin_save("m", W, "latest", options=SAVE_OPTIONS, optimizer_config=ADAMW)
+        (new.root / "weights").write_text("half of v2")
+        fresh = CheckpointStore(store.base, MetadataStorage(tmp_path / "meta"))  # a restart
+        assert fresh.sweep_pending() == 1
+        assert (fresh.require(old.ref) / "weights").read_text() == "v1"
+        assert fresh.get(old.ref)["step"] == 1
+        assert not (fresh.model_dir("m") / ".replaced").exists()
+
+    def test_a_crash_before_the_old_bytes_moved_aside_keeps_them(self, store, tmp_path, monkeypatch):
+        """The pending record names bytes kept aside before they move; the restart must not take the root, which
+        still holds them, for the new save's bytes."""
+        old = self._saved(store, "v1")
+
+        class Crash(BaseException):
+            """The process dying here: no handler of the store's runs."""
+
+        def crash(*_args):
+            raise Crash
+        monkeypatch.setattr(type(old.root), "rename", crash)
+        with pytest.raises(Crash):
+            store.begin_save("m", W, "latest", options=SAVE_OPTIONS, optimizer_config=ADAMW)
+        monkeypatch.undo()
+        assert store.get(old.ref)["status"] == "pending"
+        fresh = CheckpointStore(store.base, MetadataStorage(tmp_path / "meta"))
+        assert fresh.sweep_pending() == 1
+        assert (fresh.require(old.ref) / "weights").read_text() == "v1"
+
+    def test_a_directory_that_cannot_be_prepared_puts_the_old_checkpoint_back_at_once(self, store, monkeypatch):
+        """begin_save writes the pending record first; a move that raises would leave it pending, the name refused
+        to every save, until a restart."""
+        old = self._saved(store, "v1")
+        record = store.get(old.ref)
+
+        def stuck(*_args):
+            raise OSError(5, "Input/output error")
+        monkeypatch.setattr(type(old.root), "rename", stuck)
+        with pytest.raises(OSError, match="Input/output error"):
+            store.begin_save("m", W, "latest", options=SAVE_OPTIONS, optimizer_config=ADAMW)
+        monkeypatch.undo()
+        assert store.get(old.ref) == record and (store.require(old.ref) / "weights").read_text() == "v1"
+
+    def test_a_crash_after_the_old_bytes_came_back_keeps_them(self, store, tmp_path, monkeypatch):
+        """fail() puts the bytes back before the record; repeating it after a crash between the two must not
+        remove the bytes it already put back."""
+        old = self._saved(store, "v1")
+        new = store.begin_save("m", W, "latest", options=SAVE_OPTIONS, optimizer_config=ADAMW)
+        (new.root / "weights").write_text("half of v2")
+
+        def crash(*_args, **_kwargs):
+            raise OSError(30, "Read-only file system")
+        monkeypatch.setattr(MetadataStorage, "save_checkpoint", crash)
+        with pytest.raises(OSError, match="Read-only file system"):
+            store.fail(new.ref, "disk full")   # the bytes are back, the record could not be written
+        monkeypatch.undo()
+        assert (store.root(old.ref) / "weights").read_text() == "v1"
+        fresh = CheckpointStore(store.base, MetadataStorage(tmp_path / "meta"))
+        assert fresh.sweep_pending() == 1
+        assert (fresh.require(old.ref) / "weights").read_text() == "v1"
+
+    def test_a_save_in_flight_is_not_replaced(self, store):
+        """With overwrite, a second save of a pending name took the place of the first; the first's complete()
+        would then have settled the second's record."""
+        pending = store.begin_save("m", W, "c1", options=SAVE_OPTIONS, optimizer_config=ADAMW)
+        (pending.root / "weights").write_text("in flight")
+        with pytest.raises(CheckpointExists, match="still being saved"):
+            store.begin_save("m", W, "c1", options=SAVE_OPTIONS, optimizer_config=ADAMW)
+        assert (pending.root / "weights").read_text() == "in flight" and store.get(pending.ref)["step"] == 1

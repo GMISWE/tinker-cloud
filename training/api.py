@@ -102,7 +102,8 @@ def create_app(config: TrainingConfig) -> FastAPI:
         metadata_storage.sweep_temp_files()   # before any writer runs
         swept = checkpoint_store.sweep_pending()
         if swept:
-            logger.warning("Marked %d checkpoint save(s) interrupted by the last shutdown as failed", swept)
+            logger.warning("Failed %d checkpoint save(s) interrupted by the last shutdown; each that replaced a "
+                           "checkpoint put it back", swept)
         application.state.checkpoint_sweeper = asyncio.create_task(checkpoint_store.sweep_forever())
         logger.info("Checkpoint base: %s", config_obj.storage.checkpoint_base)
 

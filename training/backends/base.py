@@ -324,8 +324,9 @@ class TrainingBackend(ABC, Generic[H]):
         the engine can write one, optimizer state wherever it can be restored,
         and the cross-backend interchange adapter (training/checkpoints/
         interchange.py) so another engine can import it. `step` is the store's
-        per-model counter for this save, unique for the life of the model --
-        the label for counter-named native artifacts (Megatron iter_*). It is
+        per-model counter for this save, held by no other checkpoint the store
+        records -- the label for counter-named native artifacts (Megatron
+        iter_*; CheckpointStore.next_step says which values return). It is
         None, and `persist` False, for an ephemeral sampler save: the weights
         already reached the inference engine and nothing need be written.
 
