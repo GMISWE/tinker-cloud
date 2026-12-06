@@ -2,6 +2,7 @@
 and a delete that arrives while the create runs is refused, not answered as an unknown model."""
 import asyncio
 import sqlite3
+import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -106,6 +107,24 @@ def test_a_backend_that_needs_gpus_is_still_refused_on_a_machine_with_none(make_
     with pytest.raises(RuntimeError, match="set NUM_GPUS"):
         asyncio.run(_create(service, MetadataStorage(tmp_path / "meta"), clients, runs))
     assert backend.given is None and clients == {} and backend._models == {}
+
+
+def test_gpu_detection_runs_off_the_event_loop(make_service, tmp_path, monkeypatch):
+    """Catches detect_num_gpus() called on the event loop: its nvidia-smi fallback can wait out a 5 s
+    timeout there, and every request the engine serves waits with it."""
+    class NeedsGpus(_Recording):
+        needs_gpus = True
+
+    detected_on = []
+
+    def detect():
+        detected_on.append(threading.current_thread())
+        return 2
+    monkeypatch.setattr("tinkercloud.training.services.model_service.detect_num_gpus", detect)
+    backend = NeedsGpus()
+    service, clients, runs = make_service(backend), {}, {}
+    asyncio.run(_create(service, MetadataStorage(tmp_path / "meta"), clients, runs))   # its loop runs on this thread
+    assert backend.given == 2 and len(detected_on) == 1 and detected_on[0] is not threading.current_thread()
 
 
 def test_a_create_that_works_registers_the_model(make_service, tmp_path):
