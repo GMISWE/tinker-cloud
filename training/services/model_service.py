@@ -8,6 +8,7 @@ Handles:
 
 All model lifecycle operations delegate to the TrainingBackend instance.
 """
+import asyncio
 import logging
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
@@ -117,7 +118,9 @@ class ModelService:
         # Whichever backend loads the model, its repository's code runs only for a model the operator trusts.
         await check_model_code(self.backend, base_model)
 
-        num_gpus = detect_num_gpus() if self.backend.needs_gpus else 0
+        # in a thread: its nvidia-smi fallback can wait out a 5 s timeout, and on the event loop
+        # that wait would hold every request the engine is serving
+        num_gpus = await asyncio.to_thread(detect_num_gpus) if self.backend.needs_gpus else 0
         if parallelism_config:
             num_gpus = parallelism_config.get("num_gpus", num_gpus)
 
