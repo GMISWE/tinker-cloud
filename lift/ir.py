@@ -89,11 +89,13 @@ class Part(Node):
 @dataclass(frozen=True)
 class Tokens(Node):
     """All tokens of the step's batch."""
+    loc: Loc = NOLOC
 
 
 @dataclass(frozen=True)
 class CurGroup(Node):
     """Tokens of the group bound by the enclosing Nested. WF: only under Nested."""
+    loc: Loc = NOLOC
 
 
 Over = Union[Tokens, CurGroup]
@@ -105,21 +107,25 @@ Over = Union[Tokens, CurGroup]
 @dataclass(frozen=True)
 class Count(Node):
     over: Over
+    loc: Loc = NOLOC
 
 
 @dataclass(frozen=True)
 class WSum(Node):
     over: Over
+    loc: Loc = NOLOC
 
 
 @dataclass(frozen=True)
 class Const(Node):
     value: float
+    loc: Loc = NOLOC
 
 
 @dataclass(frozen=True)
 class CountGroups(Node):
     part: Part
+    loc: Loc = NOLOC
 
 
 Denom = Union[Count, WSum, Const, CountGroups]
@@ -142,6 +148,7 @@ class PerTok(Node):
 @dataclass(frozen=True)
 class W(Node):
     """Data-supplied per-token weights."""
+    loc: Loc = NOLOC
 
 
 @dataclass(frozen=True)
@@ -150,6 +157,7 @@ class WScaled(Node):
 
     base: Weight
     denom: Denom
+    loc: Loc = NOLOC
 
 
 @dataclass(frozen=True)
@@ -160,6 +168,7 @@ class WGrouped(Node):
     base: Weight
     part: Part
     denom_kind: str  # "count" | "wsum"
+    loc: Loc = NOLOC
 
 
 Weight = Union[W, WScaled, WGrouped]
@@ -211,12 +220,14 @@ LossExpr = Union[Reduce, Nested, Hole]
 @dataclass(frozen=True)
 class ConstLR(Node):
     base: float
+    loc: Loc = NOLOC
 
 
 @dataclass(frozen=True)
 class LinearLR(Node):
     base: float
     end_frac: float = 0.0
+    loc: Loc = NOLOC
 
 
 @dataclass(frozen=True)
@@ -224,6 +235,7 @@ class WarmupLR(Node):
     warmup_steps: int
     inner: Sched
     init_frac: float = 0.0  # start of warmup as a fraction of inner's base LR
+    loc: Loc = NOLOC
 
 
 Sched = Union[ConstLR, LinearLR, WarmupLR]
@@ -236,6 +248,7 @@ class AdamW(Node):
     eps: float = 1e-8
     wd: float = 0.0
     clip: float | None = None
+    loc: Loc = NOLOC
 
 
 @dataclass(frozen=True)
@@ -243,6 +256,7 @@ class Lora(Node):
     r: int
     alpha: float
     targets: tuple[str, ...] = ()
+    loc: Loc = NOLOC
 
 
 # --- stream --------------------------------------------------------------------
@@ -259,6 +273,7 @@ class Render(Node):
     renderer: str
     inner: StreamExpr
     train_on: str = "assistant"  # loss-mask rule: "assistant" | "final" | "all"
+    loc: Loc = NOLOC
 
 
 @dataclass(frozen=True)
@@ -267,6 +282,7 @@ class Tokenize(Node):
     inner: StreamExpr
     add_bos: bool = True
     add_eos: bool = True
+    loc: Loc = NOLOC
 
 
 @dataclass(frozen=True)
@@ -277,6 +293,7 @@ class Truncate(Node):
     # and removed from the loss (nemo_rl sft_processor: loss_multiplier=0) but
     # still occupy batch slots — a DIFFERENT program from truncation.
     policy: str = "truncate"
+    loc: Loc = NOLOC
 
 
 @dataclass(frozen=True)
@@ -285,6 +302,7 @@ class BatchStream(Node):
     epochs: int
     seed: int | None
     inner: StreamExpr
+    loc: Loc = NOLOC
 
 
 StreamExpr = Union[SrcData, Render, Tokenize, Truncate, BatchStream, Hole]
@@ -298,6 +316,7 @@ class Points(Node):
     eval_every: int | None = None
     save_every: int | None = None
     publish: str = "none"  # "none" | "on_optim_step" | ...
+    loc: Loc = NOLOC
 
 
 @dataclass(frozen=True)
