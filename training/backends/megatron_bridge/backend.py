@@ -10,8 +10,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from ..base import BackendError, BackendHandle, TrainingBackend
-from ...models.requests import Datum, OptimParams
+from ..base import BackendError, BackendHandle, TrainingBackend, UnsupportedFeatureError
+from ...models.requests import Datum, LoraConfig, OptimParams, ParallelismConfig
 from ...utils.model_config import read_raw_hf_config
 from ..objectives import Objective, classification_spec
 from .config import MegatronBridgeConfig
@@ -93,9 +93,20 @@ class MegatronBridgeBackend(TrainingBackend[MegatronBridgeHandle]):
                 backend="megatron_bridge", operation="create_model")
         objective = classification.objective.value
         num_labels = classification.num_labels
+        lora = LoraConfig.model_validate(lora_config) if lora_config is not None else None
+        if lora is None or lora.rank == 0:   # rank 0 is LoraConfig's "no LoRA"
+            raise BackendError(
+                "full fine-tuning is not served by the megatron_bridge backend: send a lora_config with a rank above 0",
+                backend="megatron_bridge", operation="create_model")
+        if parallelism is not None:
+            parallel = ParallelismConfig.model_validate(parallelism)
+            if (parallel.tensor_parallel_size, parallel.pipeline_parallel_size) != (1, 1):
+                raise UnsupportedFeatureError(
+                    "parallelism_config", backend="megatron_bridge",
+                    suggestion="each model trains in one single-GPU worker (worker.py), so tensor_parallel_size "
+                               "and pipeline_parallel_size are 1")
 
         rc = self.config   # recipe knobs: MEGATRON_BRIDGE_* (specs/025, D17)
-        lc = lora_config or {}
         seq_length = rc.seq_length
         # kwargs for evo2_1b_classifier_config (built inside the actor; Path-wrapped there)
         cfg_kwargs = dict(
@@ -106,7 +117,7 @@ class MegatronBridgeBackend(TrainingBackend[MegatronBridgeHandle]):
             # model's private area, so nothing lands outside the checkpoint base
             result_dir=rc.result_dir or (str(native_root) if native_root else f"/data/{model_id}"),
             experiment_name=model_id, model_size=rc.model_size,
-            tensor_model_parallel_size=(parallelism or {}).get("tp", 1),
+            tensor_model_parallel_size=1,   # the worker's distributed group is one process (worker.py)
             seq_length_tokens=seq_length, backbone_seq_length=seq_length,
             train_iters=rc.train_iters,
             global_batch_size=rc.global_batch_size,
@@ -114,8 +125,9 @@ class MegatronBridgeBackend(TrainingBackend[MegatronBridgeHandle]):
             lr=rc.lr, min_lr=rc.min_lr,
             warmup_iters=rc.warmup_iters,
             pool=rc.pool, classifier_dropout=rc.classifier_dropout,
-            use_lora=True, lora_dim=lc.get("rank", 16), lora_alpha=lc.get("alpha", 32),
-            lora_dropout=lc.get("dropout", 0.1),
+            # LoraConfig documents alpha = rank when unset
+            use_lora=True, lora_dim=lora.rank, lora_alpha=lora.alpha if lora.alpha is not None else lora.rank,
+            lora_dropout=lora.dropout,
             tokenizer_path=rc.tokenizer_path or _TOKENIZER_PATH,
         )
 
@@ -133,7 +145,11 @@ class MegatronBridgeBackend(TrainingBackend[MegatronBridgeHandle]):
         # ray.remote's actor-class type is only known where ray is installed.
         worker_actor: Any = MegatronBridgeWorker
         worker = worker_actor.remote(cfg_kwargs, _RECIPE_EXAMPLES)
-        await _get(worker.ready.remote())   # blocks (in a thread) until setup() done
+        try:
+            await _get(worker.ready.remote())   # blocks (in a thread) until setup() done
+        except BaseException:   # a failed or cancelled start still frees the actor and its GPU
+            ray.kill(worker)
+            raise
 
         handle = MegatronBridgeHandle(
             model_id=model_id, backend_type="megatron_bridge", base_model=base_model,
@@ -142,7 +158,7 @@ class MegatronBridgeBackend(TrainingBackend[MegatronBridgeHandle]):
             seq_length=seq_length, created_at=datetime.now().isoformat())
         logger.info(
             "[%s] megatron_bridge create_model %s: base=%s num_labels=%d seq_len=%d lora_r=%s (Ray actor)",
-            request_id, model_id, base_model, num_labels, seq_length, lc.get("rank", 16))
+            request_id, model_id, base_model, num_labels, seq_length, lora.rank)
         return handle
 
     async def forward(self, handle: MegatronBridgeHandle, data: List[Datum], loss_fn: str,
