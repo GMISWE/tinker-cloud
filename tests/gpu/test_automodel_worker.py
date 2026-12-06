@@ -513,6 +513,54 @@ def test_dimuon_checkpoint_round_trip_and_family_mismatch(tmp_path):
         grp.kill()
 
 
+def test_a_checkpoint_of_other_shapes_is_refused_before_anything_is_copied(tmp_path):
+    """A checkpoint with this model's keys and another model's shapes (its last LoRA
+    parameter one column wider; an adapter of another base model has this model's keys when
+    its modules are named alike) is refused with StateMismatch on every rank: the tenant keeps
+    the weights it had, and both tenants of the group train on. The same for optimizer state
+    one column wider. Before the shape check the adapter's copy raised at the last parameter,
+    after every other one had taken the checkpoint's values, and the backend released the
+    group; the optimizer state was taken as it came, for the next step to fail on."""
+    from safetensors.torch import load_file, save_file
+
+    def wider(t):
+        return torch.cat([t, torch.zeros_like(t[..., :1])], dim=-1)
+
+    x, _ = requests()
+    batch = coalesce([x], 2)
+    root = tmp_path / "ckpt"
+    grp = group(2, 2, {"a": SEED + 1, "t": SEED})
+    try:
+        grp.fwd_bwd("t", batch)
+        grp.optim("t", ADAM)
+        grp.each("save_state", "t", str(root))
+        grp.fwd_bwd("t", batch)
+        grp.optim("t", ADAM)   # the weights move on from the checkpoint's: a partial copy would show
+        before = grp.lora("t")
+        last = peft_key(list(before)[-1])   # the parameter load_state copies last
+        adapter = ci.find_hf_adapter(str(root))
+        assert adapter is not None
+        weights = load_file(f"{adapter}/{ci.ADAPTER_WEIGHTS_FILE}")
+        weights[last] = wider(weights[last])
+        (tmp_path / "wide").mkdir()
+        save_file(weights, str(tmp_path / "wide" / ci.ADAPTER_WEIGHTS_FILE))
+        with pytest.raises(StateMismatch, match=f"{last}: shape"):
+            grp.each("load_state", "t", str(tmp_path / "wide"), None)
+        assert equal_states(grp.lora("t"), before)
+        state = load_file(str(root / OPTIMIZER_DIRNAME / OPTIMIZER_FILES["adamw"]))
+        state[f"{last}.exp_avg"] = wider(state[f"{last}.exp_avg"])
+        (tmp_path / "wide_optimizer").mkdir()
+        save_file(state, str(tmp_path / "wide_optimizer" / OPTIMIZER_FILES["adamw"]))
+        with pytest.raises(StateMismatch, match=f"{last}.exp_avg: shape"):
+            grp.each("load_state", "t", adapter, str(tmp_path / "wide_optimizer"))
+        assert equal_states(grp.lora("t"), before)
+        for tenant in ("t", "a"):
+            grp.fwd_bwd(tenant, batch)
+            grp.optim(tenant, ADAM)
+    finally:
+        grp.kill()
+
+
 def test_adamw_and_dimuon_tenants_share_a_group_and_step_as_solo():
     """One group, tenant a on AdamW and tenant b on Muon: each steps with its
     own family and lands exactly where its solo run does."""
