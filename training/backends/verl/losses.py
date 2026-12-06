@@ -14,6 +14,9 @@ one. The engine's logits hook (data key `distillation_use_topk`) hands the
 full logits to `target_logprob_columns` before the loss; each column returns
 as its own per-position model output and `padded_logprobs` stacks them back.
 """
+from functools import partial
+from typing import Optional, Tuple
+
 import torch
 import torch.nn.functional as F
 
@@ -71,12 +74,8 @@ def cross_entropy_loss(config, model_output, data, dp_group=None):
     return loss, {"sum_weighted_logprob": -loss.detach().item() / max(_dp_size(data), 1)}
 
 
-def importance_sampling_loss(config, model_output, data, dp_group=None):
-    """RL: -sum(adv * exp(logp - logp_old)) * dp_size (Tinker importance_sampling).
-
-    old_log_probs are the client-supplied sampling logprobs; per-token IS ratio,
-    no clipping (clipping is client policy, not server policy).
-    """
+def _rl_inputs(model_output, data):
+    """(logp, the client's sampling logprobs, advantages, response mask), each padded [B, Rmax]."""
     log_prob = padded_logprobs(model_output, data)
     old_log_prob = data["old_log_probs"]
     advantages = data["advantages"]
@@ -87,25 +86,54 @@ def importance_sampling_loss(config, model_output, data, dp_group=None):
     mask = data["response_mask"]
     if mask.is_nested:
         mask = mask.to_padded_tensor(0)
-    mask = mask.to(log_prob.dtype)
+    return log_prob, old_log_prob, advantages, mask.to(log_prob.dtype)
 
-    ratio = torch.exp((log_prob - old_log_prob) * mask)
-    loss = -(advantages * ratio * mask).sum() * _dp_size(data)
 
+def _ppo_kl(log_prob, old_log_prob, mask) -> float:
+    """The mean of logp_old - logp over the response tokens."""
     with torch.no_grad():
         denom = mask.sum().clamp(min=1)
-        ppo_kl = ((old_log_prob - log_prob) * mask).sum() / denom
-    return loss, {"ppo_kl": ppo_kl.detach().item()}
+        return (((old_log_prob - log_prob) * mask).sum() / denom).item()
+
+
+def importance_sampling_loss(config, model_output, data, dp_group=None):
+    """RL: -sum(adv * exp(logp - logp_old)) * dp_size (Tinker importance_sampling).
+
+    old_log_probs are the client-supplied sampling logprobs; per-token IS ratio,
+    no clipping (ppo_loss is the clipped one).
+    """
+    log_prob, old_log_prob, advantages, mask = _rl_inputs(model_output, data)
+    ratio = torch.exp((log_prob - old_log_prob) * mask)
+    loss = -(advantages * ratio * mask).sum() * _dp_size(data)
+    return loss, {"ppo_kl": _ppo_kl(log_prob, old_log_prob, mask)}
+
+
+def ppo_loss(config, model_output, data, dp_group=None, *, clip):
+    """RL: -sum(min(r * adv, clamp(r, low, high) * adv)) * dp_size (Tinker ppo), with
+    importance_sampling_loss's per-token ratio r = exp(logp - logp_old). `clip` is
+    the call's (low, high) ratio bounds."""
+    log_prob, old_log_prob, advantages, mask = _rl_inputs(model_output, data)
+    low, high = clip
+    ratio = torch.exp((log_prob - old_log_prob) * mask)
+    terms = torch.minimum(ratio * advantages, ratio.clamp(low, high) * advantages)
+    loss = -(terms * mask).sum() * _dp_size(data)
+    return loss, {"ppo_kl": _ppo_kl(log_prob, old_log_prob, mask)}
 
 
 LOSS_FNS = {
     "cross_entropy": cross_entropy_loss,
     "importance_sampling": importance_sampling_loss,
-    "ppo": importance_sampling_loss,
+    "ppo": ppo_loss,
 }
+# the losses that take the call's ratio bounds as `clip`
+CLIPPED_LOSS_FNS = frozenset({"ppo"})
 
 
-def get_loss_fn(name: str):
+def get_loss_fn(name: str, clip: Optional[Tuple[float, float]] = None):
+    """The loss `name` as verl calls it, (config, model_output, data, dp_group). `clip`, the
+    call's (low, high) ratio bounds, is required by CLIPPED_LOSS_FNS and refused by the others."""
     if name not in LOSS_FNS:
         raise ValueError(f"verl backend: unsupported loss_fn {name!r} (have {sorted(LOSS_FNS)})")
-    return LOSS_FNS[name]
+    if (name in CLIPPED_LOSS_FNS) != (clip is not None):
+        raise ValueError(f"verl backend: loss_fn {name!r} {'takes no' if clip is not None else 'needs'} clip bounds")
+    return LOSS_FNS[name] if clip is None else partial(LOSS_FNS[name], clip=clip)

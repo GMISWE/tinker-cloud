@@ -41,6 +41,7 @@ import torch
 from ..common import gpu_memory
 from ..common.scheduler import GroupScheduler, PassKey, one_at_a_time, pass_key
 from ..base import BackendError, BackendHandle, SampleRequestError, TrainingBackend, UnsupportedFeatureError
+from ...core.loss_registry import clip_thresholds
 from ...utils.model_config import read_raw_hf_config
 from ..objectives import classification_spec
 from .config import VerlConfig
@@ -75,7 +76,8 @@ class VerlHandle(BackendHandle):
     # the composed verl trainer config the workers and the sampler read
     trainer_config: Any = field(kw_only=True)
     dp_size: int = 1
-    loss_fn_name: str = ""            # currently installed loss fn on workers
+    # (loss fn, its clip bounds or None) installed on the workers; None before the first pass
+    loss_binding: Optional[Tuple[str, Optional[Tuple[float, float]]]] = None
     created_at: str = ""
     # rollout state (hybrid timeshare); the three managers are None until the first sample
     llm_manager: Any = None           # LLMServerManager (replicas + balancer)
@@ -274,12 +276,13 @@ class VerlBackend(TrainingBackend[VerlHandle]):
         return await self._shared_scheduler().submit_pass(
             pass_key(handle.model_id, "forward_backward", loss_fn, loss_fn_config), _PassInput(handle, data))
 
-    async def _forward_backward(self, handle: VerlHandle, data: List[Datum], loss_fn: str) -> Dict[str, Any]:
+    async def _forward_backward(self, handle: VerlHandle, data: List[Datum], loss_fn: str,
+                                loss_fn_config: Dict[str, Any]) -> Dict[str, Any]:
         async with self._pass(handle, "forward_backward"):
             try:
                 td = await asyncio.to_thread(self._to_tensordict, handle, data, loss_fn)
                 async with self._worker_calls(handle, "forward_backward"):
-                    await asyncio.to_thread(self._ensure_loss_fn, handle, loss_fn)
+                    await asyncio.to_thread(self._ensure_loss_fn, handle, loss_fn, loss_fn_config)
                     out = await asyncio.to_thread(_wg_call, handle.worker_group.forward_backward, td)
                     memory = await asyncio.to_thread(_pass_memory, handle.worker_group)
                 logprobs = await asyncio.to_thread(padded_logprobs, out, td)
@@ -359,7 +362,7 @@ class VerlBackend(TrainingBackend[VerlHandle]):
             try:
                 td = await asyncio.to_thread(self._to_tensordict, handle, data, FORWARD_LOSS_FN, True)
                 async with self._worker_calls(handle, "get_logprobs"):
-                    await asyncio.to_thread(self._ensure_loss_fn, handle, FORWARD_LOSS_FN)
+                    await asyncio.to_thread(self._ensure_loss_fn, handle, FORWARD_LOSS_FN, {})
                     out = await asyncio.to_thread(_wg_call, handle.worker_group.compute_log_prob, td)
                     memory = await asyncio.to_thread(_pass_memory, handle.worker_group)
                     # a forward-only model would otherwise hold its pass's memory while another trains
@@ -652,7 +655,7 @@ class VerlBackend(TrainingBackend[VerlHandle]):
         """Runs a pass the scheduler hands over. Its admission joins nothing, so a run holds one request."""
         if key.kind == "forward":
             return [await self._forward_only(p.handle, p.data) for p in payloads]
-        return [await self._forward_backward(p.handle, p.data, key.loss_fn) for p in payloads]
+        return [await self._forward_backward(p.handle, p.data, key.loss_fn, dict(key.loss_fn_config)) for p in payloads]
 
     async def close(self) -> None:
         await self._shared_scheduler().close("server shutdown")
@@ -778,14 +781,17 @@ class VerlBackend(TrainingBackend[VerlHandle]):
         h.rollout_awake = True
         h.rollout_synced_version = h.weight_version
 
-    def _ensure_loss_fn(self, h: VerlHandle, loss_fn: str) -> None:
-        if h.loss_fn_name == loss_fn:
-            return
-        from .losses import get_loss_fn
+    def _ensure_loss_fn(self, h: VerlHandle, loss_fn: str, loss_fn_config: Dict[str, Any]) -> None:
+        """Install `loss_fn` on `h`'s workers; a clipped loss takes the call's (low, high) ratio
+        bounds, Tinker's default for a bound the call leaves out. What the workers hold is not sent again."""
+        from .losses import CLIPPED_LOSS_FNS, get_loss_fn
         from functools import partial
-        h.worker_group.set_loss_fn(partial(_loss_dispatch, loss_name=loss_fn))
-        _ = get_loss_fn(loss_fn)  # validate name eagerly
-        h.loss_fn_name = loss_fn
+        clip = clip_thresholds(loss_fn, loss_fn_config) if loss_fn in CLIPPED_LOSS_FNS else None
+        if h.loss_binding == (loss_fn, clip):
+            return
+        get_loss_fn(loss_fn, clip)  # validate before the workers take it
+        h.worker_group.set_loss_fn(partial(_loss_dispatch, loss_name=loss_fn, clip=clip))
+        h.loss_binding = (loss_fn, clip)
 
     def _to_tensordict(self, h: VerlHandle, data: List[Datum], loss_fn: str, infer: bool = False):
         from tensordict import TensorDict
@@ -828,13 +834,13 @@ class VerlBackend(TrainingBackend[VerlHandle]):
 
 
 def _loss_dispatch(config=None, model_output=None, data=None, dp_group=None, student_logits=None,
-                   *, loss_name: str):
-    """Module-level picklable shim: resolves the loss by name inside the worker.
+                   *, loss_name: str, clip: Optional[Tuple[float, float]] = None):
+    """Module-level picklable shim: resolves the loss by name, with its clip bounds, inside the worker.
     The engine also calls it as its logits hook, with `student_logits` and `data` only."""
     from . import losses
     if student_logits is not None:
         return losses.target_logprob_columns(student_logits, data)
-    return losses.get_loss_fn(loss_name)(config, model_output, data, dp_group)
+    return losses.get_loss_fn(loss_name, clip)(config, model_output, data, dp_group)
 
 
 @contextlib.contextmanager
