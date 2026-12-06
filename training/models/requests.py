@@ -380,17 +380,16 @@ class PromptInput(BaseModel):
     input_ids: Optional[List[int]] = Field(default=None, description="Input IDs")
 
     def get_tokens(self) -> List[int]:
-        """Extract tokens from whichever format was provided."""
+        """Extract tokens from whichever format was provided. Raises ValueError when
+        that format holds no tokens, including chunks that are all empty (the SDK's
+        ModelInput.from_ints([]))."""
         if self.chunks:
-            tokens = []
-            for chunk in self.chunks:
-                tokens.extend(chunk.tokens)
-            return tokens
-        elif self.tokens:
-            return self.tokens
-        elif self.input_ids:
-            return self.input_ids
-        raise ValueError("No tokens found in prompt")
+            tokens = [token for chunk in self.chunks for token in chunk.tokens]
+        else:
+            tokens = self.tokens or self.input_ids or []
+        if not tokens:
+            raise ValueError("No tokens found in prompt")
+        return tokens
 
 
 # ============= Other Requests =============
