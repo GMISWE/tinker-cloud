@@ -76,5 +76,11 @@ def test_forward_metric_keys_need_a_known_reduction(key):
     assert validate_result("optim_step", {"metrics": {"grad_norm": 1.0}})["metrics"] == {"grad_norm": 1.0}
 
 
+def test_a_unique_metric_key_passes():
+    """`unique` is one of the SDK's reductions: a key that carries it was refused as an unknown suffix."""
+    metrics = {"loss:sum": 1.0, "clip_high_threshold:unique": 4.0}
+    assert validate_result("forward_backward", {**FB, "metrics": metrics})["metrics"] == metrics
+
+
 def test_unregistered_operation_passes_through():
     assert validate_result("telemetry", {"anything": 1}) == {"anything": 1}

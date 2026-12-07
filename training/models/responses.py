@@ -146,7 +146,9 @@ class _Result(BaseModel):
 # The SDK reduces forward/forward_backward metrics across chunks by the suffix
 # of each key (`loss:sum`, `mfu:mean`) and raises on a bare name, so a bare key
 # is refused here, where the backend's result enters the server.
-METRIC_REDUCTIONS = frozenset({"mean", "sum", "min", "max", "slack", "hash2"})
+# The set is the SDK's `REDUCE_MAP`. `unique` is for a value every chunk shares: the SDK keeps the first
+# chunk's under the key and each further chunk's under the key plus `_1`, `_2`, ...
+METRIC_REDUCTIONS = frozenset({"mean", "sum", "min", "max", "slack", "hash2", "unique"})
 
 
 class ForwardBackwardResult(_Result):
