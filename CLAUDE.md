@@ -55,8 +55,8 @@ A generator writes the block below from the conventions source shared by the rep
 - **The same thing is done the same way.** Before adding a mechanism (passing settings, starting an actor, moving a
   checkout, reporting an error, testing a script), find how the repository already does it; a second way needs a line
   in the commit saying why the first cannot serve.
-- **A fix for a wrong value goes where the value is made;** a fix at a reader lists every reader and branch that
-  reads it.
+- **A fix for a wrong value goes where the value is made,** after listing every place that makes or decides it;
+  a fix at a reader lists every reader and branch that reads it.
 - **A check that remembers state** (a dedup, "already done", "was deleted", a key or file kept for a later run)
   **answers right after every operation that erases the state:** cleanup, eviction, restart, delete.
 - **Shared state has one owner.** A function does not edit an object its caller passed in and reads again; it builds
