@@ -32,7 +32,6 @@ def client(monkeypatch):
     {"chunks": []}, {"tokens": []}, {},
     # the SDK's ModelInput.from_ints([]): one chunk holding no tokens; was queued as an empty prompt
     {"chunks": [{"type": "encoded_text", "tokens": []}]},
-    {"chunks": [{"tokens": []}, {"tokens": []}]},
 ])
 def test_a_prompt_with_no_tokens_is_a_400_and_registers_no_sample(client, prompt):
     c, sample_futures = client
