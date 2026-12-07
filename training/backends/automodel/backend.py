@@ -53,7 +53,7 @@ import torch
 from ...checkpoints.interchange import ADAPTER_CONFIG_FILE, ADAPTER_WEIGHTS_FILE, HF_ADAPTER_DIRNAME, find_hf_adapter, read_adapter_config
 from ...core import routing
 from ...core.fault_injection import hang_point
-from ...core.loss_registry import clip_thresholds
+from ...core.loss_registry import clip_metrics, clip_thresholds
 from ...models.requests import Datum, LoraConfig, OptimParams
 from ...utils.model_config import model_context_length, read_raw_hf_config, remote_code_trusted
 from ..base import BackendError, BackendHandle, TrainingBackend, UnsupportedFeatureError
@@ -439,7 +439,7 @@ class AutomodelBackend(TrainingBackend[AutomodelHandle]):
             self._mark_lost(group, f"{pk.kind} failed on a rank: {e!r}")
             raise BackendError(f"{pk.kind} failed; the training group was released",
                                backend=BACKEND, operation=pk.kind, original_error=e) from e
-        return _per_request(batch, outs)
+        return _per_request(batch, outs, clip_metrics(clip) if clip else {})
 
     # --- sampling --------------------------------------------------------
     async def check_base_model(self, base_model: str) -> None:
@@ -696,9 +696,9 @@ class AutomodelBackend(TrainingBackend[AutomodelHandle]):
                     root, handle.weight_version)
 
 
-def _per_request(batch: Batch, outs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _per_request(batch: Batch, outs: List[Dict[str, Any]], clip_range: Dict[str, float]) -> List[Dict[str, Any]]:
     """Rank outputs, in rank order -> one result per request of the batch.
-    The swap and the ranks' memory served the whole pass, so every request reports them
+    The swap, the ranks' memory and the clip range served the whole pass, so every request reports them
     (the memory as `common/gpu_memory.py` reduces it)."""
     keys = ("row_loss", "logprobs", "elementwise", "clamped")
     if batch.loss_fn is LossFn.GSPO:
@@ -715,7 +715,7 @@ def _per_request(batch: Batch, outs: List[Dict[str, Any]]) -> List[Dict[str, Any
         outputs = [{"logprobs": _tensor(lp), "elementwise_loss": _tensor(el)}
                    for lp, el in zip(logprobs[i], elementwise[i])]
         metrics: Dict[str, Any] = {"loss:sum": losses[i], "clamped_positions:sum": int(clamped[i]), "swap_seconds:max": swap,
-                                   **memory}
+                                   **memory, **clip_range}
         if batch.loss_fn is LossFn.GSPO:   # Tinker's gspo diagnostics: means over the request's sequences
             metrics["gspo_sequence_log_ratio:mean"] = float(cat["seq_log_ratio"][start:end].mean())
             metrics["gspo_clipped_fraction:mean"] = float(cat["seq_clipped"][start:end].mean())

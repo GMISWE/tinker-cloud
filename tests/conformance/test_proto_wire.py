@@ -123,7 +123,7 @@ def test_loss_fn_config_v2(server, model):
                         _fb_body(model, tokens, seq_id=1, loss_fn="ppo", config={"clip_low_threshold": 0.7}), PROTO)
     assert r.status_code == 200, r.text
     out = _fb_output(_retrieve(server, r.json()["request_id"], ACCEPT_PROTO))
-    assert out.metrics["clip_low_threshold:mean"] == pytest.approx(0.7)
+    assert out.metrics["clip_low_threshold:unique"] == pytest.approx(0.7)
     r = server.post_raw("/api/v1/forward_backward",
                         _fb_body(model, tokens, seq_id=2, loss_fn="ppo", config={"clip_low_threshold": "0.7"}), PROTO)
     assert r.status_code == 400 and "must be a number" in r.text

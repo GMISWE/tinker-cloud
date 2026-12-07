@@ -161,10 +161,13 @@ class ForwardBackwardResult(_Result):
     @field_validator("metrics")
     @classmethod
     def _keys_carry_a_reduction(cls, metrics: Dict[str, float]) -> Dict[str, float]:
-        bad = [k for k in metrics if not k.rpartition(":")[0] or k.rpartition(":")[2] not in METRIC_REDUCTIONS]
+        # split at the first colon: the SDK splits a key into exactly a name and a reduction, so what
+        # follows a second colon is no reduction
+        bad = [k for k in metrics if not k.partition(":")[0] or k.partition(":")[2] not in METRIC_REDUCTIONS]
         if bad:
             raise ValueError(
-                f"metric keys {bad} lack a `:reduction` suffix (one of {sorted(METRIC_REDUCTIONS)})")
+                f"metric keys {bad} lack a `:reduction` suffix (one of {sorted(METRIC_REDUCTIONS)}) "
+                "after a name with no colon")
         return metrics
 
     @field_validator("loss_fn_outputs")
