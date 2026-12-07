@@ -86,7 +86,7 @@ def test_proto_forward_backward_and_proto_result(server, model):
     assert out.loss_fn_output_type == "cross_entropy"
     assert out.loss_fn_outputs[0].num_datums == 1
     np.testing.assert_allclose(_first_logprobs(out), _logprobs(tokens[:-1]), rtol=1e-6)
-    assert "loss:mean" in out.metrics
+    assert "loss:sum" in out.metrics
     # the same future answers JSON to a client that does not accept proto
     j = _retrieve(server, rid).json()
     assert j["loss_fn_outputs"][0]["logprobs"]["data"] == _logprobs(tokens[:-1])
