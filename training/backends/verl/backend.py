@@ -295,9 +295,6 @@ class VerlBackend(TrainingBackend[VerlHandle]):
                 logprobs = await asyncio.to_thread(padded_logprobs, out, td)
                 loss_fn_outputs = self.converter.extract_logprobs(logprobs, data)
                 metrics = {**_scalar_metrics(out), **memory}
-                if loss_fn == "cispo":
-                    low, high = clip_thresholds(loss_fn, loss_fn_config)
-                    metrics["clip_low_threshold"], metrics["clip_high_threshold"] = low, high
                 return {
                     "loss_fn_output_type": loss_fn,
                     "loss_fn_outputs": loss_fn_outputs,
