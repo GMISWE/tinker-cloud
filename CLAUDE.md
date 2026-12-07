@@ -8,6 +8,8 @@ backends. Context for contributors, human or AI, and the things reviews most oft
 - **One backend, one directory.** Code for a backend lives in `training/backends/<name>/` (`backend.py`, `builder.py`,
   `converter.py`, `config.py`); shared code under `training/backends/common/` names no backend.
 - **A new backend** implements `TrainingBackend` (`training/backends/base.py`) and registers in `BackendFactory`.
+- **The gateway serves on FastAPI and uvicorn;** aiohttp is only its client to the engine, over a Unix socket
+  (`training/gateway/forward.py`).
 
 ## The SDK's contract
 
