@@ -38,8 +38,12 @@ jobs:
       - run: scripts/lib/run_tree_test.sh
       - run: scripts/lib/server_health_test.sh
       - run: scripts/lib/setup_pins_test.sh
+      - run: scripts/lib/pod_spec_test.sh
       # the runner ships shellcheck; `source=` directives resolve from the repo root
       - run: shellcheck -S warning $(git ls-files '*.sh')
+      # SC2006 is a style finding, but backticks inside an unquoted heredoc run as a command: a comment's
+      # `sleep` in the pod spec ran on every deploy. A $(...) there runs too, and nothing here flags it
+      - run: shellcheck -S style --include=SC2006 $(git ls-files '*.sh')
 
   tests:
     # The unit suite. `import training` pulls the

@@ -89,7 +89,7 @@ done
 # Sets per-profile DEFAULTS; every one is overridable by the same-named env var.
 # shellcheck source=scripts/lib/cluster.sh
 # shellcheck disable=SC1091  # sourced by path at run time: KUBECONFIG, NS, DEFAULT_NODE
-. "$SCRIPT_DIR/lib/cluster.sh"   # KUBECONFIG, NS, DEFAULT_NODE, require_tunnel, kx, EX, EX_TIMEOUT, pod_cmd, ray_head, TRUST_DOMAIN_LABEL, SERVER_PATTERN, SERVER_STOP, API_PORT, HF_TOKEN_POD_FILE, HF_TOKEN_CHECK, secret_write, DEV_API_KEY, API_KEY_POD_FILE, api_key_file_check, api_key_ready, server_boot, SERVER_BOOT_TIMEOUT, SERVER_HEALTH
+. "$SCRIPT_DIR/lib/cluster.sh"   # KUBECONFIG, NS, DEFAULT_NODE, require_tunnel, kx, EX, EX_TIMEOUT, pod_cmd, ray_head, TRUST_DOMAIN_LABEL, SERVER_PATTERN, SERVER_STOP, API_PORT, HF_TOKEN_POD_FILE, HF_TOKEN_CHECK, secret_write, DEV_API_KEY, API_KEY_POD_FILE, api_key_file_check, api_key_ready, server_boot, SERVER_BOOT_TIMEOUT, SERVER_HEALTH, pod_memory_request, recreate_hint
 BACKEND_ENV=()   # backend knobs as KEY=VAL, exported to the server process (step 6)
 case "$PROFILE" in
   nemo_rl)
@@ -183,11 +183,7 @@ HF_CACHE_HOSTPATH="${HF_CACHE_HOSTPATH:-}"
 # Blank keeps /data an emptyDir. The claim is left in place when the pod goes.
 DATA_PVC_SIZE="${DATA_PVC_SIZE:-}"
 POD_MEMORY_LIMIT="${POD_MEMORY_LIMIT:-256Gi}"   # host-RAM ceiling of the pod (k8s target), in Ki/Mi/Gi/Ti
-# The pod reserves 128Gi, or its whole limit when the limit is lower: a request above the limit is refused
-limit_bytes=$(numfmt --from=iec-i "$POD_MEMORY_LIMIT") \
-  || { echo "ERROR: POD_MEMORY_LIMIT=$POD_MEMORY_LIMIT is not a Ki/Mi/Gi/Ti quantity"; exit 1; }
-POD_MEMORY_REQUEST=128Gi
-[ "$limit_bytes" -lt "$(numfmt --from=iec-i $POD_MEMORY_REQUEST)" ] && POD_MEMORY_REQUEST=$POD_MEMORY_LIMIT
+POD_MEMORY_REQUEST=$(pod_memory_request "$POD_MEMORY_LIMIT") || exit 1
 # k8s
 # docker
 DATA_DIR="${DATA_DIR:-/opt/dlami/nvme/$USER}"
@@ -223,28 +219,13 @@ if [ "$TARGET" = k8s ]; then
   # `kubectl apply` changes only the image, so an older pod keeps its old set.
   POD_CAPS="SYS_PTRACE"
   check_pod_caps() {
-    local live cap pvc gpus hf image mem
+    local live cap
     live=$(kx get pod "$POD" -o jsonpath='{.spec.containers[0].securityContext.capabilities.add}') \
       || { echo "ERROR: could not read pod $POD's capabilities"; exit 1; }
     for cap in $POD_CAPS; do
       case "$live" in *"\"$cap\""*) ;; *)
         echo "ERROR: pod $POD lacks $cap, which the pod spec adds (live: ${live:-none})"
-        # the recreate repeats the live pod's GPUs, image, /data PVC and HF cache:
-        # without DATA_PVC_SIZE the new pod mounts an empty emptyDir at /data
-        gpus=$(kx get pod "$POD" -o jsonpath='{.spec.containers[0].resources.limits.nvidia\.com/gpu}')
-        image=$(kx get pod "$POD" -o jsonpath='{.spec.containers[0].image}')
-        mem=$(kx get pod "$POD" -o jsonpath='{.spec.containers[0].resources.limits.memory}')
-        hf=$(kx get pod "$POD" -o jsonpath='{.spec.volumes[?(@.name=="hfcache")].hostPath.path}')
-        pvc=$(kx get pod "$POD" -o jsonpath='{.spec.volumes[?(@.name=="data")].persistentVolumeClaim.claimName}')
-        [ -n "$pvc" ] && pvc=$(kx get pvc "$pvc" -o jsonpath='{.spec.resources.requests.storage}')
-        echo "  recreate it: kubectl -n $NS delete pod $POD && POD=$POD GPUS=${gpus:-0} IMAGE=$image POD_MEMORY_LIMIT=$mem" \
-             "${pvc:+DATA_PVC_SIZE=$pvc }${hf:+HF_CACHE_HOSTPATH=$hf }$0 --profile $PROFILE"
-        [ -n "$pvc" ] || echo "  (its /data is an emptyDir: the recreate loses it)"
-        case $(EX "[ -e $API_KEY_POD_FILE ] && echo held || echo none" 2> /dev/null) in
-          held) echo "  (it holds an operator API key: when the recreate loses $API_KEY_POD_FILE, add API_KEY_FILE=<file>)" ;;
-          none) ;;
-          *) echo "  (could not read whether it holds an operator API key in $API_KEY_POD_FILE; if it does, add API_KEY_FILE=<file>)" ;;
-        esac
+        recreate_hint "$0" "$PROFILE"
         exit 1 ;;
       esac
     done

@@ -350,3 +350,35 @@ refuse_if_gpus_busy() {
     exit 1
   fi
 }
+
+# pod_memory_request <limit>: the memory a k8s pod requests for a POD_MEMORY_LIMIT: 128Gi, or the whole limit when it
+# is lower, since Kubernetes refuses a request above the limit. Takes what `numfmt --from=iec-i` reads (an IEC binary
+# suffix such as Gi, or plain bytes); a decimal unit such as G is refused.
+pod_memory_request() {
+  local limit_bytes
+  limit_bytes=$(numfmt --from=iec-i "$1" 2> /dev/null) \
+    || { echo "ERROR: POD_MEMORY_LIMIT=$1 is not an IEC binary quantity (Ki, Mi, Gi, Ti) or a byte count" >&2; return 1; }
+  if [ "$limit_bytes" -lt "$(numfmt --from=iec-i 128Gi)" ]; then echo "$1"; else echo 128Gi; fi
+}
+
+# recreate_hint <deploy script> <profile>: print the command that recreates pod $POD as it runs now: its GPUs,
+# image, memory limit, /data PVC and HF cache. Without DATA_PVC_SIZE the new pod mounts an empty emptyDir at /data.
+recreate_hint() {
+  local gpus image mem hf pvc
+  # a failed read prints no command: an empty value would let the deploy's defaults fill it in unseen
+  gpus=$(kx get pod "$POD" -o jsonpath='{.spec.containers[0].resources.limits.nvidia\.com/gpu}') \
+    && image=$(kx get pod "$POD" -o jsonpath='{.spec.containers[0].image}') \
+    && mem=$(kx get pod "$POD" -o jsonpath='{.spec.containers[0].resources.limits.memory}') \
+    && hf=$(kx get pod "$POD" -o jsonpath='{.spec.volumes[?(@.name=="hfcache")].hostPath.path}') \
+    && pvc=$(kx get pod "$POD" -o jsonpath='{.spec.volumes[?(@.name=="data")].persistentVolumeClaim.claimName}') \
+    && { [ -z "$pvc" ] || pvc=$(kx get pvc "$pvc" -o jsonpath='{.spec.resources.requests.storage}'); } \
+    || { echo "  (could not read pod $POD's spec; recreate it by hand with its GPUs, image and memory limit)"; return; }
+  echo "  recreate it: kubectl -n $NS delete pod $POD && POD=$POD GPUS=${gpus:-0} IMAGE=$image POD_MEMORY_LIMIT=$mem" \
+       "${pvc:+DATA_PVC_SIZE=$pvc }${hf:+HF_CACHE_HOSTPATH=$hf }$1 --profile $2"
+  [ -n "$pvc" ] || echo "  (its /data is an emptyDir: the recreate loses it)"
+  case $(EX "[ -e $API_KEY_POD_FILE ] && echo held || echo none" 2> /dev/null) in
+    held) echo "  (it holds an operator API key: when the recreate loses $API_KEY_POD_FILE, add API_KEY_FILE=<file>)" ;;
+    none) ;;
+    *) echo "  (could not read whether it holds an operator API key in $API_KEY_POD_FILE; if it does, add API_KEY_FILE=<file>)" ;;
+  esac
+}
