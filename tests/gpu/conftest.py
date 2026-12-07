@@ -47,6 +47,13 @@ def student(loop):
     assert verl_actors() == []
 
 
+def unload(server, model_id: str) -> None:
+    """Delete a model of a `live_sdk` server and wait for it: one left behind holds its GPUs into the
+    next test."""
+    rid = server.post("/api/v1/unload_model", {"model_id": model_id}).json()["request_id"]
+    assert server.post("/api/v1/retrieve_future", {"request_id": rid}, timeout=300).status_code == 200
+
+
 @pytest.fixture(scope="module")
 def live_sdk(tmp_path_factory, ray_local):
     """`live_sdk(backend, **env)` boots this tree's API server on `backend`, as a driver of the module's

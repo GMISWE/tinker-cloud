@@ -42,7 +42,7 @@ from ...checkpoints.interchange import ADAPTER_CONFIG_FILE, ADAPTER_WEIGHTS_FILE
 from ...utils.model_config import model_context_length, read_raw_hf_config
 from ..objectives import classification_spec
 from ...models.requests import Datum, ModelInput, OPTIMIZER_FAMILIES, OptimParams
-from ...core.loss_registry import LOSS_FNS
+from ...core.loss_registry import CLIP_KEYS, LOSS_FNS, clip_metrics, clip_thresholds
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +99,11 @@ def topk_for(tokens: List[int], k: int) -> List[List[Tuple[int, float]]]:
     """k (token_id, logprob) rows best first; the position's own token leads."""
     return [[(t if j == 0 else (t * 7 + j) % 1000, lp - j / 2.0) for j in range(k)]
             for t, lp in zip(tokens, logprobs_for(tokens))]
+
+
+def _clip_range(loss_fn: str, loss_fn_config: Optional[Dict[str, float]]) -> Dict[str, float]:
+    """The clip range of a loss that takes one, under the keys the GPU backends report it with."""
+    return clip_metrics(clip_thresholds(loss_fn, loss_fn_config)) if CLIP_KEYS <= LOSS_FNS[loss_fn] else {}
 
 
 class FakeBackend(TrainingBackend[FakeHandle]):
@@ -217,7 +222,8 @@ class FakeBackend(TrainingBackend[FakeHandle]):
             raise BackendError(f"forward of {h.model_id} failed by {self._gate}", backend="fake", operation="forward")
         outputs, _ = self._outputs(data)
         self._trace("forward", h.model_id, n=len(data), loss_fn=loss_fn, loss_fn_config=loss_fn_config)
-        return {"type": "forward", "loss_fn_output_type": loss_fn, "loss_fn_outputs": outputs, "metrics": {}}
+        return {"type": "forward", "loss_fn_output_type": loss_fn, "loss_fn_outputs": outputs,
+                "metrics": _clip_range(loss_fn, loss_fn_config)}
 
     async def forward_backward(self, handle: FakeHandle, data: List[Datum], loss_fn: str,
                                loss_fn_config: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
@@ -233,9 +239,7 @@ class FakeBackend(TrainingBackend[FakeHandle]):
         outputs, loss = self._outputs(data)
         h.pending += 1
         self._trace("forward_backward", h.model_id, n=len(data), loss_fn=loss_fn, loss_fn_config=loss_fn_config)
-        metrics = {"loss:mean": loss}
-        for k, v in (loss_fn_config or {}).items():
-            metrics[f"{k}:mean"] = float(v)
+        metrics = {"loss:mean": loss, **_clip_range(loss_fn, loss_fn_config)}
         return {
             "loss_fn_output_type": loss_fn,
             "loss": loss,

@@ -46,7 +46,7 @@ from ..objectives import classification_spec
 from .config import VerlConfig
 from .losses import padded_logprobs
 from ...models.requests import AdamParams, Datum, OptimParams
-from ...core.loss_registry import clip_thresholds
+from ...core.loss_registry import clip_metrics, clip_thresholds
 from ...checkpoints.interchange import (
     HF_ADAPTER_DIRNAME,
     find_hf_adapter,
@@ -59,6 +59,8 @@ VLLM_MAX_LOGPROBS = 20
 # The loss a forward-only pass installs and runs, whatever loss forward() names: the engine's
 # logits hook, which [N, K] targets need, is the installed loss function.
 FORWARD_LOSS_FN = "cross_entropy"
+# the losses this backend runs with a clip range (`ppo` runs as `importance_sampling`)
+_CLIPPED_LOSS_FNS = frozenset({"cispo"})
 
 
 def _set_event() -> asyncio.Event:
@@ -288,6 +290,8 @@ class VerlBackend(TrainingBackend[VerlHandle]):
                 logprobs = await asyncio.to_thread(padded_logprobs, out, td)
                 loss_fn_outputs = self.converter.extract_logprobs(logprobs, data)
                 metrics = {**_scalar_metrics(out), **memory}
+                if loss_fn in _CLIPPED_LOSS_FNS:
+                    metrics.update(clip_metrics(clip_thresholds(loss_fn, loss_fn_config)))
                 return {
                     "loss_fn_output_type": loss_fn,
                     "loss_fn_outputs": loss_fn_outputs,
@@ -822,7 +826,7 @@ class VerlBackend(TrainingBackend[VerlHandle]):
         # temperature: engine divides logits by it (logprob provenance);
         # training-side logprobs are untempered in the Tinker contract
         tu.assign_non_tensor(td, global_token_num=global_token_num, temperature=1.0)
-        if loss_fn == "cispo":
+        if loss_fn in _CLIPPED_LOSS_FNS:
             # losses.cispo_loss reads the call's clip range from the batch
             tu.assign_non_tensor(td, cispo_clip=clip_thresholds(loss_fn, loss_fn_config))
         if "target_tokens" in padded:

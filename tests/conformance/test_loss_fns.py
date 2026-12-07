@@ -2,6 +2,8 @@
 import pytest
 from tinker import types
 
+from tinkercloud.training.core.loss_registry import CLIP_KEYS
+
 from .conftest import make_datum
 
 
@@ -68,8 +70,8 @@ def test_supported_losses_reach_backend_with_config(service_client, server, mode
     fb = model.forward_backward([make_datum(tokens)], loss_fn, loss_fn_config=cfg).result()
     model.optim_step(types.AdamParams(learning_rate=0.0)).result()
     assert list(fb.loss_fn_outputs[0]["logprobs"].data) == pytest.approx([-(t % 7) / 7.0 for t in tokens[:-1]], rel=1e-6)
-    for k, v in (cfg or {}).items():
-        assert fb.metrics[f"{k}:mean"] == v, fb.metrics  # fb metrics carry a ":<reduction>" suffix
+    for k in CLIP_KEYS & set(cfg or {}):
+        assert fb.metrics[f"{k}:unique"] == cfg[k], fb.metrics  # fb metrics carry a ":<reduction>" suffix
     seen = [t for t in server.trace() if t["op"] == "forward_backward" and t["model_id"] == model.model_id]
     assert seen[-1]["loss_fn"] == loss_fn
     assert (seen[-1]["loss_fn_config"] or None) == cfg

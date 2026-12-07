@@ -30,7 +30,7 @@ from ..objectives import classification_spec
 from ..http_pool import HttpClientPool
 from ...models.requests import Datum, OptimParams
 from .config import NemoRLConfig
-from ...core.loss_registry import clip_thresholds
+from ...core.loss_registry import clip_metrics, clip_thresholds
 from ...checkpoints.interchange import export_hf_adapter, stage_hf_adapter
 
 
@@ -550,17 +550,8 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
                             )
                             handle.generation_state = "generation_ready"
 
-            # The worker records each microbatch loss after `loss *= dp*cp` (which
-            # only cancels FSDP's mean-reduce for the backward) and all-reduces by
-            # sum, so its global_loss is dp*cp times the batch loss. Report the
-            # batch loss, which the API defines as the sum over the datums.
-            _policy = handle.config["policy"]
-            _cp = (_policy["megatron_cfg"]["context_parallel_size"]
-                   if _policy["megatron_cfg"]["enabled"]
-                   else _policy["dtensor_cfg"]["context_parallel_size"])
-            _scale = handle.train_dp * _cp
-            if isinstance(train_result, dict) and train_result.get("loss") is not None and _scale > 1:
-                train_result["loss"] = train_result["loss"] / _scale
+            # policy.train() returns the loss summed over the datums: read at DP 2 and 4 on both workers
+            # (tests/gpu/test_nemo_rl_reported_metrics.py). Hypothesis: the same holds at CP above 1.
             result = self.converter.backend_to_forward_backward_result(
                 train_result, [], loss_fn=handle.loss_fn_name,
             )
@@ -584,9 +575,7 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
 
             metrics = dict(result.get("metrics", {}))
             if handle.loss_fn_name in _CLIPPED_LOSS_FNS:
-                low, high = clip_thresholds(handle.loss_fn_name, step_loss_config)
-                metrics["clip_low_threshold"] = low
-                metrics["clip_high_threshold"] = high
+                metrics.update(clip_metrics(clip_thresholds(handle.loss_fn_name, step_loss_config)))
 
             return {
                 "success": True,

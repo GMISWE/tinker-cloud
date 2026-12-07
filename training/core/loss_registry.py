@@ -74,6 +74,13 @@ def validate(loss_fn: str, loss_fn_config: Optional[Mapping[str, Any]] = None) -
             )
 
 
+def clip_metrics(clip_range: tuple) -> Dict[str, float]:
+    """The (low, high) range a clipped loss ran with, as the metrics of its result. A call's chunks
+    share the range, hence `unique`: the SDK neither averages nor adds the chunks' values."""
+    low, high = clip_range
+    return {"clip_low_threshold:unique": low, "clip_high_threshold:unique": high}
+
+
 def clip_thresholds(loss_fn: str, loss_fn_config: Optional[Mapping[str, Any]]) -> tuple:
     """(low, high) for a clipped loss, with Tinker's per-loss defaults filled in."""
     if loss_fn == "gspo":

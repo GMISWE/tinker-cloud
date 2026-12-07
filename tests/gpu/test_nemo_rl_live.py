@@ -15,6 +15,8 @@ import pytest
 pytest.importorskip("nemo_rl", reason="needs the nemo_rl training env")
 import torch
 
+from .conftest import unload
+
 if torch.cuda.device_count() < 2:
     pytest.skip("needs 2 GPUs", allow_module_level=True)
 
@@ -62,6 +64,4 @@ def test_pipelined_steps_train_their_own_data_and_a_saved_sampler_samples(live_s
         print(f"\n[live] sampled {out.sequences[0].tokens}")
         assert out.sequences[0].tokens
     finally:
-        server = live_sdk.servers[-1]
-        rid = server.post("/api/v1/unload_model", {"model_id": client.model_id}).json()["request_id"]
-        assert server.post("/api/v1/retrieve_future", {"request_id": rid}, timeout=300).status_code == 200
+        unload(live_sdk.servers[-1], client.model_id)
