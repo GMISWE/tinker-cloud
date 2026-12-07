@@ -182,7 +182,12 @@ HF_CACHE_HOSTPATH="${HF_CACHE_HOSTPATH:-}"
 # default StorageClass), so checkpoints, metadata and logs outlive the pod.
 # Blank keeps /data an emptyDir. The claim is left in place when the pod goes.
 DATA_PVC_SIZE="${DATA_PVC_SIZE:-}"
-POD_MEMORY_LIMIT="${POD_MEMORY_LIMIT:-256Gi}"   # host-RAM ceiling of the pod (k8s target)
+POD_MEMORY_LIMIT="${POD_MEMORY_LIMIT:-256Gi}"   # host-RAM ceiling of the pod (k8s target), in Ki/Mi/Gi/Ti
+# The pod reserves 128Gi, or its whole limit when the limit is lower: a request above the limit is refused
+limit_bytes=$(numfmt --from=iec-i "$POD_MEMORY_LIMIT") \
+  || { echo "ERROR: POD_MEMORY_LIMIT=$POD_MEMORY_LIMIT is not a Ki/Mi/Gi/Ti quantity"; exit 1; }
+POD_MEMORY_REQUEST=128Gi
+[ "$limit_bytes" -lt "$(numfmt --from=iec-i $POD_MEMORY_REQUEST)" ] && POD_MEMORY_REQUEST=$POD_MEMORY_LIMIT
 # k8s
 # docker
 DATA_DIR="${DATA_DIR:-/opt/dlami/nvme/$USER}"
@@ -205,6 +210,9 @@ trap 'rm -rf "$TMP"' EXIT
 TARGET_ENV=(PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false "TINKER_API_KEY=$DEV_API_KEY"
   "TINKERCLOUD_BACKEND=$BACKEND" ALLOW_PARTIAL_BATCHES=true HF_HOME=/data/.cache/huggingface
   CUDA_DEVICE_MAX_CONNECTIONS=1 NCCL_NVLS_ENABLE=0 NCCL_IGNORE_DISABLED_P2P=1)
+# A k8s pod with nvidia.com/gpu 0 still listed every GPU of the host in nvidia-smi (observed 2026-12-07);
+# "void" hides them. The docker target passes --gpus all whatever GPUS says.
+[ "$TARGET" = k8s ] && [ "$GPUS" -eq 0 ] && TARGET_ENV+=(NVIDIA_VISIBLE_DEVICES=void)
 
 # --- transport abstraction: CP <local> <remote-path>, EX "<script>" --------
 if [ "$TARGET" = k8s ]; then
@@ -229,7 +237,7 @@ if [ "$TARGET" = k8s ]; then
         hf=$(kx get pod "$POD" -o jsonpath='{.spec.volumes[?(@.name=="hfcache")].hostPath.path}')
         pvc=$(kx get pod "$POD" -o jsonpath='{.spec.volumes[?(@.name=="data")].persistentVolumeClaim.claimName}')
         [ -n "$pvc" ] && pvc=$(kx get pvc "$pvc" -o jsonpath='{.spec.resources.requests.storage}')
-        echo "  recreate it: kubectl -n $NS delete pod $POD && POD=$POD GPUS=$gpus IMAGE=$image POD_MEMORY_LIMIT=$mem" \
+        echo "  recreate it: kubectl -n $NS delete pod $POD && POD=$POD GPUS=${gpus:-0} IMAGE=$image POD_MEMORY_LIMIT=$mem" \
              "${pvc:+DATA_PVC_SIZE=$pvc }${hf:+HF_CACHE_HOSTPATH=$hf }$0 --profile $PROFILE"
         [ -n "$pvc" ] || echo "  (its /data is an emptyDir: the recreate loses it)"
         case $(EX "[ -e $API_KEY_POD_FILE ] && echo held || echo none" 2> /dev/null) in
@@ -346,7 +354,7 @@ spec:
   - name: tinkercloud
     image: $IMAGE
     # PID 1 adopts every process whose parent died (Ray workers, engine workers). bash reaps them;
-    # `sleep` as PID 1 never does, and each one stays as a zombie for the pod's life.
+    # sleep as PID 1 never does, and each one stays as a zombie for the pod's life.
     command: [bash, -c, "sleep infinity & wait"]
     # py-spy dump / ray stack attach to non-child processes (Ray workers);
     # the runtime's default capability set omits it and the host's Yama
@@ -356,7 +364,7 @@ spec:
     env:
 $(for kv in "${TARGET_ENV[@]}"; do printf '    - {name: %s, value: "%s"}\n' "${kv%%=*}" "${kv#*=}"; done)
     resources:
-      requests: {cpu: "16", memory: 128Gi, nvidia.com/gpu: $GPUS}
+      requests: {cpu: "16", memory: $POD_MEMORY_REQUEST, nvidia.com/gpu: $GPUS}
       limits: {cpu: "48", memory: $POD_MEMORY_LIMIT, nvidia.com/gpu: $GPUS}
     volumeMounts:
     - {mountPath: /dev/shm, name: shm}
