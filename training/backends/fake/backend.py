@@ -6,6 +6,8 @@ can be exercised by the real `tinker` SDK in CI. Every observable is a pure
 function of the inputs:
 
 - logprobs[i] = -(token_i % 7) / 7, one per model_input token
+- loss:sum    = minus the sum of those logprobs over the call's datums, whatever the
+                loss function and the datums' weights or advantages
 - top-k at a position with token t: rank 0 is t itself at its logprob, rank j
   is token (t * 7 + j) % 1000 at logprob - j / 2 (see topk_for)
 - grad_norm   = number of optimizer steps taken on the model (1-based)
@@ -206,9 +208,9 @@ class FakeBackend(TrainingBackend[FakeHandle]):
         for datum in data:
             model_input, _ = _datum_parts(datum)
             lp = logprobs_for(_tokens_of(model_input))
-            losses.append(-sum(lp) / max(len(lp), 1))
+            losses.append(-sum(lp))
             outputs.append({"logprobs": {"data": lp, "shape": [len(lp)], "dtype": "float32"}})
-        return outputs, (sum(losses) / len(losses) if losses else 0.0)
+        return outputs, sum(losses, 0.0)
 
     async def forward(self, handle: FakeHandle, data: List[Datum], loss_fn: str,
                       loss_fn_config: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
@@ -239,7 +241,7 @@ class FakeBackend(TrainingBackend[FakeHandle]):
         outputs, loss = self._outputs(data)
         h.pending += 1
         self._trace("forward_backward", h.model_id, n=len(data), loss_fn=loss_fn, loss_fn_config=loss_fn_config)
-        metrics = {"loss:mean": loss, **_clip_range(loss_fn, loss_fn_config)}
+        metrics = {"loss:sum": loss, **_clip_range(loss_fn, loss_fn_config)}
         return {
             "loss_fn_output_type": loss_fn,
             "loss": loss,
