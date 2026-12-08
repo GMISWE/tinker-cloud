@@ -112,6 +112,13 @@ def test_ppo_keeps_the_gradient_of_a_ratio_inside_the_range(backend):
     assert grad.sum().item() == pytest.approx(-1.1)
 
 
+def test_ppo_takes_the_unclipped_term_when_it_is_the_smaller(backend):
+    """A ppo that only clamps the ratio, without the min, gives 1.2 here and passes every other case."""
+    ((loss, grad),) = _passes(backend, [(_datum(2.0, -1.0), "ppo", None)])
+    assert loss == pytest.approx(2.0)
+    assert grad.sum().item() == pytest.approx(2.0)
+
+
 def test_cispo_clips_the_ratio_at_each_calls_threshold(backend):
     """A cispo pass that drops the call's config clips both calls at Tinker's default upper bound, 4."""
     passes = _passes(backend, [(_datum(8.0, 1.0), "cispo", {"clip_high_threshold": 4.0}),
