@@ -57,6 +57,7 @@ To run the suite on one release locally:
 
 ```bash
 pip install --target /tmp/sdk -c .github/server-requirements.txt "tinker==0.41.0"
+# Apple Silicon: -c .github/server-requirements-macos.txt (the Linux file's index has no macOS wheels)
 PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python NUM_GPUS=1 PYTHONPATH=/tmp/sdk:/path/to/parent-of-tinkercloud python -m pytest tests/conformance -q
 ```
 

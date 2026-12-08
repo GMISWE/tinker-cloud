@@ -71,3 +71,12 @@ NUM_GPUS=1 PYTHONPATH=/tmp/ns python -m pytest tests/conformance -q
 ```
 
 `NUM_GPUS=1` gives a model create its GPU count, which a machine with no GPU cannot report.
+
+On Apple Silicon, install [`.github/server-requirements-macos.txt`](.github/server-requirements-macos.txt)
+instead of the Linux requirements file. That file points pip at the Linux CPU torch index, which
+has no macOS wheels. Python 3.12:
+
+```bash
+pip install -r .github/server-requirements-macos.txt
+pip install -c .github/server-requirements-macos.txt "tinker==$(cat tests/conformance/SDK_MIN)"
+```

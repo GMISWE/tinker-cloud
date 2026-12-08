@@ -1,0 +1,21 @@
+# Apple Silicon. The Linux file's --index-url is the CPU wheel index, which publishes no macOS
+# wheels. These are the same packages, from PyPI, where the arm64 wheels are. Python 3.12.
+# Install the tinker SDK under this file as a constraint, the way CI installs it under the Linux file.
+pytest
+pytest-timeout
+uvicorn==0.38.0
+fastapi==0.141.1
+pydantic==2.12.3
+httpx==0.27.2
+aiohttp==3.14.5
+huggingface_hub==1.9.2
+safetensors
+numpy
+orjson
+# the gateway's routing imports it at module load
+zstandard>=0.24
+ray
+torch
+# the MLX backend. Wheels exist for macOS arm64.
+mlx==0.32.5
+mlx-lm==0.32.2

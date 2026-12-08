@@ -40,6 +40,7 @@ BACKEND_CLASSES = {
     "megatron_bridge": (".megatron_bridge.backend", "MegatronBridgeBackend"),
     "automodel": (".automodel.backend", "AutomodelBackend"),
     "fake": (".fake.backend", "FakeBackend"),  # deterministic CPU backend for protocol tests
+    "mlx": (".mlx.backend", "MlxBackend"),
 }
 
 
