@@ -39,6 +39,7 @@ BACKEND_CLASSES = {
     "verl": (".verl.backend", "VerlBackend"),
     "megatron_bridge": (".megatron_bridge.backend", "MegatronBridgeBackend"),
     "automodel": (".automodel.backend", "AutomodelBackend"),
+    "torchtitan": (".torchtitan.backend", "TorchTitanBackend"),  # scaffold of roadmap #333: serves nothing yet
     "fake": (".fake.backend", "FakeBackend"),  # deterministic CPU backend for protocol tests
 }
 

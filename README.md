@@ -42,6 +42,7 @@ One server process serves one backend. Each implements the same `TrainingBackend
 | `verl` | verl, FSDP | Full fine-tuning; per-candidate `cross_entropy` | Multi-teacher distillation: see [verl backend](#verl-backend) |
 | `miles` | Miles on Megatron | `cross_entropy`, `importance_sampling`, `ppo` | A pool of LoRA adapters per base model |
 | `megatron_bridge` | Megatron-Bridge | `cross_entropy`, `classification_ce` (sequence classification) | Experimental |
+| `torchtitan` | TorchTitan | Nothing yet | Scaffold of [roadmap #333](https://github.com/GMISWE/tinker-cloud/issues/333): registered, refuses every request |
 | `fake` | none (CPU) | Deterministic stand-in | Runs the protocol suite without a GPU |
 
 ## Quickstart (NeMo RL)
@@ -140,7 +141,7 @@ Server-wide settings (`training/config.py`):
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `TINKERCLOUD_BACKEND` | `miles`, `nemo_rl`, `automodel`, `verl`, `megatron_bridge`, `fake` (also `python -m training --backend B`) | `miles` |
+| `TINKERCLOUD_BACKEND` | `miles`, `nemo_rl`, `automodel`, `verl`, `megatron_bridge`, `torchtitan`, `fake` (also `python -m training --backend B`) | `miles` |
 | `TINKERCLOUD_BACKEND_OVERRIDES` | JSON object of backend config fields, applied over the environment | unset |
 | `TRAINING_HOST` / `TRAINING_PORT` | Bind address | `0.0.0.0` / `8000` |
 | `TINKERCLOUD_DEPLOYMENT` | `production` or `development`; `production` refuses to start with a development default (the rows below say which). `ENV=production`, the switch's earlier name, refuses to start unless this is set too | `development` |
