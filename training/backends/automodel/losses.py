@@ -21,6 +21,7 @@ exp (as SkyRL's and verl's PPO do): beyond it the ratio is > 4.8e8, the term is
 meaningless, and an overflow would put inf/NaN into the gradients and from there
 into the optimizer state. A clamped position gets no gradient, and every row
 reports how many it had (`clamped`), so the deviation is visible in the metrics.
+The selection and the clamp are `common/importance_ratio.py`'s.
 
 cispo: -sum_t clip(exp(lp_t - q_t), low, high).detach() * lp_t * A_t. The clipped
 ratio is detached, so gradients flow only through lp_t; the ratio itself carries
@@ -35,12 +36,11 @@ from typing import Optional, Tuple, assert_never
 
 import torch
 
+from ..common.importance_ratio import importance_ratio
 from .converter import Batch, LossFn
 
 # Rows of [S, V] logits upcast to fp32 at a time in token_logprobs.
 DEFAULT_CHUNK_TOKENS = 1024
-# |lp - q| beyond which an RL ratio is clamped (exp(20) ~ 4.8e8).
-RATIO_LOG_CLAMP = 20.0
 
 
 class _TokenLogprob(torch.autograd.Function):
@@ -119,9 +119,8 @@ def compute_loss(logits: torch.Tensor, shard: Batch,
     elif shard.loss_fn in (LossFn.IMPORTANCE_SAMPLING, LossFn.PPO, LossFn.CISPO):
         adv = inputs["advantages"]
         active = valid & (adv != 0)
-        log_ratio = torch.where(active, lp - inputs["logprobs"], zero)
-        clamped = (log_ratio.abs() > RATIO_LOG_CLAMP).sum(dim=1).float()
-        ratio = torch.exp(log_ratio.clamp(-RATIO_LOG_CLAMP, RATIO_LOG_CLAMP))
+        ratio, over_clamp = importance_ratio(lp, inputs["logprobs"], active)
+        clamped = over_clamp.sum(dim=1).float()
         if shard.loss_fn is LossFn.PPO:
             assert clip is not None  # checked on entry
             low, high = clip

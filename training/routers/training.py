@@ -16,7 +16,7 @@ from pydantic import ValidationError
 from typing import Dict, Tuple
 
 from ..backends.base import UnsupportedFeatureError
-from ..models.requests import ForwardRequest, ForwardBackwardRequest, OptimStepRequest
+from ..models.requests import ForwardRequest, ForwardBackwardRequest, OptimStepRequest, refuse_nan_inputs
 from ..models.responses import AsyncOperationResponse
 from ..services.training_service import TrainingService
 from ..core.task_manager import TaskManager
@@ -64,6 +64,10 @@ def _submit_pass(
         raise HTTPException(status_code=404, detail=f"Model {model_id} not found")
     client_info = training_clients[model_id]
     _validate_loss(batch.loss_fn, batch.loss_fn_config)
+    try:
+        refuse_nan_inputs(batch.data)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     try:
         service.check_target_rank(batch.data, batch.loss_fn)
     except UnsupportedFeatureError as e:

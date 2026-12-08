@@ -1,0 +1,53 @@
+"""NaN in a datum's `logprobs`, `advantages` or `weights` is refused by field on both arrivals: a JSON
+body carries its values as a list, a proto body as an array. No loss can guard against NaN (a clamp
+keeps it). -inf in `logprobs` is accepted: a sampler returns it for a token whose logprob was not finite."""
+import json
+import math
+
+import numpy as np
+import pytest
+
+from tinkercloud.training.models.requests import NAN_REFUSED_INPUTS, ForwardBackwardRequest, refuse_nan_inputs
+from tinkercloud.training.proto import tinker_public_pb2 as pb
+from tinkercloud.training.proto.request_conv import parse_forward_backward_request
+
+N = 3
+ARRIVALS = ["json", "proto"]
+
+
+def _datums(arrival: str, inputs: dict, count: int = 2):
+    """`count` datums of a forward_backward body, each with the float32 `inputs`, as they arrive."""
+    if arrival == "json":
+        datum = {"model_input": {"chunks": [{"type": "encoded_text", "tokens": [1, 2, 3]}]},
+                 "loss_fn_inputs": {name: {"data": values, "dtype": "float32", "shape": [N]}
+                                    for name, values in inputs.items()}}
+        body = json.dumps({"model_id": "m", "forward_backward_input": {"data": [datum] * count, "loss_fn": "ppo"}})
+        return ForwardBackwardRequest.model_validate_json(body).forward_backward_input.data
+    message = pb.ForwardBackwardRequest(model_id="m", loss_fn="ppo")
+    for _ in range(count):
+        datum = message.data.add()
+        datum.model_input.add().encoded_text.tokens = np.asarray([1, 2, 3], dtype=np.int32).tobytes()
+        for name, values in inputs.items():
+            datum.loss_fn_inputs[name].CopyFrom(pb.Tensor(
+                dtype=pb.DTYPE_FLOAT32, shape=[N], dense=np.asarray(values, dtype=np.float32).tobytes()))
+    request, _ = parse_forward_backward_request(message.SerializeToString())
+    data = ForwardBackwardRequest.model_validate(request).forward_backward_input.data
+    assert isinstance(data[0].loss_fn_inputs[next(iter(inputs))].values, np.ndarray), \
+        "the proto body's tensors are lists again: this test no longer covers two arrivals"
+    return data
+
+
+@pytest.mark.parametrize("arrival", ARRIVALS)
+@pytest.mark.parametrize("name", NAN_REFUSED_INPUTS)
+def test_nan_in_a_loss_input_is_refused_by_field(arrival, name):
+    """A check that reads lists only passes the proto arrival, and one written for arrays fails on a list."""
+    inputs = {"advantages": [0.0, 1.0, 0.0], name: [0.5, math.nan, 0.5]}
+    with pytest.raises(ValueError, match=rf"loss_fn_inputs\['{name}'\] of datum 0 holds NaN"):
+        refuse_nan_inputs(_datums(arrival, inputs))
+
+
+@pytest.mark.parametrize("arrival", ARRIVALS)
+def test_minus_inf_in_logprobs_and_finite_extremes_are_accepted(arrival):
+    """A refusal of every value that is not finite turns away the sampler's own -inf."""
+    refuse_nan_inputs(_datums(arrival, {"logprobs": [-math.inf, -1e30, -0.5], "advantages": [0.0, -1.0, 3e38],
+                                        "weights": [1e30, 0.0, -1.0]}))

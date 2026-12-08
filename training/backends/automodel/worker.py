@@ -304,7 +304,7 @@ class AutomodelWorker:
         norm = float(clip_grad_norm(max_norm, [self.model]))
         if not math.isfinite(norm):
             optimizer.zero_grad(set_to_none=True)
-            raise NonFiniteGradNorm(f"grad norm is {norm}; the optimizer step was not taken and the grads were zeroed")
+            raise NonFiniteGradNorm(norm)
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
         return {"grad_norm": norm, "swap_seconds": swap}

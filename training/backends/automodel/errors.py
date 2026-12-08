@@ -1,10 +1,9 @@
 """Faults a rank reports that the backend tells apart; every other fault is
 the group's. Kept out of worker.py so the backend can import them without
 the training env (Automodel)."""
+from ..common.errors import NonFiniteGradNorm
 
-
-class NonFiniteGradNorm(RuntimeError):
-    """optim_step refused: the grad norm is inf/NaN; the grads were zeroed (R10)."""
+__all__ = ["NonFiniteGradNorm", "StateMismatch"]
 
 
 class StateMismatch(ValueError):

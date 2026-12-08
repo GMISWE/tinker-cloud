@@ -4,7 +4,7 @@ Request models for the training API.
 This module defines Pydantic models for all API request payloads,
 providing validation and documentation.
 """
-from typing import Annotated, Any, Dict, Iterable, List, Literal, Optional, Union
+from typing import Annotated, Any, Dict, Iterable, List, Literal, Optional, Sequence, Union
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt, ValidationError, validator, model_validator
 
@@ -341,6 +341,24 @@ class Datum(BaseModel):
     reads. JSON and proto bodies both validate into this shape."""
     model_input: ModelInput = Field(..., description="Input tokens")
     loss_fn_inputs: Dict[str, TensorData] = Field(..., description="Loss function inputs")
+
+
+# The loss inputs in which NaN is refused: no loss can guard against it (a clamp keeps NaN, and NaN times
+# a zero advantage is NaN). -inf stays a value of `logprobs`: a sampler returns it for a token whose
+# logprob was not finite, and the RL losses clamp and count it.
+NAN_REFUSED_INPUTS = ("logprobs", "advantages", "weights")
+
+
+def refuse_nan_inputs(data: Sequence[Datum]) -> None:
+    """Raises ValueError (a 400) naming the first datum and input of NAN_REFUSED_INPUTS that holds NaN."""
+    for i, datum in enumerate(data):
+        for name in NAN_REFUSED_INPUTS:
+            if name not in datum.loss_fn_inputs:   # a loss reads some of them
+                continue
+            values = datum.loss_fn_inputs[name].values
+            # NaN is the one value that differs from itself; an array compares elementwise
+            if (values != values).any() if is_array(values) else any(v != v for v in values):
+                raise ValueError(f"loss_fn_inputs[{name!r}] of datum {i} holds NaN")
 
 
 class ForwardDatum(Datum):

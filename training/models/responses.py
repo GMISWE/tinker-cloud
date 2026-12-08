@@ -4,6 +4,7 @@ Response models for the training API.
 This module defines Pydantic models for all API response payloads,
 providing structured responses and documentation.
 """
+import math
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -151,6 +152,14 @@ class _Result(BaseModel):
 METRIC_REDUCTIONS = frozenset({"mean", "sum", "min", "max", "slack", "hash2", "unique"})
 
 
+def _refuse_non_finite(numbers: Dict[str, float]) -> None:
+    """Raises ValueError naming every key of `numbers` whose value is inf or NaN: a loss or a gradient
+    norm that is not finite is a failed operation, not a number the server reports."""
+    bad = {key: value for key, value in numbers.items() if not math.isfinite(value)}
+    if bad:
+        raise ValueError(f"{bad} are not finite")
+
+
 class ForwardBackwardResult(_Result):
     """Result from forward-backward pass (SDK ForwardBackwardOutput)."""
 
@@ -168,6 +177,12 @@ class ForwardBackwardResult(_Result):
             raise ValueError(
                 f"metric keys {bad} lack a `:reduction` suffix (one of {sorted(METRIC_REDUCTIONS)}) "
                 "after a name with no colon")
+        return metrics
+
+    @field_validator("metrics")
+    @classmethod
+    def _every_metric_is_finite(cls, metrics: Dict[str, float]) -> Dict[str, float]:
+        _refuse_non_finite(metrics)
         return metrics
 
     @field_validator("loss_fn_outputs")
@@ -193,6 +208,17 @@ class OptimStepResult(_Result):
         default=None, description="Per-sample outputs when the backend defers them to the step")
     grad_norm: Optional[float] = Field(default=None, description="Gradient norm")
     success: bool = Field(default=True, description="Whether step succeeded")
+
+    @model_validator(mode="after")
+    def _the_gradient_norm_is_finite(self) -> "OptimStepResult":
+        # the norm only: a backend whose step also computes its loss has taken the step by the time
+        # another metric is known, and a refusal over that metric would report a taken step as failed
+        # a backend reports it as the field, as the metric, or as the metric with a reduction
+        norms = {f"metrics.{key}": value for key, value in self.metrics.items() if key.partition(":")[0] == "grad_norm"}
+        if self.grad_norm is not None:
+            norms["grad_norm"] = self.grad_norm
+        _refuse_non_finite(norms)
+        return self
 
 
 class CreateModelResult(_Result):
