@@ -39,12 +39,13 @@ from typing import Any, Dict, List, Optional, Tuple, cast
 import torch
 
 from ..common import gpu_memory
+from ..common.errors import NonFiniteGradNorm
 from ..common.scheduler import GroupScheduler, PassKey, one_at_a_time, pass_key
 from ..base import BackendError, BackendHandle, SampleRequestError, TrainingBackend, UnsupportedFeatureError
 from ...utils.model_config import read_raw_hf_config
 from ..objectives import classification_spec
 from .config import VerlConfig
-from .losses import CLIP_RANGE_KEY, LOSS_FNS, padded_logprobs
+from .losses import CLAMPED_POSITIONS, CLIP_RANGE_KEY, LOSS_FNS, padded_logprobs
 from ...models.requests import AdamParams, Datum, OptimParams
 from ...core.loss_registry import CLIP_KEYS, LOSS_FNS as LOSS_FN_CONFIG_KEYS, clip_metrics, clip_thresholds
 from ...checkpoints.interchange import (
@@ -329,13 +330,19 @@ class VerlBackend(TrainingBackend[VerlHandle]):
                     metrics = await asyncio.to_thread(
                         _wg_scalar_call, handle.worker_group.optimizer_step, params, clip,
                     )
-                    handle.weight_version += 1
                     # the update is over: what its backward reserved goes back to the GPU's other models
                     await asyncio.to_thread(handle.worker_group.release_cached_memory)
-                grad_norm = metrics.get("grad_norm")
+                grad_norm = metrics["grad_norm"]
+                if not math.isfinite(grad_norm):
+                    # verl's engine took no step on this norm and zeroed the gradients
+                    # (FSDPEngine.optimizer_step): the workers are in step and the model serves on
+                    raise NonFiniteGradNorm(grad_norm)
+                handle.weight_version += 1
                 return {"success": True, "grad_norm": grad_norm, "metrics": metrics}
             except BackendError:
                 raise
+            except NonFiniteGradNorm as e:
+                raise BackendError(str(e), backend="verl", operation="apply_optimizer_step") from e
             except Exception as e:
                 raise BackendError(str(e), backend="verl", operation="apply_optimizer_step", original_error=e) from e
 
@@ -900,6 +907,14 @@ def _wg_scalar_call(method, *args):
     return out or {}
 
 
+def _nested_sum(value) -> float:
+    """The sum of a count verl hands back as one number per micro-batch of each rank: a number, or
+    lists of them of any depth. The ranks' lists may differ in length."""
+    if isinstance(value, (list, tuple)):
+        return sum(_nested_sum(v) for v in value)
+    return float(value)
+
+
 def _scalar_metrics(out) -> Dict[str, Any]:
     from verl.utils import tensordict_utils as tu
     metrics = tu.get(out, "metrics") or {}
@@ -909,6 +924,8 @@ def _scalar_metrics(out) -> Dict[str, Any]:
             continue
         if hasattr(v, "data"):
             v = v.data
+        if k == CLAMPED_POSITIONS:
+            v = _nested_sum(v)
         if isinstance(v, (int, float)):
             # SDK metric keys are "name:reduction" (chunked_fwdbwd_helpers)
             key = k.replace(":", "_").replace("/", "_")

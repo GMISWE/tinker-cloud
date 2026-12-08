@@ -17,10 +17,14 @@ as its own per-position model output and `padded_logprobs` stacks them back.
 import torch
 import torch.nn.functional as F
 
+from ..common.importance_ratio import importance_ratio
+
 _METRIC_KEYS = ("weights", "advantages", "old_log_probs", "ref_log_prob")
 _COLUMN_KEY = "target_logprobs_{}"
 # the batch's non-tensor key that holds a clipped loss's (low, high) thresholds for the pass
 CLIP_RANGE_KEY = "clip_range"
+# an RL loss's metric: the positions of its micro-batch whose log-ratio the clamp changed
+CLAMPED_POSITIONS = "clamped_positions"
 
 
 def target_logprob_columns(student_logits, data):
@@ -74,7 +78,10 @@ def cross_entropy_loss(config, model_output, data, dp_group=None):
 
 
 def _rl_inputs(model_output, data):
-    """(logp, the client's sampling logprobs, advantages, response mask), padded [B, Rmax]."""
+    """(logp, importance ratio, advantages, the positions that count, how many ratios were clamped),
+    the tensors padded [B, Rmax]. A position counts when it is a response position with a nonzero
+    advantage; every other one is selected out before exp, and where one counts its log-ratio is
+    clamped (`common/importance_ratio.py`)."""
     log_prob = padded_logprobs(model_output, data)
     old_log_prob = data["old_log_probs"]
     advantages = data["advantages"]
@@ -85,13 +92,15 @@ def _rl_inputs(model_output, data):
     mask = data["response_mask"]
     if mask.is_nested:
         mask = mask.to_padded_tensor(0)
-    return log_prob, old_log_prob, advantages, mask.to(log_prob.dtype)
+    active = (mask != 0) & (advantages != 0)
+    ratio, clamped = importance_ratio(log_prob, old_log_prob, active)
+    return log_prob, ratio, advantages, active, int(clamped.sum())
 
 
-def _ppo_kl(log_prob, old_log_prob, mask):
-    with torch.no_grad():
-        denom = mask.sum().clamp(min=1)
-        return (((old_log_prob - log_prob) * mask).sum() / denom).item()
+def _rl_loss(objective, active, clamped, data):
+    """(-sum of `objective` over the positions that count, times dp_size; the loss's metrics)."""
+    loss = -torch.where(active, objective, 0.0).sum() * _dp_size(data)
+    return loss, {CLAMPED_POSITIONS: clamped}
 
 
 def importance_sampling_loss(config, model_output, data, dp_group=None):
@@ -100,10 +109,8 @@ def importance_sampling_loss(config, model_output, data, dp_group=None):
     old_log_probs are the client-supplied sampling logprobs; per-token IS ratio,
     no clipping (ppo_loss clips).
     """
-    log_prob, old_log_prob, advantages, mask = _rl_inputs(model_output, data)
-    ratio = torch.exp((log_prob - old_log_prob) * mask)
-    loss = -(advantages * ratio * mask).sum() * _dp_size(data)
-    return loss, {"ppo_kl": _ppo_kl(log_prob, old_log_prob, mask)}
+    _, ratio, advantages, active, clamped = _rl_inputs(model_output, data)
+    return _rl_loss(ratio * advantages, active, clamped, data)
 
 
 def _clip_range(data):
@@ -118,23 +125,19 @@ def _clip_range(data):
 
 def ppo_loss(config, model_output, data, dp_group=None):
     """RL: -sum(min(r * adv, clip(r, low, high) * adv)) * dp_size, r = exp(logp - logp_old) (Tinker ppo)."""
-    log_prob, old_log_prob, advantages, mask = _rl_inputs(model_output, data)
+    _, ratio, advantages, active, clamped = _rl_inputs(model_output, data)
     low, high = _clip_range(data)
-    ratio = torch.exp((log_prob - old_log_prob) * mask)
     objective = torch.minimum(ratio * advantages, ratio.clamp(low, high) * advantages)
-    loss = -(objective * mask).sum() * _dp_size(data)
-    return loss, {"ppo_kl": _ppo_kl(log_prob, old_log_prob, mask)}
+    return _rl_loss(objective, active, clamped, data)
 
 
 def cispo_loss(config, model_output, data, dp_group=None):
     """RL: -sum(sg(clip(exp(logp - logp_old), low, high)) * logp * adv) * dp_size (Tinker cispo).
 
     The ratio carries no gradient."""
-    log_prob, old_log_prob, advantages, mask = _rl_inputs(model_output, data)
+    log_prob, ratio, advantages, active, clamped = _rl_inputs(model_output, data)
     low, high = _clip_range(data)
-    ratio = torch.exp((log_prob - old_log_prob) * mask).clamp(low, high).detach()
-    loss = -(advantages * ratio * log_prob * mask).sum() * _dp_size(data)
-    return loss, {"ppo_kl": _ppo_kl(log_prob, old_log_prob, mask)}
+    return _rl_loss(ratio.clamp(low, high).detach() * log_prob * advantages, active, clamped, data)
 
 
 LOSS_FNS = {

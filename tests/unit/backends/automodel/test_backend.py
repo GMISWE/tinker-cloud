@@ -310,8 +310,8 @@ def test_supported_losses_are_the_wire_strings():
 def test_nonfinite_step_fails_the_request_and_keeps_the_group(tmp_path):
     async def go():
         backend, ranks, handle = wired(tmp_path)   # the step that succeeds publishes v1
-        ranks.fault = NonFiniteGradNorm("grad norm is inf")
-        with pytest.raises(BackendError, match="grad norm is inf"):
+        ranks.fault = NonFiniteGradNorm(float("inf"))
+        with pytest.raises(BackendError, match="grad norm is inf; the optimizer step was not taken"):
             await backend.apply_optimizer_step(handle, AdamParams(learning_rate=0.5, **ADAM))
         assert not ranks.stopped and handle.weight_version == 0
         ranks.swap_seconds = 0.25

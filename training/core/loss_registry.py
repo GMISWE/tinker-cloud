@@ -6,6 +6,7 @@ misspelt name or a stray key never silently degrades to a default.
 Per-backend support is declared on TrainingBackend.SUPPORTED_LOSS_FNS and
 checked by TrainingService.
 """
+import math
 from typing import Any, Dict, FrozenSet, Mapping, Optional
 
 CLIP_KEYS = frozenset({"clip_low_threshold", "clip_high_threshold"})
@@ -50,7 +51,7 @@ UNSERVED_LOSS_FNS: Dict[str, str] = {
 
 def validate(loss_fn: str, loss_fn_config: Optional[Mapping[str, Any]] = None) -> None:
     """Raise ValueError if `loss_fn` is unknown or `loss_fn_config` carries a key it does not take
-    (or a value of the wrong kind for the key)."""
+    (or a value of the wrong kind for the key, or a number that is inf or NaN)."""
     if loss_fn in UNSERVED_LOSS_FNS:
         raise ValueError(UNSERVED_LOSS_FNS[loss_fn])
     allowed = LOSS_FNS.get(loss_fn)
@@ -66,6 +67,8 @@ def validate(loss_fn: str, loss_fn_config: Optional[Mapping[str, Any]] = None) -
                 raise ValueError(f"loss_fn_config[{key!r}] must be text, got {type(value).__name__}")
         elif not isinstance(value, (int, float)) or isinstance(value, bool):
             raise ValueError(f"loss_fn_config[{key!r}] must be a number, got {type(value).__name__}")
+        elif not math.isfinite(value):
+            raise ValueError(f"loss_fn_config[{key!r}] must be finite, got {value}")
     if loss_fn_config and CLIP_KEYS & set(loss_fn_config):
         low, high = clip_thresholds(loss_fn, loss_fn_config)
         if not (0.0 <= low <= 1.0 <= high):
