@@ -44,9 +44,9 @@ from ..base import BackendError, BackendHandle, SampleRequestError, TrainingBack
 from ...utils.model_config import read_raw_hf_config
 from ..objectives import classification_spec
 from .config import VerlConfig
-from .losses import padded_logprobs
+from .losses import CLIP_RANGE_KEY, LOSS_FNS, padded_logprobs
 from ...models.requests import AdamParams, Datum, OptimParams
-from ...core.loss_registry import clip_metrics, clip_thresholds
+from ...core.loss_registry import CLIP_KEYS, LOSS_FNS as LOSS_FN_CONFIG_KEYS, clip_metrics, clip_thresholds
 from ...checkpoints.interchange import (
     HF_ADAPTER_DIRNAME,
     find_hf_adapter,
@@ -59,8 +59,8 @@ VLLM_MAX_LOGPROBS = 20
 # The loss a forward-only pass installs and runs, whatever loss forward() names: the engine's
 # logits hook, which [N, K] targets need, is the installed loss function.
 FORWARD_LOSS_FN = "cross_entropy"
-# the losses this backend runs with a clip range (`ppo` runs as `importance_sampling`)
-_CLIPPED_LOSS_FNS = frozenset({"cispo"})
+# the losses this backend runs with the call's clip range
+_CLIPPED_LOSS_FNS = frozenset(name for name in LOSS_FNS if CLIP_KEYS <= LOSS_FN_CONFIG_KEYS[name])
 
 
 def _set_event() -> asyncio.Event:
@@ -167,7 +167,7 @@ class VerlBackend(TrainingBackend[VerlHandle]):
     everything but an ephemeral sampler save."""
     config: VerlConfig
 
-    SUPPORTED_LOSS_FNS = frozenset({"cross_entropy", "importance_sampling", "ppo", "cispo"})  # losses.LOSS_FNS
+    SUPPORTED_LOSS_FNS = frozenset(LOSS_FNS)
 
     SUPPORTED_OPTIMIZERS = frozenset({"adamw"})   # no Muon on this path
     NK_TARGET_LOSS_FNS = frozenset({"cross_entropy"})
@@ -281,8 +281,9 @@ class VerlBackend(TrainingBackend[VerlHandle]):
                                 loss_fn_config: Dict[str, float]) -> Dict[str, Any]:
         async with self._pass(handle, "forward_backward"):
             try:
-                td = await asyncio.to_thread(self._to_tensordict, handle, data, loss_fn,
-                                             loss_fn_config=loss_fn_config)
+                # computed once: the loss clips at the range the result reports
+                clip_range = clip_thresholds(loss_fn, loss_fn_config) if loss_fn in _CLIPPED_LOSS_FNS else None
+                td = await asyncio.to_thread(self._to_tensordict, handle, data, loss_fn, clip_range=clip_range)
                 async with self._worker_calls(handle, "forward_backward"):
                     await asyncio.to_thread(self._ensure_loss_fn, handle, loss_fn)
                     out = await asyncio.to_thread(_wg_call, handle.worker_group.forward_backward, td)
@@ -290,8 +291,8 @@ class VerlBackend(TrainingBackend[VerlHandle]):
                 logprobs = await asyncio.to_thread(padded_logprobs, out, td)
                 loss_fn_outputs = self.converter.extract_logprobs(logprobs, data)
                 metrics = {**_scalar_metrics(out), **memory}
-                if loss_fn in _CLIPPED_LOSS_FNS:
-                    metrics.update(clip_metrics(clip_thresholds(loss_fn, loss_fn_config)))
+                if clip_range is not None:
+                    metrics.update(clip_metrics(clip_range))
                 return {
                     "loss_fn_output_type": loss_fn,
                     "loss_fn_outputs": loss_fn_outputs,
@@ -365,7 +366,7 @@ class VerlBackend(TrainingBackend[VerlHandle]):
         async with self._pass(handle, "get_logprobs"):
             try:
                 td = await asyncio.to_thread(self._to_tensordict, handle, data, FORWARD_LOSS_FN, True,
-                                             loss_fn_config=None)
+                                             clip_range=None)
                 async with self._worker_calls(handle, "get_logprobs"):
                     await asyncio.to_thread(self._ensure_loss_fn, handle, FORWARD_LOSS_FN)
                     out = await asyncio.to_thread(_wg_call, handle.worker_group.compute_log_prob, td)
@@ -796,7 +797,7 @@ class VerlBackend(TrainingBackend[VerlHandle]):
         h.loss_fn_name = loss_fn
 
     def _to_tensordict(self, h: VerlHandle, data: List[Datum], loss_fn: str, infer: bool = False, *,
-                       loss_fn_config: Optional[Dict[str, float]]):
+                       clip_range: Optional[Tuple[float, float]]):
         from tensordict import TensorDict
         from verl.utils import tensordict_utils as tu
         from verl.workers.utils.padding import left_right_2_no_padding
@@ -826,9 +827,9 @@ class VerlBackend(TrainingBackend[VerlHandle]):
         # temperature: engine divides logits by it (logprob provenance);
         # training-side logprobs are untempered in the Tinker contract
         tu.assign_non_tensor(td, global_token_num=global_token_num, temperature=1.0)
-        if loss_fn in _CLIPPED_LOSS_FNS:
-            # losses.cispo_loss reads the call's clip range from the batch
-            tu.assign_non_tensor(td, cispo_clip=clip_thresholds(loss_fn, loss_fn_config))
+        if clip_range is not None:
+            # the clipped losses read the pass's range from the batch (losses._clip_range)
+            tu.assign_non_tensor(td, **{CLIP_RANGE_KEY: clip_range})
         if "target_tokens" in padded:
             if h.config["engine"]["ulysses_sequence_parallel_size"] > 1:
                 # each rank's logits then cover a slice of the sequence; the hook's targets do not follow it

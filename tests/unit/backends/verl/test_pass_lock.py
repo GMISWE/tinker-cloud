@@ -231,7 +231,7 @@ def test_an_error_before_the_worker_call_leaves_the_model_usable(backend, events
     async def scenario():
         a = _model("a", events)
 
-        def refuse(h, data, loss_fn, infer=False, *, loss_fn_config):
+        def refuse(h, data, loss_fn, infer=False, *, clip_range):
             raise ValueError("weights and target_tokens differ in shape")
 
         with monkeypatch.context() as patched:

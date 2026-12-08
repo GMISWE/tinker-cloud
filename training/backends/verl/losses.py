@@ -19,6 +19,8 @@ import torch.nn.functional as F
 
 _METRIC_KEYS = ("weights", "advantages", "old_log_probs", "ref_log_prob")
 _COLUMN_KEY = "target_logprobs_{}"
+# the batch's non-tensor key that holds a clipped loss's (low, high) thresholds for the pass
+CLIP_RANGE_KEY = "clip_range"
 
 
 def target_logprob_columns(student_logits, data):
@@ -96,7 +98,7 @@ def importance_sampling_loss(config, model_output, data, dp_group=None):
     """RL: -sum(adv * exp(logp - logp_old)) * dp_size (Tinker importance_sampling).
 
     old_log_probs are the client-supplied sampling logprobs; per-token IS ratio,
-    no clipping (clipping is client policy, not server policy).
+    no clipping (ppo_loss clips).
     """
     log_prob, old_log_prob, advantages, mask = _rl_inputs(model_output, data)
     ratio = torch.exp((log_prob - old_log_prob) * mask)
@@ -104,13 +106,32 @@ def importance_sampling_loss(config, model_output, data, dp_group=None):
     return loss, {"ppo_kl": _ppo_kl(log_prob, old_log_prob, mask)}
 
 
+def _clip_range(data):
+    """The pass's (low, high) clip thresholds, which the backend puts in the batch of a clipped loss."""
+    from verl.utils import tensordict_utils as tu
+
+    clip_range = tu.get_non_tensor_data(data=data, key=CLIP_RANGE_KEY, default=None)
+    if clip_range is None:
+        raise KeyError(f"{CLIP_RANGE_KEY}: a clipped loss ran on a batch that carries no clip range")
+    return clip_range
+
+
+def ppo_loss(config, model_output, data, dp_group=None):
+    """RL: -sum(min(r * adv, clip(r, low, high) * adv)) * dp_size, r = exp(logp - logp_old) (Tinker ppo)."""
+    log_prob, old_log_prob, advantages, mask = _rl_inputs(model_output, data)
+    low, high = _clip_range(data)
+    ratio = torch.exp((log_prob - old_log_prob) * mask)
+    objective = torch.minimum(ratio * advantages, ratio.clamp(low, high) * advantages)
+    loss = -(objective * mask).sum() * _dp_size(data)
+    return loss, {"ppo_kl": _ppo_kl(log_prob, old_log_prob, mask)}
+
+
 def cispo_loss(config, model_output, data, dp_group=None):
     """RL: -sum(sg(clip(exp(logp - logp_old), low, high)) * logp * adv) * dp_size (Tinker cispo).
 
-    The ratio carries no gradient; (low, high) are the call's clip thresholds, which
-    the backend puts in the batch as `cispo_clip`."""
+    The ratio carries no gradient."""
     log_prob, old_log_prob, advantages, mask = _rl_inputs(model_output, data)
-    low, high = data["cispo_clip"]
+    low, high = _clip_range(data)
     ratio = torch.exp((log_prob - old_log_prob) * mask).clamp(low, high).detach()
     loss = -(advantages * ratio * log_prob * mask).sum() * _dp_size(data)
     return loss, {"ppo_kl": _ppo_kl(log_prob, old_log_prob, mask)}
@@ -119,7 +140,7 @@ def cispo_loss(config, model_output, data, dp_group=None):
 LOSS_FNS = {
     "cross_entropy": cross_entropy_loss,
     "importance_sampling": importance_sampling_loss,
-    "ppo": importance_sampling_loss,
+    "ppo": ppo_loss,
     "cispo": cispo_loss,
 }
 

@@ -90,7 +90,8 @@ def test_verl_cispo_is_automodels(loss_fn_config):
     assert "cispo" in VerlBackend.SUPPORTED_LOSS_FNS
     engine = {"micro_batch_size_per_gpu": 1, "infer_micro_batch_size_per_gpu": 1, "ulysses_sequence_parallel_size": 1}
     handle = VerlHandle(model_id="m", backend_type="verl", config={"engine": engine}, trainer_config=None)
-    td = VerlBackend()._to_tensordict(handle, cispo_datums(), "cispo", loss_fn_config=loss_fn_config)
+    td = VerlBackend()._to_tensordict(handle, cispo_datums(), "cispo",
+                                      clip_range=clip_thresholds("cispo", loss_fn_config))
     ids = td["input_ids"].values()
 
     def loss(E):
