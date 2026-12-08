@@ -27,6 +27,38 @@ A cell is as strong as the check behind it. Two kinds of check exist today:
 Rows are what a Tinker SDK client can ask for. The `fake` column is what CI proves about the server's own code,
 which every backend shares.
 
+### Tinker SDK versions
+
+The exact `tinker` releases this server was run against. Read on `main` at `ae2918f`, 2026-12-08: the 359 tests of
+`tests/conformance/` on the `fake` backend, Python 3.12.13, each release installed alone under the server's pins
+(`.github/server-requirements.txt`) the way the CI `conformance` job installs it. ✅ means every test passed. To work
+against this server, install one of the releases marked ✅.
+
+| `tinker` | Result |
+| --- | --- |
+| 0.42.0, newest on PyPI at the reading | ✅ 359 passed |
+| 0.41.0 | ✅ 359 passed |
+| 0.40.1 | ✅ 359 passed |
+| 0.40.0 | ✅ 359 passed |
+| 0.39.2 | ✅ 359 passed |
+| 0.39.1 | ✅ 359 passed |
+| 0.39.0 | ✅ 359 passed |
+| 0.38.0, the oldest supported (`tests/conformance/SDK_MIN`) | ✅ 359 passed |
+| 0.37.0 | ⛔ 43 failed, 316 passed; the version test is one of the 43 |
+
+Releases older than 0.37.0 were not run for this reading.
+
+- **What the result covers.** The server's own code on the `fake` backend, which every backend shares. No GPU backend is
+  read against a particular SDK release, so a backend column below does not say which release it was run with.
+- **Protobuf runtime.** From 0.40.0 the SDK ships a `tinker_public.proto` that differs from the server's copy in
+  `training/proto`. A process that imports both fails under the default C protobuf runtime: 0.41.0 on it gives 5
+  collection errors, `duplicate file name tinker_public.proto`. The rows from 0.40.0 up were read with
+  `PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python`, as the CI job does for the newest release. The rows below 0.40.0 used
+  the default runtime.
+- **Keeping it current.** CI reads the oldest supported release and the newest on PyPI on every pull request. Another
+  release gets its row by hand: install it alone under those pins, run `python -m pytest tests/conformance` with
+  `NUM_GPUS=1`, and add the row with the commit and the date of the reading.
+
 ### Training
 
 | API | miles | nemo_rl | verl | automodel | megatron_bridge | fake |
