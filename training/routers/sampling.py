@@ -271,6 +271,12 @@ async def sample(
     """
     request_id = generate_request_id()
 
+    if not request.prompts:
+        raise HTTPException(status_code=400, detail="No prompts given")
+    empty = [i for i, prompt in enumerate(request.prompts) if not prompt]
+    if empty:
+        raise HTTPException(status_code=400, detail=f"No tokens found in prompts {empty}")
+
     model_id, pinned_version, target_base = resolve_sample_target(
         training_clients, request.sampling_session_id, request.model_path, request.base_model, store,
         x_model_id, x_pinned_version, x_base_model,
