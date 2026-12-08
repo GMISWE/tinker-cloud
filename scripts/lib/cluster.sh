@@ -361,6 +361,14 @@ pod_memory_request() {
   if [ "$limit_bytes" -lt "$(numfmt --from=iec-i 128Gi)" ]; then echo "$1"; else echo 128Gi; fi
 }
 
+# Reads pod_state.sh's lines for one pod on stdin and prints how the pod's training/ tree stands against
+# <local tree>: `same`, `stale`, or `unknown` when no tree line arrived (a dropped exec, a pod without the tree).
+tree_verdict() {
+  local tree
+  tree=$(sed -n 's|.*training/ tree \([0-9a-f]\{12\}\) (local: .*|\1|p' | tail -1)
+  if [ -z "$tree" ]; then echo unknown; elif [ "$tree" = "$1" ]; then echo same; else echo stale; fi
+}
+
 # recreate_hint <deploy script> <profile>: print the command that recreates pod $POD as it runs now: its GPUs,
 # image, memory limit, /data PVC and HF cache. Without DATA_PVC_SIZE the new pod mounts an empty emptyDir at /data.
 recreate_hint() {
