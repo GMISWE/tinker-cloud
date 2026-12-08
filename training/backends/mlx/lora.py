@@ -11,7 +11,8 @@ from ..base import BackendError
 
 @dataclass(frozen=True)
 class LoraSpec:
-    """A LoRA the backend can train. Full fine-tuning and the unembedding are not values of this."""
+    """A LoRA the backend can train. Full fine-tuning is not a value of this.
+    train_unembed adapts lm_head, or the tied embed_tokens when the model has no lm_head."""
 
     rank: int
     alpha: float
@@ -19,6 +20,7 @@ class LoraSpec:
     dropout: float
     train_attn: bool
     train_mlp: bool
+    train_unembed: bool
 
 
 def lora_spec(lora_config: Optional[Dict[str, Any]]) -> LoraSpec:
@@ -30,12 +32,9 @@ def lora_spec(lora_config: Optional[Dict[str, Any]]) -> LoraSpec:
             "mlx trains LoRA only; rank 0 is full fine-tuning",
             backend="mlx", operation="create_model",
         )
-    if bool(cfg.get("train_unembed", True)):
-        raise BackendError(
-            "mlx does not train the unembedding; train_unembed=True",
-            backend="mlx", operation="create_model",
-        )
-    alpha = float(cfg.get("alpha", 0))
+    # The wire's LoraConfig leaves alpha null, and its description says that means rank.
+    raw_alpha = cfg.get("alpha")
+    alpha = float(rank if raw_alpha is None else raw_alpha)
     return LoraSpec(
         rank=rank,
         alpha=alpha,
@@ -43,6 +42,7 @@ def lora_spec(lora_config: Optional[Dict[str, Any]]) -> LoraSpec:
         dropout=float(cfg.get("dropout", 0.0)),
         train_attn=bool(cfg.get("train_attn", True)),
         train_mlp=bool(cfg.get("train_mlp", True)),
+        train_unembed=bool(cfg.get("train_unembed", True)),
     )
 
 
@@ -71,7 +71,8 @@ def _keep(key: str, spec: LoraSpec) -> bool:
 
 
 def adapt(model, spec: LoraSpec) -> None:
-    """Replace every selected linear in every block with a LoRA linear, and freeze the base weight."""
+    """Replace every selected linear in every block, and the unembedding when asked, with a LoRA layer.
+    Freeze the base weights."""
     import mlx.nn as nn
     from mlx_lm.tuner.lora import LoRAEmbedding, LoRALinear, LoRASwitchLinear
     from mlx_lm.tuner.utils import linear_to_lora_layers
@@ -86,9 +87,17 @@ def adapt(model, spec: LoraSpec) -> None:
     for layer in body.layers:
         layer.apply_to_modules(collect)
     chosen = {key for key in keys if _keep(key, spec)}
-    if not chosen:
+    head = getattr(model, "lm_head", None)
+    inner = getattr(model, "model", model)
+    tied = head is None and hasattr(inner, "embed_tokens")
+    if spec.train_unembed and not (tied or isinstance(head, (nn.Linear, nn.QuantizedLinear))):
         raise BackendError(
-            "mlx LoRA selected no layers (train_attn and train_mlp are both false, or the block has none)",
+            f"mlx found no unembedding to adapt on {type(model).__name__}; train_unembed=True",
+            backend="mlx", operation="create_model",
+        )
+    if not chosen and not spec.train_unembed:
+        raise BackendError(
+            "mlx LoRA selected no layers (train_attn and train_mlp select none in the blocks, and train_unembed is false)",
             backend="mlx", operation="create_model",
         )
     model.freeze()
@@ -97,6 +106,12 @@ def adapt(model, spec: LoraSpec) -> None:
         len(body.layers),
         {"rank": spec.rank, "scale": spec.scale, "dropout": spec.dropout, "keys": chosen},
     )
+    if spec.train_unembed:
+        lora = {"r": spec.rank, "scale": spec.scale, "dropout": spec.dropout}
+        if tied:
+            inner.embed_tokens = LoRAEmbedding.from_base(inner.embed_tokens, **lora)
+        else:
+            model.lm_head = LoRALinear.from_base(head, **lora)
 
     def thaw(_path, module):
         if isinstance(module, (LoRALinear, LoRAEmbedding, LoRASwitchLinear)):
