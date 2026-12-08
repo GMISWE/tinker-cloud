@@ -46,7 +46,11 @@ def _column(datum: Datum, key: str, op: str) -> List[float]:
     tensor = datum.loss_fn_inputs.get(key)
     if tensor is None:
         raise BackendError(f"loss input {key} is missing", backend="mlx", operation=op)
-    return list(tensor.values)
+    values = tensor.values
+    # A proto body arrives as a numpy array. mx.array rejects its int64 scalars.
+    if hasattr(values, "tolist"):
+        values = values.tolist()
+    return list(values)
 
 
 def _memory(exc: BaseException) -> bool:

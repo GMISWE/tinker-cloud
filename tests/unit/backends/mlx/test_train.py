@@ -8,6 +8,7 @@ pytest.importorskip("mlx")
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+from mlx.utils import tree_flatten
 from mlx_lm.tuner.lora import LoRALinear
 
 from training.backends.base import BackendError
@@ -55,14 +56,14 @@ class _Tiny(nn.Module):
         super().__init__()
         self.embed = nn.Embedding(16, 8)
         self.layers = [_Block(8), _Block(8)]
-        self.out = nn.Linear(8, 16, bias=False)
+        self.lm_head = nn.Linear(8, 16, bias=False)
 
     def __call__(self, token_ids):
         hidden = self.embed(token_ids)
         for layer in self.layers:
             hidden = hidden + layer.self_attn.q_proj(hidden)
             hidden = hidden + layer.mlp.up_proj(hidden)
-        return self.out(hidden)
+        return self.lm_head(hidden)
 
 
 def _open():
@@ -73,11 +74,35 @@ def _open():
     return backend, handle
 
 
-def test_rank_zero_and_the_unembedding_are_refused():
+def test_rank_zero_is_refused_and_the_unembedding_trains_by_default():
     with pytest.raises(BackendError, match="full fine-tuning"):
-        lora_spec({"rank": 0, "train_unembed": False})
-    with pytest.raises(BackendError, match="unembedding"):
-        lora_spec({"rank": 4, "alpha": 4})
+        lora_spec({"rank": 0})
+    spec = lora_spec({"rank": 4, "alpha": None})
+    assert spec.train_unembed is True
+    assert spec.alpha == 4 and spec.scale == 1
+
+
+def test_train_unembed_adapts_lm_head():
+    on = MlxBackend().open_model("on", _Tiny(), lora_spec({"rank": 4, "alpha": 8}), "tiny", 32)
+    off = MlxBackend().open_model("off", _Tiny(), lora_spec({"rank": 4, "alpha": 8, "train_unembed": False}), "tiny", 32)
+    assert isinstance(on.model.lm_head, LoRALinear)
+    assert on.model.lm_head.scale == 8 / 4
+    assert sorted(key for key, _ in tree_flatten(on.model.lm_head.trainable_parameters())) == ["lora_a", "lora_b"]
+    assert type(off.model.lm_head) is nn.Linear
+
+
+def test_a_proto_int64_target_has_a_finite_loss():
+    backend, handle = _open()
+    tokens = [1, 2, 3, 4]
+    data = [Datum(
+        model_input=ModelInput(tokens=tokens),
+        loss_fn_inputs={
+            "target_tokens": TensorData.model_validate({"data": np.array(tokens, dtype=np.int64), "dtype": "int64"}),
+            "weights": TensorData.model_validate({"data": np.ones(4, dtype=np.float32), "dtype": "float32"}),
+        },
+    )]
+    loss = asyncio.run(backend.forward(handle, data, "cross_entropy"))["loss"]
+    assert loss == loss and loss > 0
 
 
 def test_every_block_is_adapted_and_the_scale_is_alpha_over_rank():
