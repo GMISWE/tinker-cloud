@@ -200,7 +200,8 @@ class MlxBackend(TrainingBackend[MlxHandle]):
                 f"prompt ({len(prompt_tokens)}) + max_tokens ({max_tokens}) exceeds context {held.context_length}",
                 backend="mlx",
             )
-        temperature = float(params.get("temperature") if params.get("temperature") is not None else 1.0)
+        raw_temperature = params.get("temperature")
+        temperature = 1.0 if raw_temperature is None else float(raw_temperature)
         if params.get("seed") is not None:
             mx.random.seed(int(params["seed"]))
         stop_ids = set(params.get("stop_token_ids") or [])
@@ -375,6 +376,8 @@ def _write_adapter(handle: MlxHandle, root: Path) -> None:
     from safetensors.numpy import save_file
 
     spec = handle.spec
+    if spec is None:
+        raise BackendError("mlx model has no LoRA spec", backend="mlx", operation="save_checkpoint")
     tensors = {}
     modules = []
     for path, module in handle.model.named_modules():
