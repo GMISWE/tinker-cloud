@@ -4,9 +4,11 @@ No GPU, no Ray. One server per test session; each test creates its own models.
 """
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -36,7 +38,10 @@ class Server:
         self.mode = mode
         self.port = _free_port()
         self.base_url = f"http://127.0.0.1:{self.port}"
-        self.metadata_dir = tmp / "metadata"
+        # macOS refuses an AF_UNIX path longer than 103 bytes. pytest's tmp path is longer than that,
+        # so the sockets (they live under the metadata dir, and under this dir in the split topology) do not.
+        self.run_dir = Path(tempfile.mkdtemp(prefix="tcs", dir="/tmp"))
+        self.metadata_dir = self.run_dir / "m"
         self.checkpoint_base = tmp / "checkpoints"
         self.trace_path = tmp / "trace.jsonl"
         self.log_path = tmp / "server.log"
@@ -70,11 +75,11 @@ class Server:
                 cwd=str(REPO_ROOT), env=env, stdout=self.log, stderr=subprocess.STDOUT,
             )
             return
-        control_sock = tmp / "control.sock"
+        control_sock = self.run_dir / "c.sock"
         self.engine_log = open(self.engine_log_path, "w")
         self.engine = subprocess.Popen(
             [sys.executable, "-m", "training.engine", "--name", "fake", "--backend", "fake",
-             "--socket-dir", str(tmp), "--control-socket", str(control_sock), "--heartbeat-interval", "1"],
+             "--socket-dir", str(self.run_dir), "--control-socket", str(control_sock), "--heartbeat-interval", "1"],
             cwd=str(REPO_ROOT), env=env, stdout=self.engine_log, stderr=subprocess.STDOUT,
         )
         self.proc = subprocess.Popen(
@@ -112,6 +117,7 @@ class Server:
         self.log.close()
         if self.engine_log is not None:
             self.engine_log.close()
+        shutil.rmtree(self.run_dir, ignore_errors=True)
 
     def trace(self):
         if not self.trace_path.exists():

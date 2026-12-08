@@ -22,6 +22,52 @@ from training.gateway import __main__ as gateway_main
 from .test_workers import KEY, REPO, _env, _free_port, _fresh, _wait
 
 
+def test_a_worker_dies_when_its_parent_dies(tmp_path):
+    """A SIGKILLed supervisor must not leave a worker serving. Linux asks the kernel (prctl). macOS watches
+    the parent with NOTE_EXIT, because it has no PR_SET_PDEATHSIG."""
+    child = tmp_path / "child.py"
+    child.write_text(
+        "import sys, time\n"
+        "from training.gateway.serve import _die_with_parent\n"
+        "_die_with_parent(int(sys.argv[1]))\n"
+        "print('armed', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    parent = tmp_path / "parent.py"
+    parent.write_text(
+        "import os, subprocess, sys\n"
+        "env = os.environ.copy()\n"
+        "env['PYTHONPATH'] = sys.argv[2]\n"
+        "child = subprocess.Popen([sys.executable, sys.argv[1], str(os.getpid())], env=env, stdout=subprocess.PIPE, text=True)\n"
+        "line = child.stdout.readline()\n"
+        "assert line.strip() == 'armed', line\n"
+        "print(child.pid, flush=True)\n"
+        "os._exit(0)\n"
+    )
+    proc = subprocess.Popen([sys.executable, str(parent), str(child), str(REPO)], stdout=subprocess.PIPE, text=True)
+    pid = None
+    try:
+        line = proc.stdout.readline()
+        pid = int(line.strip())
+        assert proc.wait(timeout=10) == 0
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        raise AssertionError(f"worker {pid} still alive after its parent died")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        if pid is not None:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
 def _workers(pid: int) -> list:
     """The parent's spawned children (multiprocessing's spawn_main in their command line)."""
     children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()

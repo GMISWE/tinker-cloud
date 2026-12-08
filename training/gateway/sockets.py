@@ -56,6 +56,9 @@ def bind_unix_socket(path: str, backlog: int = 4096) -> socket.socket:
         sock.close()
         if exc.errno == errno.EADDRINUSE:
             raise SocketBusy(f"another process bound {path}") from exc
+        if exc.errno == errno.ENAMETOOLONG or "path too long" in str(exc):
+            # macOS sun_path holds 103 bytes. Linux holds 107. A pytest tmp path exceeds the Mac limit.
+            raise OSError(exc.errno, f"unix socket path is {len(os.fsencode(path))} bytes and this host refuses it: {path}") from exc
         raise
     finally:
         os.umask(umask)

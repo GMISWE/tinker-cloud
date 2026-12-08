@@ -9,10 +9,12 @@ engine holds that no row names is queued for deletion too, unless it is older th
 birth (the first open of the file by a release that records it).
 """
 import contextlib
+import ctypes
 import json
 import logging
 import os
 import sqlite3
+import sys
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -44,13 +46,59 @@ def _worker() -> str:
     if _process[0] != os.getpid():   # first call in this process
         stat = _stat(os.getpid())
         if stat is None:
+            if sys.platform == "darwin":
+                raise RuntimeError("proc_pidinfo returned nothing for this process; worker identity reads the host's process table")
             raise RuntimeError("/proc/self/stat is unreadable; worker identity reads the host's /proc")
         _process = (os.getpid(), stat[1])
     return f"{_process[0]}:{_process[1]}"
 
 
+# proc_bsdinfo through pbi_start_tvusec. A returned size other than this is a layout change.
+class _ProcBsdInfo(ctypes.Structure):
+    _fields_ = [
+        ("pbi_flags", ctypes.c_uint32),
+        ("pbi_status", ctypes.c_uint32),
+        ("pbi_xstatus", ctypes.c_uint32),
+        ("pbi_pid", ctypes.c_uint32),
+        ("pbi_ppid", ctypes.c_uint32),
+        ("pbi_uid", ctypes.c_uint32),
+        ("pbi_gid", ctypes.c_uint32),
+        ("pbi_ruid", ctypes.c_uint32),
+        ("pbi_rgid", ctypes.c_uint32),
+        ("pbi_svuid", ctypes.c_uint32),
+        ("pbi_svgid", ctypes.c_uint32),
+        ("rfu_1", ctypes.c_uint32),
+        ("pbi_comm", ctypes.c_char * 16),          # MAXCOMLEN
+        ("pbi_name", ctypes.c_char * 32),
+        ("pbi_nfiles", ctypes.c_uint32),
+        ("pbi_pgid", ctypes.c_uint32),
+        ("pbi_pjobc", ctypes.c_uint32),
+        ("e_tdev", ctypes.c_uint32),
+        ("e_tpgid", ctypes.c_uint32),
+        ("pbi_nice", ctypes.c_int32),
+        ("pbi_start_tvsec", ctypes.c_uint64),
+        ("pbi_start_tvusec", ctypes.c_uint64),
+    ]
+
+
+_libproc = None
+
+
+def _darwin_lib():
+    global _libproc
+    if _libproc is None:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+        lib.proc_pidinfo.restype = ctypes.c_int
+        _libproc = lib
+    return _libproc
+
+
 def _stat(pid: int) -> Optional[Tuple[str, str]]:
-    """(state, start time) of `pid` from /proc, or None when no process this one can see holds it."""
+    """(state, start time) of `pid`, or None when no process this one can see holds it.
+    Linux reads /proc. macOS reads proc_pidinfo. State is one letter, Z for a zombie."""
+    if sys.platform == "darwin":
+        return _stat_darwin(pid)
     try:
         with open(f"/proc/{pid}/stat") as f:
             stat = f.read()
@@ -58,6 +106,17 @@ def _stat(pid: int) -> Optional[Tuple[str, str]]:
         return None
     fields = stat[stat.rindex(")") + 2:].split()   # after the parenthesised command name: field 3 on
     return fields[0], fields[19]                   # state (field 3), start time in clock ticks (field 22)
+
+
+def _stat_darwin(pid: int) -> Optional[Tuple[str, str]]:
+    info = _ProcBsdInfo()
+    n = _darwin_lib().proc_pidinfo(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info))  # PROC_PIDTBSDINFO
+    if n == 0:   # ESRCH: gone, or a zombie this call does not return
+        return None
+    if n != ctypes.sizeof(info) or info.pbi_pid != pid:
+        raise RuntimeError(f"proc_pidinfo({pid}) returned {n} bytes for pid {info.pbi_pid}")
+    state = "Z" if info.pbi_status == 5 else "S"   # SZOMB
+    return state, f"{info.pbi_start_tvsec}.{info.pbi_start_tvusec}"
 
 
 def _worker_alive(worker: str) -> bool:

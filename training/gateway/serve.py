@@ -11,10 +11,12 @@ import ctypes
 import multiprocessing
 from multiprocessing.process import BaseProcess
 import os
+import select
 import signal
 import socket
 import sqlite3
 import sys
+import threading
 import time
 from multiprocessing.connection import Connection, wait
 from typing import Callable, Dict, Optional, Sequence, Tuple
@@ -94,11 +96,35 @@ async def serve(config: TrainingConfig, sdk: socket.socket, control: socket.sock
 
 def _die_with_parent(parent: int) -> None:
     """SIGTERM this worker when the supervisor dies, so a SIGKILLed supervisor leaves no worker serving."""
+    if sys.platform == "darwin":
+        _die_with_parent_darwin(parent)
+        return
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(_PR_SET_PDEATHSIG, signal.SIGTERM) != 0:
         raise OSError(ctypes.get_errno(), "prctl(PR_SET_PDEATHSIG)")
     if os.getppid() != parent:   # it died before the prctl
         sys.exit(1)
+
+
+def _die_with_parent_darwin(parent: int) -> None:
+    """macOS has no PR_SET_PDEATHSIG. NOTE_EXIT fires when `parent` exits, SIGKILL included."""
+    kq = select.kqueue()
+    event = select.kevent(parent, filter=select.KQ_FILTER_PROC,
+                          flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE, fflags=select.KQ_NOTE_EXIT)
+    try:
+        kq.control([event], 0)
+    except OSError:
+        if os.getppid() != parent:
+            sys.exit(1)
+        raise
+    if os.getppid() != parent:   # it died before the kevent was registered
+        sys.exit(1)
+
+    def watch() -> None:
+        kq.control(None, 1)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    threading.Thread(target=watch, name="parent-death", daemon=True).start()
 
 
 def run_worker(config: TrainingConfig, sdk: socket.socket, control: socket.socket, serving, parent: int,

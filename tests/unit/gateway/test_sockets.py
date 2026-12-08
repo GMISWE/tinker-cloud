@@ -29,3 +29,10 @@ def test_a_failed_bind_restores_the_umask_and_names_a_busy_path(tmp_path, monkey
         assert os.umask(0o022) == 0o022
     finally:
         os.umask(caller_umask)
+
+
+def test_a_path_the_host_refuses_as_too_long_names_its_length():
+    path = "/tmp/" + ("n" * 200)
+    with pytest.raises(OSError, match=f"{len(path)} bytes") as raised:
+        bind_unix_socket(path)
+    assert path in str(raised.value)

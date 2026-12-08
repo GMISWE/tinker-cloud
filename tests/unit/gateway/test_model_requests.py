@@ -7,7 +7,8 @@ import sys
 import time
 from pathlib import Path
 
-from training.gateway.sessions import SessionStore
+from training.gateway.sessions import SessionStore, _stat, _worker_alive
+from training.gateway.sessions import _worker as process_worker
 
 REPO = Path(__file__).resolve().parents[3]
 MODEL = "s:train:0"
@@ -40,6 +41,21 @@ def _send(proc: subprocess.Popen, line: str) -> None:
     assert proc.stdin is not None
     proc.stdin.write(line + "\n")
     proc.stdin.flush()
+
+
+def test_this_process_is_a_live_worker_and_a_reaped_one_is_not():
+    worker = process_worker()
+    pid, _started = worker.split(":", 1)
+    assert int(pid) == os.getpid()
+    assert _worker_alive(worker)
+    assert not _worker_alive(f"{pid}:0")
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        assert _stat(proc.pid) is not None
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+    assert _stat(proc.pid) is None
 
 
 def test_a_request_of_a_dead_worker_does_not_keep_a_refused_model(tmp_path):
