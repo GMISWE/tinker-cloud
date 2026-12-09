@@ -21,11 +21,13 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+from dataclasses import replace
 from typing import Any
 
 import yaml
 
 from lift import ir
+from lift.dataset import with_conversations
 from lift.frontends.base import KnobClass, LedgerEntry, LiftResult
 
 
@@ -151,6 +153,7 @@ class _Knobs:
         self.ledger: list[LedgerEntry] = []
         self.profile: dict[str, Any] = {}
         self.assets: dict[str, str] = {}
+        self._dataset_entries: dict[str, int] = {}  # dataset key -> its index in the ledger
 
     def loc(self, key: str) -> ir.Loc:
         return ir.Loc(self.source, key)
@@ -181,6 +184,34 @@ class _Knobs:
 
     def unknown(self, key: str, value, note: str):
         self.ledger.append(LedgerEntry(key, KnobClass.UNKNOWN, value, note))
+
+    def unknown_subtree(self, key: str, note: str) -> None:
+        """One unknown entry for the mapping or the list at `key`; the keys
+        beneath it get none of their own."""
+        beneath = sorted(unread for unread in self.unread if unread == key or unread.startswith(key + "."))
+        self.unread.difference_update(beneath)
+        self.unknown(key, self.flat[key] if key in self.flat else {name: self.flat[name] for name in beneath}, note)
+
+    _DATASET_KEY_RANK = {KnobClass.EXECUTION: 0, KnobClass.PROGRAM: 1, KnobClass.UNKNOWN: 2}
+
+    def dataset_key(self, key: str, klass: KnobClass, value, note: str = ""):
+        """Records a key of a dataset mapping, marked read, and returns `value`.
+        Each dataset that lacks a key reads it from data.default, so one key
+        is asked for by several readers: it gets one entry, of the highest
+        class a reader gave it (unknown over program over execution). A
+        data.default key stays in the profile whatever its class: the native
+        emitter writes it back and decides each dataset's keys beside it."""
+        self.unread.discard(key)
+        entry = LedgerEntry(key, klass, value, note)
+        index = self._dataset_entries.get(key)
+        if index is None:
+            self._dataset_entries[key] = len(self.ledger)
+            self.ledger.append(entry)
+        elif self._DATASET_KEY_RANK[klass] > self._DATASET_KEY_RANK[self.ledger[index].klass]:
+            self.ledger[index] = entry
+        if key in self.flat and (klass is KnobClass.EXECUTION or key.startswith("data.default.")):
+            self.profile[key] = self.flat[key]
+        return value
 
     def take_execution_subtree(self, prefix: str, note: str = "exec"):
         """Every unread key under `prefix`, as an execution knob."""
@@ -259,29 +290,7 @@ def _adapter(knobs: _Knobs, megatron_on: bool) -> ir.Lora | None:
     return _dtensor_adapter(knobs)
 
 
-# --- stream --------------------------------------------------------------------
-
-
-def _train_dataset_key(knobs: _Knobs, name: str) -> str | None:
-    """The config key that decides `name` for the training dataset; None when
-    the config does not set it.
-
-    NeMo RL gives data.train each key it lacks from data.default before it
-    builds the dataset (update_single_dataset_config, nemo_rl/data/datasets/
-    utils.py, called per dataset in examples/run_sft.py). The validation
-    datasets take the same defaults, so a default stays in the profile, where
-    the native emitter finds it, whether or not data.train sets the key.
-    """
-    train_key, default_key = f"data.train.{name}", f"data.default.{name}"
-    if train_key in knobs.flat:
-        if default_key in knobs.flat:
-            knobs.execution(default_key, knobs.take(default_key), "data.train sets it for training")
-        return train_key
-    if default_key in knobs.flat:
-        knobs.profile[default_key] = knobs.flat[default_key]
-        return default_key
-    return None
-
+# --- datasets ------------------------------------------------------------------
 
 # What the front-end knows of NeMo RL's dataset classes; the native emitter reads the same names.
 # A data_path with one of these suffixes is read as one local file (FILEEXT2TYPE,
@@ -294,109 +303,225 @@ OPENMATHINSTRUCT2_HUB_PATH = "nvidia/OpenMathInstruct-2"  # response_datasets/op
 OPENMATHINSTRUCT2_INPUT_FIELD = "problem"
 OPENMATHINSTRUCT2_SPLITS = ("train", "train_1M", "train_2M", "train_5M")
 DEFAULT_HOLDOUT_SEED = 42  # the seed default of both classes that hold rows out
+# OpenAIFormatDataset reads its data_path with the json loader whatever the suffix
+# (response_datasets/oai_format_dataset.py:143); the term holds such a file only under these two
+OPENAI_FORMAT_FILE_SUFFIXES = (".json", ".jsonl")
+OPENAI_FORMAT_TOOL_KEY = "tools"  # the class's default tool_key; a null is no tools column
+# The processor whose rules Render and Truncate hold: the loss on the assistant turns, an
+# over-length sample stubbed and out of the loss (nemo_rl/data/processors.py:140-187)
+SFT_PROCESSOR = "sft_processor"
+# The profile key the native emitter divides a cap on the evaluation rows by
+VAL_BATCH_SIZE_KEY = "sft.val_global_batch_size"
+# Every key some dataset class of the table reads. Each class takes the others in **kwargs and drops them.
+_CLASS_KEYS = (
+    "data_path",
+    "subset",
+    "split",
+    "input_key",
+    "output_key",
+    "split_validation_size",
+    "seed",
+    "chat_key",
+    "system_key",
+    "system_prompt",
+    "tool_key",
+    "use_preserving_dataset",
+)
 
 
 def is_data_file(data_path: str) -> bool:
     return os.path.splitext(data_path)[-1] in DATA_FILE_SUFFIXES
 
 
-def _class_key(knobs: _Knobs, name: str, default, note: str, kind: type | tuple[type, ...] = object):
-    """The value of a dataset key the class reads: the config's, recorded as a
-    program knob, or the class's `default` when the config lacks the key. NeMo
-    RL fills a default only for an absent key (update_single_dataset_config)
-    and hands an explicit null to the class, so a null is refused here, as is
-    a value that is not of `kind`."""
-    key = _train_dataset_key(knobs, name)
-    if key is None:
-        return default
-    value = knobs.take(key)
-    if value is None:
-        raise LiftError(f"{knobs.source}: {key} is null; NeMo RL passes the null to the dataset class")
-    if isinstance(value, bool) or not isinstance(value, kind):
-        raise LiftError(f"{knobs.source}: {key} is {value!r}, of type {type(value).__name__}")
-    return knobs.program(key, value, note)
+class _DatasetKeys:
+    """One dataset mapping, data.train or data.validation, as its class
+    receives it: NeMo RL gives the mapping each key it lacks from data.default
+    before it builds the dataset (update_single_dataset_config,
+    nemo_rl/data/datasets/utils.py, called per dataset in examples/run_sft.py)."""
+
+    def __init__(self, knobs: _Knobs, prefix: str):
+        self.knobs = knobs
+        self.prefix = prefix
+        self.asked: set[str] = set()  # the names some reader asked for
+
+    @property
+    def loc(self) -> ir.Loc:
+        return self.knobs.loc(self.prefix)
+
+    def own(self, name: str) -> str:
+        return f"{self.prefix}.{name}"
+
+    def key(self, name: str) -> str | None:
+        """The config key that decides `name` for this dataset; None when the
+        config does not set it."""
+        self.asked.add(name)
+        own, default = self.own(name), f"data.default.{name}"
+        flat = self.knobs.flat
+        if own in flat:
+            if default in flat:
+                self.knobs.dataset_key(default, KnobClass.EXECUTION, flat[default], "inert where a dataset sets the key")
+            return own
+        return default if default in flat else None
+
+    def program(self, key: str, value, note: str = ""):
+        return self.knobs.dataset_key(key, KnobClass.PROGRAM, value, note)
+
+    def unknown(self, key: str, value, note: str) -> None:
+        self.knobs.dataset_key(key, KnobClass.UNKNOWN, value, note)
+
+    def value(self, name: str, default, note: str, kind: type | tuple[type, ...] = object):
+        """The value of a key the class reads: the config's, recorded as a
+        program knob, or the class's `default` when the config lacks the key.
+        NeMo RL fills a default only for an absent key and hands an explicit
+        null to the class, so a null is refused here, as is a value that is
+        not of `kind`."""
+        key = self.key(name)
+        if key is None:
+            return default
+        value = self.knobs.flat[key]
+        if value is None:
+            raise LiftError(f"{self.knobs.source}: {key} is null; NeMo RL passes the null to the dataset class")
+        if isinstance(value, bool) or not isinstance(value, kind):
+            raise LiftError(f"{self.knobs.source}: {key} is {value!r}, of type {type(value).__name__}")
+        return self.program(key, value, note)
+
+    def nullable(self, name: str) -> tuple[str | None, str | None]:
+        """The deciding key of a key whose null the class takes as unset, and
+        its value: a string or None."""
+        key = self.key(name)
+        if key is None:
+            return None, None
+        value = self.knobs.flat[key]
+        if value is not None and not isinstance(value, str):
+            raise LiftError(f"{self.knobs.source}: {key} is {value!r}, of type {type(value).__name__}")
+        return key, value
+
+    def inert(self, names: tuple[str, ...], reader: str) -> None:
+        """Keys the class accepts and does not read."""
+        for name in names:
+            key = self.key(name)
+            if key:
+                self.knobs.dataset_key(
+                    key, KnobClass.EXECUTION, self.knobs.flat[key], f"inert ({reader} does not read it)"
+                )
 
 
-def _inert_keys(knobs: _Knobs, names: tuple[str, ...], reader: str) -> None:
-    """Dataset keys the class accepts and does not read."""
-    for name in names:
-        key = _train_dataset_key(knobs, name)
-        if key:
-            knobs.execution(key, knobs.take(key), f"inert ({reader} does not read it)")
-
-
-def _split(knobs: _Knobs, default: str, null_is_default: bool) -> tuple[str, str]:
+def _split(keys: _DatasetKeys, default: str, null_is_default: bool) -> tuple[str, str]:
     """The key that decides the split and the split, recorded once as a program
     knob, whether or not the config sets it."""
-    key = _train_dataset_key(knobs, "split") or "data.train.split"
-    value = knobs.take(key)
+    flat = keys.knobs.flat
+    key = keys.key("split") or keys.own("split")
+    value = flat[key] if key in flat else None
     if null_is_default:
         # load_dataset_from_path tests the split for truth: "" is no split either
         value = value or default
     elif value is None:
-        if key in knobs.flat:
-            raise LiftError(f"{knobs.source}: {key} is null; the dataset class indexes the splits with it")
+        if key in flat:
+            raise LiftError(f"{keys.knobs.source}: {key} is null; the dataset class indexes the splits with it")
         value = default
-    return key, knobs.program(key, value)
+    return key, keys.program(key, value)
 
 
-def _less_held_out(knobs: _Knobs, source: ir.HubSource | ir.FileSource, default_size: float) -> ir.StreamExpr:
+def _less_held_out(
+    keys: _DatasetKeys, source: ir.HubSource | ir.FileSource, default_size: float
+) -> ir.DatasetExpr:
     """`source` less the rows the class holds out for validation
     (RawDataset.split_train_validation: train_test_split(test_size, seed), only
     when the size is above 0; a size of 1 or more is a row count)."""
-    size = _class_key(knobs, "split_validation_size", default_size, "rows held out of training", kind=(int, float))
+    size = keys.value("split_validation_size", default_size, "rows held out of the dataset", kind=(int, float))
     if not size > 0:  # as upstream tests it: a NaN is no split either
-        _inert_keys(knobs, ("seed",), "no rows are held out, so the class")
+        keys.inert(("seed",), "no rows are held out, so the class")
         return source
-    seed = _class_key(knobs, "seed", DEFAULT_HOLDOUT_SEED, "seed of the held-out split", kind=int)
+    seed = keys.value("seed", DEFAULT_HOLDOUT_SEED, "seed of the held-out split", kind=int)
     return ir.Holdout(int(size) if size >= 1 else float(size), seed, ir.HoldoutPart.TRAIN, source)
 
 
-def _squad(knobs: _Knobs) -> ir.Conversations:
-    _, split = _split(knobs, "train", null_is_default=False)
-    _inert_keys(knobs, ("data_path", "subset", "input_key", "output_key", "split_validation_size", "seed"), "squad")
-    source = ir.HubSource(SQUAD_HUB_PATH, None, split, loc=knobs.loc("data.train"))
+def _squad(keys: _DatasetKeys) -> ir.DatasetExpr:
+    _, split = _split(keys, "train", null_is_default=False)
+    source = ir.HubSource(SQUAD_HUB_PATH, None, split, loc=keys.loc)
     return ir.Conversations(ir.NamedMapping(SQUAD_MAPPING), source)
 
 
-def _openmathinstruct2(knobs: _Knobs) -> ir.Conversations:
-    split_key, split = _split(knobs, "train_1M", null_is_default=False)
+def _openmathinstruct2(keys: _DatasetKeys) -> ir.DatasetExpr:
+    split_key, split = _split(keys, "train_1M", null_is_default=False)
     if split not in OPENMATHINSTRUCT2_SPLITS:
         raise LiftError(
-            f"{knobs.source}: {split_key} is {split!r}; OpenMathInstruct-2 has {', '.join(OPENMATHINSTRUCT2_SPLITS)}"
+            f"{keys.knobs.source}: {split_key} is {split!r}; "
+            f"OpenMathInstruct-2 has {', '.join(OPENMATHINSTRUCT2_SPLITS)}"
         )
-    output_field = _class_key(knobs, "output_key", "expected_answer", "the assistant turn's field", kind=str)
-    _inert_keys(knobs, ("data_path", "subset", "input_key"), "OpenMathInstruct-2")
-    source = ir.HubSource(OPENMATHINSTRUCT2_HUB_PATH, None, split, loc=knobs.loc("data.train"))
+    output_field = keys.value("output_key", "expected_answer", "the assistant turn's field", kind=str)
+    source = ir.HubSource(OPENMATHINSTRUCT2_HUB_PATH, None, split, loc=keys.loc)
     mapping = ir.PromptResponse(OPENMATHINSTRUCT2_INPUT_FIELD, output_field, messages_column_wins=False)
-    return ir.Conversations(mapping, _less_held_out(knobs, source, default_size=0.05))
+    return ir.Conversations(mapping, _less_held_out(keys, source, default_size=0.05))
 
 
-def _response_dataset(knobs: _Knobs) -> ir.Conversations:
-    data_path = _class_key(knobs, "data_path", None, "the file or Hugging Face dataset the class reads", kind=str)
+def _response_dataset(keys: _DatasetKeys) -> ir.DatasetExpr:
+    source_name = keys.knobs.source
+    data_path = keys.value("data_path", None, "the file or Hugging Face dataset the class reads", kind=str)
     if data_path is None:
-        raise LiftError(f"{knobs.source}: dataset_name ResponseDataset needs data.train.data_path")
-    subset_key = _train_dataset_key(knobs, "subset")
-    subset = knobs.program(subset_key, knobs.take(subset_key), "Hugging Face config name") if subset_key else None
-    split_key, split = _split(knobs, "train", null_is_default=True)
+        raise LiftError(f"{source_name}: dataset_name ResponseDataset needs {keys.own('data_path')}")
+    subset_key = keys.key("subset")
+    subset = keys.program(subset_key, keys.knobs.flat[subset_key], "Hugging Face config name") if subset_key else None
+    split_key, split = _split(keys, "train", null_is_default=True)
     source: ir.HubSource | ir.FileSource
     if is_data_file(data_path):
         if subset is not None:  # load_dataset_from_path asserts it, "" included
-            raise LiftError(f"{knobs.source}: {subset_key} is set for the data file {data_path}; NeMo RL refuses it")
+            raise LiftError(f"{source_name}: {subset_key} is set for the data file {data_path}; NeMo RL refuses it")
         if split != "train":
             raise LiftError(
-                f"{knobs.source}: {split_key} is {split!r} for the data file {data_path}; a file has only train"
+                f"{source_name}: {split_key} is {split!r} for the data file {data_path}; a file has only train"
             )
-        source = ir.FileSource(data_path, loc=knobs.loc("data.train"))
+        source = ir.FileSource(data_path, loc=keys.loc)
     else:
         # for a Hugging Face path the loader tests the subset for truth: "" is no config name
-        source = ir.HubSource(data_path, subset or None, split, loc=knobs.loc("data.train"))
+        source = ir.HubSource(data_path, subset or None, split, loc=keys.loc)
     mapping = ir.PromptResponse(
-        _class_key(knobs, "input_key", "input", "the user turn's field", kind=str),
-        _class_key(knobs, "output_key", "output", "the assistant turn's field", kind=str),
+        keys.value("input_key", "input", "the user turn's field", kind=str),
+        keys.value("output_key", "output", "the assistant turn's field", kind=str),
         messages_column_wins=True,  # ResponseDataset.__init__ maps only rows without a messages column
     )
-    return ir.Conversations(mapping, _less_held_out(knobs, source, default_size=0))
+    return ir.Conversations(mapping, _less_held_out(keys, source, default_size=0))
+
+
+def _openai_format(keys: _DatasetKeys) -> ir.DatasetExpr:
+    """OpenAIFormatDataset (response_datasets/oai_format_dataset.py:122-200):
+    the conversation is row[chat_key], and a row that has tool_key carries its
+    tools to the chat template. The class holds no rows out. With system_key
+    or system_prompt it puts a system message before each conversation, which
+    the term has no node for: a hole."""
+    knobs = keys.knobs
+    data_path = keys.value("data_path", None, "the JSON file the class reads", kind=str)
+    if data_path is None:
+        raise LiftError(f"{knobs.source}: dataset_name openai_format needs {keys.own('data_path')}")
+    column = keys.value("chat_key", "messages", "the column that holds the conversation", kind=str)
+    tools_key, tools_column = keys.nullable("tool_key")
+    if tools_key is None:
+        tools_column = OPENAI_FORMAT_TOOL_KEY
+    else:
+        # format_data tests the key for truth: "" is no tools column either
+        tools_column = keys.program(tools_key, tools_column or None, "the column that holds the tool definitions")
+    # The flag picks one of two loaders (oai_format_dataset.py:141-180). Measured with datasets
+    # 4.8.5 on three files, with and without tools: both give the file's rows and the same token ids.
+    flag_key = keys.key("use_preserving_dataset") or keys.own("use_preserving_dataset")
+    flag = knobs.flat[flag_key] if flag_key in knobs.flat else False
+    knobs.dataset_key(flag_key, KnobClass.EXECUTION, flag, "which loader reads the file; the rows are the same")
+    hole: ir.Hole | None = None
+    for name in ("system_prompt", "system_key"):
+        key, value = keys.nullable(name)
+        if name == "system_prompt":
+            value = value or None  # format_data tests it for truth; it tests system_key against None
+        if value is not None:
+            keys.unknown(key, value, "a system message put before each conversation")
+            hole = ir.Hole(ir.HoleKind.UNKNOWN, ty="conversations with a system message", loc=knobs.loc(key))
+        elif key:
+            keys.program(key, None, "unset")
+    if hole is not None:
+        return hole
+    if not data_path.endswith(OPENAI_FORMAT_FILE_SUFFIXES):
+        key = keys.key("data_path")
+        keys.unknown(key, data_path, "read as JSON whatever its suffix says")
+        return ir.Hole(ir.HoleKind.UNKNOWN, ty=f"rows of {data_path} read as JSON", loc=knobs.loc(key))
+    return ir.Conversations(ir.MessagesColumn(column, tools_column), ir.FileSource(data_path, loc=keys.loc))
 
 
 # dataset_name -> the conversations its class yields. NeMo RL's registry (DATASET_REGISTRY,
@@ -405,32 +530,53 @@ _DATASET_CLASSES = {
     "squad": _squad,
     "OpenMathInstruct-2": _openmathinstruct2,
     "ResponseDataset": _response_dataset,
+    "openai_format": _openai_format,
 }
 
 
-def _training_dataset(knobs: _Knobs) -> ir.StreamExpr:
+def _processor(keys: _DatasetKeys) -> None:
+    """Checks that the dataset's processor is the one the term's Render and
+    Truncate describe. NeMo RL reads the name per dataset: the mapping's
+    processor key, filled from data.default, else the registry name `default`
+    (RawDataset.set_processor, nemo_rl/data/datasets/raw_dataset.py:51-60),
+    which is math_hf_data_processor (nemo_rl/data/processors.py:794). Any
+    other processor than sft_processor is an unknown knob."""
+    key = keys.key("processor")
+    if key is None:
+        keys.unknown(keys.own("processor"), "default", "absent: NeMo RL runs its `default` processor")
+        return
+    name = keys.knobs.flat[key]
+    if name == SFT_PROCESSOR:
+        keys.program(key, name)
+    else:
+        keys.unknown(key, name, "processor not in the front-end's table")
+
+
+def _dataset_conversations(keys: _DatasetKeys) -> ir.DatasetExpr:
+    """The conversations of one dataset mapping, or a hole for a class the
+    table above does not hold."""
+    _processor(keys)
+    name_key = keys.key("dataset_name")
+    dataset_name = keys.knobs.flat[name_key] if name_key else None
+    if dataset_name is None:
+        raise LiftError(
+            f"{keys.knobs.source}: no dataset name in {keys.own('dataset_name')} or data.default.dataset_name"
+        )
+    if dataset_name not in _DATASET_CLASSES:
+        keys.unknown(name_key, dataset_name, "dataset class not in the front-end's table")
+        return ir.Hole(ir.HoleKind.UNKNOWN, ty=f"conversations of {dataset_name}", loc=keys.knobs.loc(name_key))
+    keys.program(name_key, dataset_name)
+    conversations = _DATASET_CLASSES[dataset_name](keys)
+    keys.inert(tuple(name for name in _CLASS_KEYS if name not in keys.asked), dataset_name)
+    return conversations
+
+
+def _train_conversations(knobs: _Knobs) -> ir.DatasetExpr:
     if isinstance(knobs.flat.get("data.train"), list):
         # NeMo RL concatenates the list's datasets (merge_datasets); the term has no node for that
-        knobs.unknown("data.train", knobs.take("data.train"), "several datasets, concatenated")
+        knobs.unknown_subtree("data.train", "several datasets, concatenated")
         return ir.Hole(ir.HoleKind.UNKNOWN, ty="conversations of several datasets", loc=knobs.loc("data.train"))
-    name_key = _train_dataset_key(knobs, "dataset_name")
-    dataset_name = knobs.take(name_key) if name_key else None
-    if dataset_name is None:
-        raise LiftError(f"{knobs.source}: no dataset name in data.train.dataset_name or data.default.dataset_name")
-    if dataset_name not in _DATASET_CLASSES:
-        knobs.unknown(name_key, dataset_name, "dataset class not in the front-end's table")
-        return ir.Hole(ir.HoleKind.UNKNOWN, ty=f"conversations of {dataset_name}", loc=knobs.loc(name_key))
-    knobs.program(name_key, dataset_name)
-    return _DATASET_CLASSES[dataset_name](knobs)
-
-
-def _conversations(knobs: _Knobs) -> ir.StreamExpr:
-    """The training conversations, or a hole for a dataset the table above does not hold."""
-    conversations = _training_dataset(knobs)
-    if "data.validation" in knobs.unread and knobs.flat["data.validation"] is None:
-        knobs.take("data.validation")
-        knobs.program("data.validation", None, "val derived from train split")
-    return conversations
+    return _dataset_conversations(_DatasetKeys(knobs, "data.train"))
 
 
 def _renderer(knobs: _Knobs) -> str:
@@ -478,12 +624,7 @@ def _tokenize_and_truncate(knobs: _Knobs, model: str, rendered: ir.Render) -> ir
     return ir.Truncate(int(max_length), tokenized, policy=ir.OverlengthPolicy.MASK_OUT)
 
 
-def _processor(knobs: _Knobs) -> None:
-    processor = knobs.take("data.default.processor", default="sft_processor")
-    if processor not in (None, "sft_processor"):
-        knobs.unknown("data.default.processor", processor, "unknown processor")
-    else:
-        knobs.program("data.default.processor", processor)
+def _prompt_files(knobs: _Knobs) -> None:
     for key in ("data.default.prompt_file", "data.default.system_prompt_file"):
         value = knobs.take(key)
         if value:
@@ -492,8 +633,7 @@ def _processor(knobs: _Knobs) -> None:
             knobs.program(key, None)
 
 
-def _stream(knobs: _Knobs, model: str) -> ir.BatchStream:
-    conversations = _conversations(knobs)
+def _train_dataset(knobs: _Knobs, model: str, conversations: ir.DatasetExpr) -> ir.Batches:
     # roles_to_train_on defaults to ["assistant"] (llm_message_utils.py:150)
     rendered = ir.Render(_renderer(knobs), conversations, train_on="assistant")
     truncated = _tokenize_and_truncate(knobs, model, rendered)
@@ -505,8 +645,126 @@ def _stream(knobs: _Knobs, model: str) -> ir.BatchStream:
     seed = knobs.take("sft.seed", default=42)
     knobs.program("sft.seed", seed)
     knobs.execution("data.num_workers", knobs.take("data.num_workers"), "loader parallelism")
-    _processor(knobs)
-    return ir.BatchStream(int(batch_size), int(epochs), int(seed) if shuffle else None, truncated)
+    _prompt_files(knobs)
+    return ir.Batches(int(batch_size), int(epochs), int(seed) if shuffle else None, truncated)
+
+
+# --- evaluation ----------------------------------------------------------------
+
+
+def _sft_value(knobs: _Knobs, key: str, default):
+    """The sft key's value, marked read: the config's, which must be of the
+    type of `default`, or `default`, SFTConfig's own (nemo_rl/algorithms/
+    sft.py:65-77), when the config lacks the key."""
+    if key not in knobs.flat:
+        return default
+    value = knobs.take(key)
+    if type(value) is not type(default):
+        raise LiftError(f"{knobs.source}: {key} is {value!r}, not of type {type(default).__name__}")
+    return value
+
+
+def _validation_count(knobs: _Knobs) -> int:
+    """The number of data.validation datasets (examples/run_sft.py:120-126):
+    none for a null or an absent key, one for a mapping, a list's length."""
+    validation = knobs.flat.get("data.validation")  # a mapping that has keys is flattened away
+    if isinstance(validation, list):
+        if not all(isinstance(entry, dict) for entry in validation):
+            raise LiftError(f"{knobs.source}: data.validation is {validation!r}; NeMo RL needs mappings")
+        return len(validation)
+    if validation == {} or any(key.startswith("data.validation.") for key in knobs.flat):
+        return 1
+    if validation is not None:
+        raise LiftError(f"{knobs.source}: data.validation is {validation!r}; NeMo RL needs a mapping or a list")
+    return 0
+
+
+def _eval_conversations(
+    knobs: _Knobs, train_conversations: ir.DatasetExpr, count: int, period: int
+) -> ir.DatasetExpr | None:
+    """The conversations NeMo RL scores: the rows the training dataset holds
+    out, then every data.validation dataset, concatenated (examples/
+    run_sft.py:107-143). One set is a closed term; the concatenation of
+    several has no node, and neither has the set of an unknown training
+    class, which may hold rows out: a hole."""
+    if count == 0 and "data.validation" in knobs.flat:
+        knobs.program("data.validation", knobs.take("data.validation"), "no evaluation dataset of its own")
+    if isinstance(train_conversations, ir.Hole):
+        if count:
+            knobs.unknown_subtree("data.validation", "joined to the rows an unknown training class holds out")
+        loc = knobs.loc("data.train")
+        return ir.Hole(ir.HoleKind.UNKNOWN, ty="evaluation conversations of an unknown training class", loc=loc)
+    assert isinstance(train_conversations, ir.Conversations)
+    held_out = train_conversations.inner if isinstance(train_conversations.inner, ir.Holdout) else None
+    if count + (held_out is not None) > 1:
+        knobs.unknown_subtree("data.validation", "several evaluation sets, concatenated")
+        loc = knobs.loc("data.validation")
+        return ir.Hole(ir.HoleKind.UNKNOWN, ty="conversations of several evaluation sets", loc=loc)
+    if count == 1:
+        knobs.take("data.validation")  # set only for an empty mapping: a dataset of the defaults alone
+        # the rows left after the class's own split, when it makes one (run_sft.py:128-129)
+        return _dataset_conversations(_DatasetKeys(knobs, "data.validation"))
+    if held_out is not None:
+        return replace(train_conversations, inner=replace(held_out, part=ir.HoldoutPart.HELD_OUT))
+    if period > 0:
+        raise LiftError(
+            f"{knobs.source}: sft.val_period is {period} and the config has no evaluation set; "
+            "NeMo RL asserts when it validates without one (set sft.val_period: 0)"
+        )
+    return None
+
+
+def _evaluation(
+    knobs: _Knobs, train_dataset: ir.Batches, train_conversations: ir.DatasetExpr
+) -> tuple[ir.DatasetExpr | None, ir.Checkpoints]:
+    """The evaluation dataset, and the Checkpoints that say when the run scores it.
+
+    NeMo RL scores after every val_period-th step, before the first step with
+    val_at_start and after the last with val_at_end (nemo_rl/algorithms/
+    sft.py:406, :482). It scores the first val_batches batches of
+    val_global_batch_size rows, unshuffled, or every row when val_batches is
+    0 or less (:170, :340), and reports a mean over the tokens of those rows
+    (:337): the rows are part of the program, the batch size alone is not. A
+    set that nothing scores is no evaluation dataset.
+    """
+    period = _sft_value(knobs, "sft.val_period", 10)
+    at_start = _sft_value(knobs, "sft.val_at_start", True)
+    at_end = _sft_value(knobs, "sft.val_at_end", False)
+    batches = _sft_value(knobs, "sft.val_batches", 8)
+    batch_size = _sft_value(knobs, VAL_BATCH_SIZE_KEY, 32)
+    knobs.execution("sft.val_micro_batch_size", knobs.take("sft.val_micro_batch_size"))
+    conversations = None
+    count = _validation_count(knobs)  # NeMo RL loads the validation datasets whether or not it scores them
+    if period > 0 or at_start or at_end:
+        conversations = _eval_conversations(knobs, train_conversations, count, period)
+    else:
+        if "data.validation" in knobs.unread:
+            knobs.execution("data.validation", knobs.take("data.validation"), "inert (nothing scores it)")
+        knobs.take_execution_subtree("data.validation.", "inert (nothing scores it)")
+    if conversations is None:
+        for name, value in (("val_period", period), ("val_at_start", at_start), ("val_at_end", at_end)):
+            knobs.execution(f"sft.{name}", value, "inert (the run scores no evaluation set)")
+        knobs.execution("sft.val_batches", batches, "inert (the run scores no evaluation set)")
+        knobs.execution(VAL_BATCH_SIZE_KEY, batch_size, "inert (the run scores no evaluation set)")
+        return None, ir.Checkpoints()
+    if batch_size <= 0:
+        raise LiftError(f"{knobs.source}: {VAL_BATCH_SIZE_KEY} is {batch_size}; a batch needs a row")
+    knobs.program("sft.val_period", period, "0 or less: at no step")
+    knobs.program("sft.val_at_start", at_start)
+    knobs.program("sft.val_at_end", at_end)
+    knobs.program("sft.val_batches", batches, "0 or less: every row")
+    capped = batches > 0 and isinstance(conversations, ir.Conversations)
+    if capped:
+        take = ir.Take(batches * batch_size, conversations.inner, loc=knobs.loc("sft.val_batches"))
+        conversations = replace(conversations, inner=take)
+        knobs.program(VAL_BATCH_SIZE_KEY, batch_size, "with sft.val_batches, the rows scored")
+        knobs.profile[VAL_BATCH_SIZE_KEY] = batch_size
+    else:
+        knobs.execution(VAL_BATCH_SIZE_KEY, batch_size, "batch size of the evaluation")
+    checkpoints = ir.Checkpoints(eval_every=period if period > 0 else None, eval_at_start=at_start, eval_at_end=at_end)
+    if isinstance(conversations, ir.Hole):
+        return conversations, checkpoints
+    return with_conversations(train_dataset, conversations), checkpoints
 
 
 # --- loss ----------------------------------------------------------------------
@@ -616,16 +874,13 @@ def _dtensor_optimizer(knobs: _Knobs) -> tuple[ir.AdamW, ir.Sched]:
 # --- horizon, checkpoints, execution -------------------------------------------
 
 
-def _horizon_and_checkpoints(knobs: _Knobs) -> tuple[int | None, ir.Checkpoints]:
+def _horizon_and_checkpoints(knobs: _Knobs, evaluated: ir.Checkpoints) -> tuple[int | None, ir.Checkpoints]:
+    """The horizon, and `evaluated` with the steps at which the run saves."""
     horizon = knobs.program(
         "sft.max_num_steps",
         knobs.take("sft.max_num_steps"),
         "min(epochs*len(loader), max_num_steps); len(loader) not static",
     )
-    eval_every = knobs.program("sft.val_period", knobs.take("sft.val_period"))
-    for key in ("sft.val_batches", "sft.val_global_batch_size", "sft.val_at_start", "sft.val_at_end"):
-        knobs.transform(key, knobs.take(key), "eval workload mapping")
-    knobs.execution("sft.val_micro_batch_size", knobs.take("sft.val_micro_batch_size"))
     save_every = None
     if knobs.take("checkpointing.enabled"):
         knobs.program("checkpointing.enabled", True)
@@ -634,11 +889,7 @@ def _horizon_and_checkpoints(knobs: _Knobs) -> tuple[int | None, ir.Checkpoints]
         knobs.program("checkpointing.enabled", False)
         knobs.take("checkpointing.save_period")
     knobs.take_execution_subtree("checkpointing.", "observability")
-    checkpoints = ir.Checkpoints(
-        eval_every=int(eval_every) if eval_every else None,
-        save_every=int(save_every) if save_every else None,
-        publish=ir.Publish.NONE,
-    )
+    checkpoints = replace(evaluated, save_every=int(save_every) if save_every else None, publish=ir.Publish.NONE)
     return (int(horizon) if horizon is not None else None), checkpoints
 
 
@@ -665,10 +916,21 @@ def _execution_knobs(knobs: _Knobs, megatron_on: bool) -> None:
     )
     knobs.take_execution_subtree("cluster.", "topology")
     knobs.take_execution_subtree("logger.", "observability")
-    knobs.take_execution_subtree("data.validation.", "eval data (T with sft.val_*)")
 
 
 # --- the front-end -------------------------------------------------------------
+
+
+def _one_validation_mapping(path: str, config: dict) -> dict:
+    """`config`, with a data.validation list of one mapping replaced by that
+    mapping: NeMo RL makes the list from the mapping (examples/run_sft.py:122-123)."""
+    data = config.get("data")
+    if not isinstance(data, dict):
+        raise LiftError(f"{path}: not an SFT config (no top-level 'data' mapping)")
+    validation = data.get("validation")
+    if isinstance(validation, list) and len(validation) == 1 and isinstance(validation[0], dict):
+        return {**config, "data": {**data, "validation": validation[0]}}
+    return config
 
 
 def elaborate_sft(path: str) -> LiftResult:
@@ -677,7 +939,7 @@ def elaborate_sft(path: str) -> LiftResult:
     config = resolve(load_config(path))
     if "sft" not in config:
         raise LiftError(f"{path}: not an SFT config (no top-level 'sft')")
-    knobs = _Knobs(path, config)
+    knobs = _Knobs(path, _one_validation_mapping(path, config))
 
     model = knobs.program("policy.model_name", knobs.take("policy.model_name", required=True))
     megatron_on = bool(knobs.take("policy.megatron_cfg.enabled"))
@@ -687,10 +949,12 @@ def elaborate_sft(path: str) -> LiftResult:
         "megatron execution path" if megatron_on else "inert engine block",
     )
     adapter = _adapter(knobs, megatron_on)
-    stream = _stream(knobs, model)
+    train_conversations = _train_conversations(knobs)
+    train_dataset = _train_dataset(knobs, model, train_conversations)
+    eval_dataset, evaluated = _evaluation(knobs, train_dataset, train_conversations)
     loss = _loss(knobs)
     optimizer, schedule = _megatron_optimizer(knobs) if megatron_on else _dtensor_optimizer(knobs)
-    horizon, checkpoints = _horizon_and_checkpoints(knobs)
+    horizon, checkpoints = _horizon_and_checkpoints(knobs, evaluated)
     _execution_knobs(knobs, megatron_on)
     for key in sorted(knobs.unread):
         knobs.unknown(key, knobs.flat[key], "unmapped")
@@ -698,7 +962,8 @@ def elaborate_sft(path: str) -> LiftResult:
     program = ir.Program(
         model_ref=str(model),
         adapter=adapter,
-        stream=stream,
+        train_dataset=train_dataset,
+        eval_dataset=eval_dataset,
         loss=loss,
         opt=optimizer,
         lr=schedule,

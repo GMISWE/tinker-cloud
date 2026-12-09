@@ -1,12 +1,12 @@
-"""Stage A adapter core: mask-by-role, mask_out overlength, stream identity."""
+"""Stage A adapter core: mask-by-role, mask_out overlength, dataset identity."""
 
 from lift.adapter import (
     BuiltSample,
     build_sample,
-    build_stream,
-    stream_identity,
+    build_dataset,
+    dataset_identity,
 )
-from lift.certify import fingerprint_digest, stream_fingerprint
+from lift.certify import fingerprint_digest, dataset_fingerprint
 from lift.compile import compile_sft
 from lift.frontends.nemo_rl_test import FIXTURE
 
@@ -56,21 +56,21 @@ def test_overlength_truncate_policy_differs():
     assert sum(s.loss_mask) == 0  # truncation ate the assistant region entirely
 
 
-def test_stream_identity_verdicts():
+def test_dataset_identity_verdicts():
     a = build_sample(CHAT, fake_render, "assistant", 100, "mask_out")
     b = build_sample(CHAT[:1], fake_render, "assistant", 100, "mask_out")
     native_same = [(a.token_ids, a.loss_mask), (b.token_ids, b.loss_mask)]
-    assert stream_identity([a, b], native_same).verdict == "IDENTICAL"
+    assert dataset_identity([a, b], native_same).verdict == "IDENTICAL"
     swapped = list(reversed(native_same))
-    r = stream_identity([a, b], swapped)
+    r = dataset_identity([a, b], swapped)
     assert r.content_match and not r.order_match and "order_perm" in r.verdict
-    r2 = stream_identity([a, a], native_same)
+    r2 = dataset_identity([a, a], native_same)
     assert r2.verdict == "MISMATCH" and r2.first_divergence
 
 
 def test_fingerprint():
     a = BuiltSample((1, 2, 3), (0, 1, 1), True)
-    fps = stream_fingerprint([[(a.token_ids, a.loss_mask)] * 2])
+    fps = dataset_fingerprint([[(a.token_ids, a.loss_mask)] * 2])
     assert fps[0].num_tokens == 6 and fps[0].num_loss_tokens == 4
     assert len(fingerprint_digest(fps)) == 16
 
@@ -86,6 +86,6 @@ def test_compile_bundle_carries_template_text_and_policies():
     assert not b.runnable  # obligations outstanding, honestly
 
 
-def test_build_stream_batching():
+def test_build_dataset_batching():
     s = build_sample(CHAT, fake_render, "assistant", 100, "mask_out")
-    assert [len(x) for x in build_stream([s] * 5, 2)] == [2, 2, 1]
+    assert [len(x) for x in build_dataset([s] * 5, 2)] == [2, 2, 1]

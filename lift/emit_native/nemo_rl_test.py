@@ -66,9 +66,9 @@ def test_canonicalized_loss_form_also_accepted():
 
 def test_truncate_policy_mismatch_refused():
     lifted = elaborate_sft(FIXTURE)
-    bs = lifted.program.stream
+    bs = lifted.program.train_dataset
     prog = replace(
-        lifted.program, stream=replace(bs, inner=replace(bs.inner, policy="truncate"))
+        lifted.program, train_dataset=replace(bs, inner=replace(bs.inner, policy="truncate"))
     )
     reg = default_registry()
     reg["convert-trainir-to-nemo-rl"] = EmitNativeNemoRLPass(lifted.profile, lifted.assets)

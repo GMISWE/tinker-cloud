@@ -11,19 +11,27 @@ from lift.frontends.base import KnobClass, LiftResult
 from lift.frontends.nemo_rl import LiftError, elaborate_sft, load_config
 from lift.pass_manager import PassManager
 from lift.passes import default_registry
-from lift.stream import stream_layers
+from lift.dataset import dataset_layers
 
 SHIPPED = os.path.join(os.path.dirname(__file__), "..", "testdata", "nemo_rl_sft.yaml")
 
 
-def _lift(tmp_path, train: dict, default: dict, validation: dict | None = None) -> LiftResult:
-    """The shipped config with its data.train replaced and data.default extended."""
+def _lift(tmp_path, train, default: dict, validation=None, sft: dict | None = None, drop: tuple = ()) -> LiftResult:
+    """The shipped config with its data.train and data.validation replaced,
+    data.default extended, no periodic evaluation unless `sft` sets one, and
+    the dotted keys of `drop` removed."""
     config = load_config(SHIPPED)
     config["data"]["train"] = train
-    if validation is not None:
-        config["data"]["validation"] = validation
+    config["data"]["validation"] = validation
     config["data"]["default"].update(default)
+    config["sft"].update({"val_period": 0, **(sft or {})})
     config["logger"] = {"log_dir": "logs"}  # the shipped logger names interpolate data.train.dataset_name
+    for dotted in drop:
+        *parents, name = dotted.split(".")
+        mapping = config
+        for parent in parents:
+            mapping = mapping[parent]
+        del mapping[name]
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(config))
     return elaborate_sft(str(path))
@@ -38,7 +46,7 @@ def test_a_key_data_train_lacks_is_read_from_data_default(tmp_path):
     mapping set once in data.default was an unknown knob that blocked emission."""
     lifted = _lift(tmp_path, {"data_path": "org/set"}, {"dataset_name": "ResponseDataset", "split": "validation"})
     assert lifted.unmapped == []
-    assert stream_layers(lifted.program.stream).source.split == "validation"
+    assert dataset_layers(lifted.program.train_dataset).source.split == "validation"
     ledger = _ledger(lifted)
     assert ledger["data.default.dataset_name"] == (KnobClass.PROGRAM, "ResponseDataset")
     assert ledger["data.default.split"] == (KnobClass.PROGRAM, "validation")
@@ -107,7 +115,16 @@ def test_a_default_the_validation_dataset_reads_comes_back_in_the_native_config(
     )
     data = yaml.safe_load(emitted.yaml_text)["data"]
     assert data["default"]["dataset_name"] == "ResponseDataset"
-    assert data["validation"] == {"data_path": "/v.jsonl"}
+    assert data["validation"] == {
+        "dataset_name": "ResponseDataset",
+        "data_path": "/v.jsonl",
+        "split": "train",
+        "input_key": "input",
+        "output_key": "output",
+        "split_validation_size": 0,
+        "seed": 42,
+        "processor": "sft_processor",
+    }
 
 
 def test_an_explicit_null_split_is_one_ledger_entry(tmp_path):

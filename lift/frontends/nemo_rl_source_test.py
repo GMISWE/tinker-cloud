@@ -14,7 +14,7 @@ from lift.frontends.nemo_rl import DATA_FILE_SUFFIXES, LiftError, elaborate_sft,
 from lift.frontends.nemo_rl_dataset_test import SHIPPED, _ledger, _lift
 from lift.pass_manager import PassManager
 from lift.passes import default_registry
-from lift.stream import stream_layers
+from lift.dataset import dataset_layers
 
 RESPONSE_FILE = {"dataset_name": "ResponseDataset", "data_path": "/a.jsonl"}
 RESPONSE_HUB = {"dataset_name": "ResponseDataset", "data_path": "org/set"}
@@ -24,7 +24,7 @@ OPENMATH = {"dataset_name": "OpenMathInstruct-2"}
 def _layers(tmp_path, train: dict):
     lifted = _lift(tmp_path, train, {})
     assert lifted.unmapped == []
-    return stream_layers(lifted.program.stream)
+    return dataset_layers(lifted.program.train_dataset)
 
 
 def _hash(tmp_path, train: dict) -> str:
@@ -155,11 +155,11 @@ def test_mapping_output_key_changes_the_program(tmp_path, train):
 
 
 @pytest.mark.parametrize("train", [RESPONSE_FILE, OPENMATH])
-def test_holdout_is_in_the_training_stream(tmp_path, train):
+def test_holdout_is_in_the_training_dataset(tmp_path, train):
     """Catches the split size left a ledger note: the rows it removes from
     training were not in the term."""
     lifted = _lift(tmp_path, {**train, "split_validation_size": 0.1, "seed": 7}, {})
-    holdout = stream_layers(lifted.program.stream).holdout
+    holdout = dataset_layers(lifted.program.train_dataset).holdout
     assert (holdout.size, holdout.seed, holdout.part) == (0.1, 7, ir.HoldoutPart.TRAIN)
     assert _ledger(lifted)["data.train.split_validation_size"] == (KnobClass.PROGRAM, 0.1)
     default_seed = _layers(tmp_path, {**train, "split_validation_size": 0.1}).holdout
@@ -188,7 +188,7 @@ def test_holdout_absent_when_the_size_is_not_above_zero(tmp_path, size):
     0), and a seed that changes the program, or a null seed that is refused,
     when nothing is split and the seed is never read."""
     none = _lift(tmp_path, {**RESPONSE_FILE, "split_validation_size": size, "seed": 7}, {})
-    assert stream_layers(none.program.stream).holdout is None
+    assert dataset_layers(none.program.train_dataset).holdout is None
     assert none.program.hash == _hash(tmp_path, {**RESPONSE_FILE, "split_validation_size": size, "seed": 8})
     assert none.program.hash == _hash(tmp_path, {**RESPONSE_FILE, "split_validation_size": size, "seed": None})
     assert none.program.hash == _hash(tmp_path, RESPONSE_FILE)
@@ -209,7 +209,7 @@ def test_holdout_keys_on_squad_are_inert(tmp_path):
     drops both keys."""
     with_keys = _lift(tmp_path, {"dataset_name": "squad", "split_validation_size": 0.1, "seed": 7}, {})
     assert _ledger(with_keys)["data.train.split_validation_size"][0] == KnobClass.EXECUTION
-    assert stream_layers(with_keys.program.stream).holdout is None
+    assert dataset_layers(with_keys.program.train_dataset).holdout is None
     assert with_keys.program.hash == _hash(tmp_path, {"dataset_name": "squad"})
 
 
@@ -235,7 +235,7 @@ def test_hole_for_a_dataset_class_outside_the_table(tmp_path, name):
     ledger: its rows and its mapping are not known, and the emitters would
     write a dataset that is not the one trained on."""
     lifted = _lift(tmp_path, {"dataset_name": name}, {})
-    assert [hole.kind for hole in ir.holes(lifted.program)] == [ir.HoleKind.UNKNOWN]
+    assert [hole.kind for hole in ir.holes(lifted.program)] == [ir.HoleKind.UNKNOWN, ir.HoleKind.UNKNOWN]
     assert _ledger(lifted)["data.train.dataset_name"] == (KnobClass.UNKNOWN, name)
     assert _both_emitters_stop(lifted)
 
@@ -244,7 +244,7 @@ def test_hole_for_a_list_of_datasets(tmp_path):
     """Catches a list under data.train read as one mapping (a crash, or the
     first dataset alone): NeMo RL concatenates the list."""
     lifted = _lift(tmp_path, [{"dataset_name": "squad"}, {"dataset_name": "squad", "split": "validation"}], {})
-    assert [hole.kind for hole in ir.holes(lifted.program)] == [ir.HoleKind.UNKNOWN]
+    assert [hole.kind for hole in ir.holes(lifted.program)] == [ir.HoleKind.UNKNOWN, ir.HoleKind.UNKNOWN]
     assert [entry.key for entry in lifted.unmapped][0] == "data.train"
     assert _both_emitters_stop(lifted)
 
@@ -316,6 +316,6 @@ def test_public_names_of_the_dataset_nodes():
     for name in ("HubSource", "FileSource", "Conversations", "MessagesColumn", "PromptResponse", "NamedMapping", "Holdout"):
         assert name in ir.__all__ and isinstance(getattr(ir, name), type)
     assert set(ir.RowMapping.__args__) == {ir.MessagesColumn, ir.PromptResponse, ir.NamedMapping}
-    assert "eval_stream" not in {field.name for field in fields(ir.Program)}
+    assert {"train_dataset", "eval_dataset"} <= {field.name for field in fields(ir.Program)}
     for later in ("Concat", "Interleave", "DiskSource"):
         assert not hasattr(ir, later)
