@@ -7,7 +7,7 @@
 #   scripts/pod_pytest.sh [pod] [pytest args...]
 #   scripts/pod_pytest.sh tinkercloud-nemorl tests/conformance tests/unit/core -q
 #
-# The tree (run_tree builds it) is tarred (training/ tests/ gates/ pyproject.toml, and every script (.sh, .py) a test names by its scripts/ path), pushed with
+# The tree (run_tree builds it) is tarred (training/ tests/ gates/ lift/ pyproject.toml, and every script (.sh, .py) a test names by its scripts/ path), pushed with
 # sha256 verified on both sides, unpacked under /tmp/pytest-<user>-<run>/app (one directory
 # per run, removed after it, so two runs on one pod never share a tree) and
 # aliased as the `tinkercloud` package the tests import. Default args run
@@ -92,7 +92,7 @@ fi
 # so the test runs this tree's copy
 mapfile -t TEST_SCRIPTS < <(grep -rhoE --include='*.py' 'scripts/[A-Za-z0-9_./-]+[.](sh|py)' "$ROOT/tests" | sort -u \
   | while read -r f; do [ -f "$ROOT/$f" ] && echo "$f"; done)
-TREE_PATHS=$(run_tree "$ROOT" "$TMP/tree" "${BEFORE:-}" training tests gates pyproject.toml "${TEST_SCRIPTS[@]}")
+TREE_PATHS=$(run_tree "$ROOT" "$TMP/tree" "${BEFORE:-}" training tests gates lift pyproject.toml "${TEST_SCRIPTS[@]}")
 mapfile -t TREE_PATHS <<< "$TREE_PATHS"
 tar -C "$TMP/tree" -czf "$TMP/code.tgz" "${TREE_PATHS[@]}"
 SHA="$(sha256sum "$TMP/code.tgz" | cut -d' ' -f1)"
