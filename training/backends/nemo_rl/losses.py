@@ -3,6 +3,7 @@
 import torch
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn, NLLLossFn
 
+from ..common.importance_ratio import importance_ratio
 from .loss_config import NO_CLIP, NO_GRAD_CLIP, TINKER_PG_LOSS_DEFAULTS  # noqa: F401  (re-exported)
 
 
@@ -35,6 +36,10 @@ class TinkerSumPGLoss(ClippedPGLossFn):
     ClippedPGLossFn divides by the global token count. Force both
     normalization factors to 1 and reuse everything else (ratio, clip, KL).
     `cfg` is the ClippedPGLossConfig field dict the builder writes.
+
+    ClippedPGLossFn's ratio exp(curr - prev_logprobs) is unguarded (a -inf
+    sampling logprob gives inf, and NaN at advantage 0), so prev_logprobs is
+    rewritten to give the ratio verl and automodel use (`importance_ratio`).
     """
 
     def __init__(self, cfg: dict):
@@ -43,8 +48,18 @@ class TinkerSumPGLoss(ClippedPGLossFn):
     def __call__(self, next_token_logprobs, data, global_valid_seqs, global_valid_toks):
         one_s = torch.ones_like(global_valid_seqs)
         one_t = torch.ones_like(global_valid_toks)
-        loss, metrics = super().__call__(next_token_logprobs=next_token_logprobs, data=data,
+        guarded = {**data, "prev_logprobs": _guarded_sampling_logprobs(next_token_logprobs, data)}
+        loss, metrics = super().__call__(next_token_logprobs=next_token_logprobs, data=guarded,
                                          global_valid_seqs=one_s, global_valid_toks=one_t)
         # per-token logprobs for the optimizer step's loss_fn_outputs, as the CE loss returns them
         metrics["_curr_logprobs"] = next_token_logprobs.detach().cpu()
         return loss, metrics
+
+
+def _guarded_sampling_logprobs(curr_logprobs, data):
+    """prev_logprobs [B, S] whose exp(curr - prev[:, 1:]) is importance_ratio's ratio, gradient included.
+    A position counts where it is masked in and its advantage is nonzero."""
+    prev = data["prev_logprobs"]
+    active = (data["token_mask"][:, 1:] * data["sample_mask"].unsqueeze(-1) != 0) & (data["advantages"][:, 1:] != 0)
+    ratio, _ = importance_ratio(curr_logprobs, prev[:, 1:], active)
+    return torch.cat([prev[:, :1], curr_logprobs - ratio.log()], dim=1)

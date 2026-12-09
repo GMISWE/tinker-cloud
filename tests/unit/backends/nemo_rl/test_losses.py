@@ -1,6 +1,7 @@
 """Tinker's RL losses on the NeMo RL backend: pure sum, ratio against the client's
 sampling logprobs, no clip and no KL for importance_sampling, the client's clip for ppo."""
 import importlib.util
+import math
 
 import pytest
 
@@ -52,6 +53,21 @@ def test_importance_sampling_is_the_documented_sum(mismatch):
     loss = _call(TinkerSumPGLoss(TINKER_PG_LOSS_DEFAULTS), curr, data, mask)
     expected = -(torch.exp(curr - prev) * adv * mask).sum()  # no clip even at ratio ~ e^3
     torch.testing.assert_close(loss, expected)
+
+
+@pytest.mark.parametrize("extreme", [-1e30, -math.inf])
+def test_an_extreme_sampling_logprob_gives_a_finite_loss_and_gradient(extreme):
+    """ClippedPGLossFn alone gives NaN for `extreme` at a zero advantage (inf * 0) and inf at a nonzero
+    one; the ratio there is clamped to e^20, as in verl and automodel (common/importance_ratio.py)."""
+    logits, data, curr, prev, adv, mask = _batch()
+    data["advantages"].zero_()
+    data["advantages"][1, 1] = -1.0
+    data["prev_logprobs"][1, 1:3] = extreme  # [1, 1] counts, [1, 2] has advantage 0
+    curr = curr.detach().requires_grad_()
+    loss = _call(TinkerSumPGLoss(TINKER_PG_LOSS_DEFAULTS), curr, data, mask)
+    loss.backward()
+    assert loss.item() == pytest.approx(math.exp(20.0), rel=1e-5)
+    assert torch.isfinite(curr.grad).all()
 
 
 def test_reference_logprobs_do_not_enter_the_loss():
