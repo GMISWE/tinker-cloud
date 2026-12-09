@@ -26,7 +26,8 @@
 #
 # BEFORE=<commit> runs the tests as they are now against the code as it was at that commit (every pushed
 # file outside tests/: scripts/lib/run_tree.sh), to show a new test fails before the change it guards; the
-# local tree is not touched. lift/ keeps its tests beside its code, so its tests come from the commit too.
+# local tree is not touched. lift/ keeps its tests beside its code: its *_test.py files are as they are now,
+# and what they read (lift/testdata/) is as at the commit.
 #
 # Every run appends `date pod args | verdict` to ~/.cache/tinkercloud/pod_pytest.log,
 # also one that stops before pytest (tunnel down, push failed, Ray head up).

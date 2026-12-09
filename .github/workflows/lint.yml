@@ -64,6 +64,8 @@ jobs:
       # the tests import the tree as the `tinkercloud` package (as pod_pytest.sh aliases it)
       - run: mkdir -p /tmp/ns && ln -s "$PWD" /tmp/ns/tinkercloud
       - run: PYTHONPATH=/tmp/ns python -m pytest tests/unit -q -p no:cacheprovider --durations=10
+      # lift keeps its tests beside its code and imports itself as the top-level package `lift`
+      - run: python -m pytest lift -p no:cacheprovider
 
   conformance:
     # The conformance suite against the lower bound of the declared SDK range (tests/conformance/SDK_MIN) and the

@@ -262,22 +262,54 @@ def _adapter(knobs: _Knobs, megatron_on: bool) -> ir.Lora | None:
 # --- stream --------------------------------------------------------------------
 
 
+def _train_dataset_key(knobs: _Knobs, name: str) -> str | None:
+    """The config key that decides `name` for the training dataset; None when
+    the config does not set it.
+
+    NeMo RL gives data.train each key it lacks from data.default before it
+    builds the dataset (update_single_dataset_config, nemo_rl/data/datasets/
+    utils.py, called per dataset in examples/run_sft.py). The validation
+    datasets take the same defaults, so a default stays in the profile, where
+    the native emitter finds it, whether or not data.train sets the key.
+    """
+    train_key, default_key = f"data.train.{name}", f"data.default.{name}"
+    if train_key in knobs.flat:
+        if default_key in knobs.flat:
+            knobs.execution(default_key, knobs.take(default_key), "data.train sets it for training")
+        return train_key
+    if default_key in knobs.flat:
+        knobs.profile[default_key] = knobs.flat[default_key]
+        return default_key
+    return None
+
+
 def _data_source(knobs: _Knobs) -> ir.DataSource:
-    dataset_name = knobs.take("data.train.dataset_name") or knobs.take("data.train.data_path")
-    knobs.program("data.train.dataset_name", dataset_name)
-    split = knobs.program("data.train.split", knobs.take("data.train.split", default="train"))
+    # the name picks the dataset class (load_response_dataset, nemo_rl/data/datasets/response_datasets)
+    name_key = _train_dataset_key(knobs, "dataset_name")
+    dataset_name = knobs.take(name_key) if name_key else None
+    if dataset_name is None:
+        raise LiftError(f"{knobs.source}: no dataset name in data.train.dataset_name or data.default.dataset_name")
+    knobs.program(name_key, dataset_name)
+    data_path = None
+    path_key = _train_dataset_key(knobs, "data_path")
+    if path_key:
+        data_path = knobs.program(path_key, knobs.take(path_key), "the file the dataset class reads")
+    split_key = _train_dataset_key(knobs, "split") or "data.train.split"
+    split = knobs.program(split_key, knobs.take(split_key) or "train")
     # ResponseDataset's field mapping and derived-split knobs (docs/guides/sft.md)
-    for key in ("data.train.input_key", "data.train.output_key", "data.train.seed"):
-        value = knobs.take(key)
+    for name in ("input_key", "output_key", "seed"):
+        key = _train_dataset_key(knobs, name)
+        value = knobs.take(key) if key else None
         if value is not None:
             knobs.program(key, value, "dataset field/split-seed mapping")
-    validation_size = knobs.take("data.train.split_validation_size")
+    size_key = _train_dataset_key(knobs, "split_validation_size")
+    validation_size = knobs.take(size_key) if size_key else None
     if validation_size is not None:
-        knobs.transform("data.train.split_validation_size", validation_size, "derived val split -> eval data spec")
+        knobs.transform(size_key, validation_size, "derived val split -> eval data spec")
     if "data.validation" in knobs.unread and knobs.flat["data.validation"] is None:
         knobs.take("data.validation")
         knobs.program("data.validation", None, "val derived from train split")
-    return ir.DataSource(f"{dataset_name}:{split}", loc=knobs.loc("data.train"))
+    return ir.DataSource(f"{dataset_name}:{split}", path=data_path, loc=knobs.loc("data.train"))
 
 
 def _renderer(knobs: _Knobs) -> str:

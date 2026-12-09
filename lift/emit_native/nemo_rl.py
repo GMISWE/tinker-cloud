@@ -87,6 +87,8 @@ def _flat_config(program: ir.Program, layers: StreamLayers) -> dict:
         "sft.max_num_steps": program.horizon,
         "checkpointing.enabled": checkpoints.save_every is not None,
     }
+    if layers.source.path is not None:
+        flat["data.train.data_path"] = layers.source.path
     if batches.seed is not None:
         flat["sft.seed"] = batches.seed
     if checkpoints.eval_every is not None:

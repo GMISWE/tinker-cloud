@@ -32,7 +32,7 @@ class LedgerEntry:
 class LiftResult:
     source: str
     program: ir.Program
-    profile: dict[str, object]  # the EXECUTION knobs, by key
+    profile: dict[str, object]  # by key: the EXECUTION knobs, and the dataset defaults a native config keeps
     ledger: list[LedgerEntry] = field(default_factory=list)
     # digest -> full text for artifacts the term references only by digest
     # (e.g. jinja chat templates): program identity stays hash-based, while

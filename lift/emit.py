@@ -158,7 +158,7 @@ def _optimizer_obligations(optimizer: ir.AdamW) -> list[Obligation]:
 
 
 def _dataset_spec(layers: StreamLayers) -> dict:
-    return {
+    spec = {
         "source": layers.source.ref,
         "renderer": layers.render.renderer,
         "train_on": layers.render.train_on,
@@ -171,6 +171,9 @@ def _dataset_spec(layers: StreamLayers) -> dict:
         "epochs": layers.batches.epochs,
         "seed": layers.batches.seed,
     }
+    if layers.source.path is not None:
+        spec["data_path"] = layers.source.path
+    return spec
 
 
 class EmitPass:
