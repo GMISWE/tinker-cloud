@@ -8,50 +8,50 @@ from lift import ir
 def _prog(loss: ir.LossExpr) -> ir.Program:
     return ir.Program(
         model_ref="Qwen/Qwen2.5-0.5B",
-        adapter=ir.Lora(r=32, alpha=32.0),
+        adapter=ir.Lora(rank=32, alpha=32.0),
         stream=ir.BatchStream(
             128,
             1,
             0,
             ir.Truncate(
-                4096, ir.Tokenize("qwen", ir.Render("chat", ir.SrcData("norobots")))
+                4096, ir.Tokenize("qwen", ir.Render("chat", ir.DataSource("norobots")))
             ),
         ),
         loss=loss,
         opt=ir.AdamW(),
         lr=ir.LinearLR(2e-4),
         horizon=30,
-        points=ir.Points(),
+        checkpoints=ir.Checkpoints(),
     )
 
 
-TINKER = ir.Reduce(ir.Agg.SUM, None, ir.Tokens(), ir.PerTok("ce"), ir.W())
+TINKER = ir.Reduce(ir.Agg.SUM, None, ir.Tokens(), ir.PerTokenLoss("ce"), ir.DataWeight())
 VERL = ir.Reduce(
-    ir.Agg.MEAN, ir.Count(ir.Tokens()), ir.Tokens(), ir.PerTok("ce"), ir.W()
+    ir.Agg.MEAN, ir.Count(ir.Tokens()), ir.Tokens(), ir.PerTokenLoss("ce"), ir.DataWeight()
 )
-MB = ir.Part("microbatch", attr="mb")
+MB = ir.Partition("microbatch", attr="mb")
 NEMO = ir.Nested(
     ir.Agg.MEAN,
     MB,
     ir.Reduce(
-        ir.Agg.MEAN, ir.Count(ir.CurGroup()), ir.CurGroup(), ir.PerTok("ce"), ir.W()
+        ir.Agg.MEAN, ir.Count(ir.CurGroup()), ir.CurGroup(), ir.PerTokenLoss("ce"), ir.DataWeight()
     ),
 )
 
 
 def test_wf_all_three():
     for loss in (TINKER, VERL, NEMO):
-        assert ir.wf(_prog(loss)) == []
+        assert ir.well_formedness_errors(_prog(loss)) == []
 
 
 def test_curgroup_outside_nested_rejected():
-    bad = ir.Reduce(ir.Agg.SUM, None, ir.CurGroup(), ir.PerTok("ce"), ir.W())
-    assert any("CurGroup" in e for e in ir.wf(_prog(bad)))
+    bad = ir.Reduce(ir.Agg.SUM, None, ir.CurGroup(), ir.PerTokenLoss("ce"), ir.DataWeight())
+    assert any("CurGroup" in e for e in ir.well_formedness_errors(_prog(bad)))
 
 
 def test_mean_needs_denominator():
-    bad = ir.Reduce(ir.Agg.MEAN, None, ir.Tokens(), ir.PerTok("ce"), ir.W())
-    assert any("denominator" in e for e in ir.wf(_prog(bad)))
+    bad = ir.Reduce(ir.Agg.MEAN, None, ir.Tokens(), ir.PerTokenLoss("ce"), ir.DataWeight())
+    assert any("denominator" in e for e in ir.well_formedness_errors(_prog(bad)))
 
 
 def test_leaks_only_on_attr_partition():
@@ -67,8 +67,8 @@ def test_hash_stable_and_loc_free():
             ir.Agg.SUM,
             None,
             ir.Tokens(),
-            ir.PerTok("ce"),
-            ir.W(),
+            ir.PerTokenLoss("ce"),
+            ir.DataWeight(),
             loc=ir.Loc("sft.yaml", "loss"),
         )
     )
@@ -86,4 +86,4 @@ def test_holes_counted_and_typed():
     p = _prog(ir.Hole("ENV", ty="sample->batch+rewards"))
     hs = ir.holes(p)
     assert len(hs) == 1 and hs[0].kind == "ENV"
-    assert ir.wf(p) == []
+    assert ir.well_formedness_errors(p) == []

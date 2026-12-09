@@ -1,16 +1,13 @@
-"""PM[Select]: lower a hole-free Program onto the tinker surface and emit the
-cookbook recipe binding (specs/015-lift/PASSMANAGER.md §6).
+"""Lowers a Program with no holes onto the tinker surface, in two passes.
 
-select: Program -> SelectResult (the op-stream template: what the reified
-program will look like on the wire; R9 buffering is a legal schedule of it).
-emit:   SelectResult -> EmitResult (supervised.train.Config kwargs +
-tinker AdamParams + dataset spec + OBLIGATIONS). Obligation kinds:
-  surface     the tinker op surface itself lacks it (e.g. full finetune)
-  recipe-gap  AdamParams supports it but supervised.train.Config exposes no
-              knob (weight_decay, grad_clip_norm) — cookbook backlog items
-  dataset     needs a SupervisedDatasetBuilder adapter for the source
-Emission with outstanding obligations is a report, not a runnable program;
-the caller decides how each obligation is met and records that decision.
+convert-trainir-to-op-stream: Program -> SelectResult, the shape of the
+operations one training step submits.
+convert-op-stream-to-recipe: SelectResult -> EmitResult, the keyword arguments
+of the cookbook's supervised training config, the Adam parameters, the dataset
+spec, and the obligations: what the surface cannot yet take from the program.
+
+An emission with obligations is a report, not a runnable program; the caller
+decides how each obligation is met and records that decision.
 """
 
 from __future__ import annotations
@@ -18,21 +15,27 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, dataclass, field
+from enum import StrEnum
 
 from lift import ir
-from lift.passes import default_registry
-from lift.pm import AnalysisManager, ELevel, Outcome
+from lift.pass_manager import AnalysisManager, EquivalenceLevel, Outcome
+from lift.passes import ScheduleFoldWarmupPass, default_registry
+from lift.stream import StreamLayers, stream_layers
 
 
-def _digest(obj) -> str:
-    return hashlib.sha256(
-        json.dumps(obj, sort_keys=True, default=str).encode()
-    ).hexdigest()
+def _digest(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
+
+
+class ObligationKind(StrEnum):
+    SURFACE = "surface"  # the tinker operations themselves lack it (full fine-tuning)
+    RECIPE_GAP = "recipe-gap"  # AdamParams takes it, the cookbook's training config has no knob for it
+    DATASET = "dataset"  # the source needs a dataset builder
 
 
 @dataclass(frozen=True)
 class Obligation:
-    kind: str  # "surface" | "recipe-gap" | "dataset"
+    kind: ObligationKind
     fieldname: str
     detail: str
 
@@ -45,9 +48,7 @@ class OpStreamTemplate:
     publish: str
     save_every: int
     eval_every: int
-    note: str = (
-        "fwd_bwd+optim_step submitted back-to-back; R9 buffering is a legal schedule"
-    )
+    note: str = "fwd_bwd+optim_step submitted back-to-back; a server that buffers them runs the same stream"
 
 
 @dataclass(frozen=True)
@@ -75,7 +76,7 @@ class EmitResult:
                 "c": self.config_kwargs,
                 "a": self.adam_params,
                 "d": self.dataset_spec,
-                "o": [asdict(o) for o in self.obligations],
+                "o": [asdict(obligation) for obligation in self.obligations],
             }
         )
 
@@ -85,166 +86,151 @@ class EmitResult:
 
 
 class SelectPass:
-    name = "select"
-    level = ELevel.E0
+    name = "convert-trainir-to-op-stream"
+    level = EquivalenceLevel.E0
 
-    def run(self, program: ir.Program, am: AnalysisManager, opts: dict) -> Outcome:
-        hs = ir.holes(program)
-        if hs:
-            return Outcome.refused(
-                f"{len(hs)} unfilled hole(s); selection needs a closed term", hs[0]
-            )
+    def run(self, program: ir.Program, analyses: AnalysisManager, options: dict) -> Outcome:
+        holes = ir.holes(program)
+        if holes:
+            return Outcome.refused(f"{len(holes)} unfilled hole(s); selection needs a closed term", holes[0])
         if program.horizon is None:
             return Outcome.refused("no horizon; the op stream is unbounded", program)
-        bs = program.stream
-        if not isinstance(bs, ir.BatchStream):
+        batches = program.stream
+        if not isinstance(batches, ir.BatchStream):
             return Outcome.refused("stream has no batch boundary", program)
-        tmpl = OpStreamTemplate(
+        template = OpStreamTemplate(
             horizon=program.horizon,
-            batch_size=bs.batch_size,
+            batch_size=batches.batch_size,
             step_ops=("forward_backward", "optim_step"),
-            publish=program.points.publish,
-            save_every=program.points.save_every or 0,
-            eval_every=program.points.eval_every or 0,
+            publish=program.checkpoints.publish.value,
+            save_every=program.checkpoints.save_every or 0,
+            eval_every=program.checkpoints.eval_every or 0,
         )
-        return Outcome.changed(SelectResult(program, tmpl))
+        return Outcome.changed(SelectResult(program, template))
 
 
-_SCHED_NAMES = {ir.ConstLR: "constant", ir.LinearLR: "linear"}
+_SCHEDULE_NAMES = {ir.ConstLR: "constant", ir.LinearLR: "linear"}
+
+
+def _adapter_obligations(adapter: ir.Lora | None) -> list[Obligation]:
+    if adapter is None:
+        return [
+            Obligation(
+                ObligationKind.SURFACE, "adapter", "full finetune: tinker clients are LoRA-only; supply a rank"
+            )
+        ]
+    obligations = []
+    if adapter.alpha != adapter.rank:
+        obligations.append(
+            Obligation(
+                ObligationKind.SURFACE,
+                "lora_alpha",
+                f"alpha={adapter.alpha} != r={adapter.rank}; tinker pins its own alpha convention",
+            )
+        )
+    if adapter.targets:
+        obligations.append(
+            Obligation(
+                ObligationKind.SURFACE,
+                "lora_targets",
+                "arbitrary target-module lists not exposed; LoraConfig has only "
+                "coarse flags (train_mlp/train_attn/train_unembed)",
+            )
+        )
+    return obligations
+
+
+def _optimizer_obligations(optimizer: ir.AdamW) -> list[Obligation]:
+    obligations = []
+    if optimizer.weight_decay:
+        obligations.append(
+            Obligation(
+                ObligationKind.RECIPE_GAP, "weight_decay", "AdamParams.weight_decay exists; Config exposes no knob"
+            )
+        )
+    if optimizer.grad_clip_norm is not None:
+        obligations.append(
+            Obligation(
+                ObligationKind.RECIPE_GAP, "grad_clip_norm", "AdamParams.grad_clip_norm exists; Config exposes no knob"
+            )
+        )
+    return obligations
+
+
+def _dataset_spec(layers: StreamLayers) -> dict:
+    return {
+        "source": layers.source.ref,
+        "renderer": layers.render.renderer,
+        "train_on": layers.render.train_on,
+        "tokenizer": layers.tokenize.tokenizer,
+        "add_bos": layers.tokenize.add_bos,
+        "add_eos": layers.tokenize.add_eos,
+        "max_length": layers.truncate.max_len,
+        "overlength_policy": layers.truncate.policy.value,
+        "batch_size": layers.batches.batch_size,
+        "epochs": layers.batches.epochs,
+        "seed": layers.batches.seed,
+    }
 
 
 class EmitPass:
-    name = "emit"
-    level = ELevel.E0
+    name = "convert-op-stream-to-recipe"
+    level = EquivalenceLevel.E0
 
-    def run(self, sel: SelectResult, am: AnalysisManager, opts: dict) -> Outcome:
-        p = sel.program
-        obl: list[Obligation] = []
-
-        sched_name = _SCHED_NAMES.get(type(p.lr))
-        if sched_name is None:
+    def run(self, selected: SelectResult, analyses: AnalysisManager, options: dict) -> Outcome:
+        program = selected.program
+        schedule_name = _SCHEDULE_NAMES.get(type(program.lr))
+        if schedule_name is None:
             return Outcome.refused(
-                f"schedule {type(p.lr).__name__} not on the recipe surface "
-                "(run sched-approx first if the warmup is degenerate)",
-                p.lr,
+                f"schedule {type(program.lr).__name__} not on the recipe surface "
+                f"(run {ScheduleFoldWarmupPass.name} first if the warmup is degenerate)",
+                program.lr,
             )
-        base_lr = p.lr.base  # type: ignore[union-attr]
-
-        if p.adapter is None:
-            obl.append(
-                Obligation(
-                    "surface",
-                    "adapter",
-                    "full finetune: tinker clients are LoRA-only; supply a rank",
-                )
-            )
-            lora_rank = None
-        else:
-            lora_rank = p.adapter.r
-            if p.adapter.alpha != p.adapter.r:
-                obl.append(
-                    Obligation(
-                        "surface",
-                        "lora_alpha",
-                        f"alpha={p.adapter.alpha} != r={p.adapter.r}; "
-                        "tinker pins its own alpha convention",
-                    )
-                )
-            if p.adapter.targets:
-                obl.append(
-                    Obligation(
-                        "surface",
-                        "lora_targets",
-                        "arbitrary target-module lists not exposed; LoraConfig has only "
-                        "coarse flags (train_mlp/train_attn/train_unembed)",
-                    )
-                )
-
-        if p.opt.wd:
-            obl.append(
-                Obligation(
-                    "recipe-gap",
-                    "weight_decay",
-                    "AdamParams.weight_decay exists; Config exposes no knob",
-                )
-            )
-        if p.opt.clip is not None:
-            obl.append(
-                Obligation(
-                    "recipe-gap",
-                    "grad_clip_norm",
-                    "AdamParams.grad_clip_norm exists; Config exposes no knob",
-                )
-            )
-
-        bs = p.stream
-        assert isinstance(bs, ir.BatchStream)
-        tr = bs.inner
-        assert isinstance(tr, ir.Truncate)
-        tok = tr.inner
-        assert isinstance(tok, ir.Tokenize)
-        ren = tok.inner
-        assert isinstance(ren, ir.Render)
-        src = ren.inner
-        assert isinstance(src, ir.SrcData)
-        dataset_spec = {
-            "source": src.ref,
-            "renderer": ren.renderer,
-            "train_on": ren.train_on,
-            "tokenizer": tok.tokenizer,
-            "add_bos": tok.add_bos,
-            "add_eos": tok.add_eos,
-            "max_length": tr.max_len,
-            "overlength_policy": tr.policy,
-            "batch_size": bs.batch_size,
-            "epochs": bs.epochs,
-            "seed": bs.seed,
-        }
-        obl.append(
+        batches = program.stream
+        assert isinstance(batches, ir.BatchStream)
+        layers = stream_layers(batches)
+        optimizer = program.opt
+        obligations = _adapter_obligations(program.adapter) + _optimizer_obligations(optimizer)
+        obligations.append(
             Obligation(
-                "dataset",
+                ObligationKind.DATASET,
                 "dataset_builder",
-                f"needs a SupervisedDatasetBuilder adapter for {src.ref}",
+                f"needs a SupervisedDatasetBuilder adapter for {layers.source.ref}",
             )
         )
-
-        kwargs = {
-            "model_name": p.model_ref,
-            "learning_rate": base_lr,
-            "lr_schedule": sched_name,
-            "num_epochs": bs.epochs,
-            "max_steps": p.horizon,
-            "save_every": sel.template.save_every,
-            "eval_every": sel.template.eval_every,
-            "adam_beta1": p.opt.b1,
-            "adam_beta2": p.opt.b2,
-            "adam_eps": p.opt.eps,
+        config_kwargs = {
+            "model_name": program.model_ref,
+            "learning_rate": program.lr.base,  # type: ignore[union-attr]
+            "lr_schedule": schedule_name,
+            "num_epochs": batches.epochs,
+            "max_steps": program.horizon,
+            "save_every": selected.template.save_every,
+            "eval_every": selected.template.eval_every,
+            "adam_beta1": optimizer.beta1,
+            "adam_beta2": optimizer.beta2,
+            "adam_eps": optimizer.eps,
         }
-        if lora_rank is not None:
-            kwargs["lora_rank"] = lora_rank
+        if program.adapter is not None:
+            config_kwargs["lora_rank"] = program.adapter.rank
         adam_params = {
-            "beta1": p.opt.b1,
-            "beta2": p.opt.b2,
-            "eps": p.opt.eps,
-            "weight_decay": p.opt.wd,
-            "grad_clip_norm": p.opt.clip if p.opt.clip is not None else 0.0,
+            "beta1": optimizer.beta1,
+            "beta2": optimizer.beta2,
+            "eps": optimizer.eps,
+            "weight_decay": optimizer.weight_decay,
+            "grad_clip_norm": optimizer.grad_clip_norm if optimizer.grad_clip_norm is not None else 0.0,
         }
         return Outcome.changed(
             EmitResult(
-                kwargs,
-                adam_params,
-                dataset_spec,
-                tuple(obl),
-                dict(opts.get("profile", {})),
+                config_kwargs, adam_params, _dataset_spec(layers), tuple(obligations), dict(options.get("profile", {}))
             )
         )
 
 
-EMIT_PIPELINE = "select,emit"
+EMIT_PIPELINE = "convert-trainir-to-op-stream,convert-op-stream-to-recipe"
 
 
 def emit_registry() -> dict:
-    reg = default_registry()
-    for p in (SelectPass(), EmitPass()):
-        reg[p.name] = p
-    return reg
+    registry = default_registry()
+    for pass_ in (SelectPass(), EmitPass()):
+        registry[pass_.name] = pass_
+    return registry

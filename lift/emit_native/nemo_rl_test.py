@@ -9,17 +9,17 @@ from lift import ir
 from lift.emit_native.nemo_rl import EmitNativeNemoRLPass, NativeEmission
 from lift.frontends.nemo_rl import elaborate_sft
 from lift.passes import default_registry
-from lift.pm import PassManager
+from lift.pass_manager import PassManager
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "..", "testdata", "nemo_rl_sft.yaml")
 
 
 def _emit_native(lifted):
     reg = default_registry()
-    reg["emit-native-nemo-rl"] = EmitNativeNemoRLPass(
+    reg["convert-trainir-to-nemo-rl"] = EmitNativeNemoRLPass(
         profile=lifted.profile, assets=lifted.assets
     )
-    return PassManager("emit-native-nemo-rl", reg).run(lifted.program)
+    return PassManager("convert-trainir-to-nemo-rl", reg).run(lifted.program)
 
 
 def test_semantic_round_trip(tmp_path):
@@ -39,28 +39,28 @@ def test_rightward_i_ledger_linear_schedule_refused():
     lifted = elaborate_sft(FIXTURE)
     prog = replace(lifted.program, lr=ir.LinearLR(5e-6))
     reg = default_registry()
-    reg["emit-native-nemo-rl"] = EmitNativeNemoRLPass(lifted.profile, lifted.assets)
-    _, rpt = PassManager("emit-native-nemo-rl", reg).run(prog)
+    reg["convert-trainir-to-nemo-rl"] = EmitNativeNemoRLPass(lifted.profile, lifted.assets)
+    _, rpt = PassManager("convert-trainir-to-nemo-rl", reg).run(prog)
     assert rpt.stopped and "no LR scheduler" in rpt.records[0].refusal.reason
 
 
 def test_rightward_i_ledger_weighted_loss_refused():
     lifted = elaborate_sft(FIXTURE)
-    weighted = ir.Reduce(ir.Agg.SUM, None, ir.Tokens(), ir.PerTok("ce"), ir.W())
+    weighted = ir.Reduce(ir.Agg.SUM, None, ir.Tokens(), ir.PerTokenLoss("ce"), ir.DataWeight())
     prog = replace(lifted.program, loss=weighted)  # pure sum, no global-mean fold
     reg = default_registry()
-    reg["emit-native-nemo-rl"] = EmitNativeNemoRLPass(lifted.profile, lifted.assets)
-    _, rpt = PassManager("emit-native-nemo-rl", reg).run(prog)
+    reg["convert-trainir-to-nemo-rl"] = EmitNativeNemoRLPass(lifted.profile, lifted.assets)
+    _, rpt = PassManager("convert-trainir-to-nemo-rl", reg).run(prog)
     assert rpt.stopped and "NLLLoss" in rpt.records[0].refusal.reason
 
 
 def test_canonicalized_loss_form_also_accepted():
     lifted = elaborate_sft(FIXTURE)
-    prog, rpt0 = PassManager("norm-canon", default_registry()).run(lifted.program)
+    prog, rpt0 = PassManager("loss-canonicalize", default_registry()).run(lifted.program)
     assert not rpt0.stopped
     reg = default_registry()
-    reg["emit-native-nemo-rl"] = EmitNativeNemoRLPass(lifted.profile, lifted.assets)
-    out, rpt = PassManager("emit-native-nemo-rl", reg).run(prog)
+    reg["convert-trainir-to-nemo-rl"] = EmitNativeNemoRLPass(lifted.profile, lifted.assets)
+    out, rpt = PassManager("convert-trainir-to-nemo-rl", reg).run(prog)
     assert not rpt.stopped and isinstance(out, NativeEmission)
 
 
@@ -71,6 +71,6 @@ def test_truncate_policy_mismatch_refused():
         lifted.program, stream=replace(bs, inner=replace(bs.inner, policy="truncate"))
     )
     reg = default_registry()
-    reg["emit-native-nemo-rl"] = EmitNativeNemoRLPass(lifted.profile, lifted.assets)
-    _, rpt = PassManager("emit-native-nemo-rl", reg).run(prog)
+    reg["convert-trainir-to-nemo-rl"] = EmitNativeNemoRLPass(lifted.profile, lifted.assets)
+    _, rpt = PassManager("convert-trainir-to-nemo-rl", reg).run(prog)
     assert rpt.stopped and "overlength" in rpt.records[0].refusal.reason

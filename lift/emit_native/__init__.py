@@ -1,8 +1,8 @@
-"""Native emitters: TrainIR (+ LoweringProfile + assets) -> a framework's
-native config. The reverse direction of the lift (specs/015-lift/BIDIR.md).
+"""Native emitters: a TrainIR Program, with the profile and the assets of its
+lift, -> a framework's native config. The reverse direction of a front-end.
 
-Each emitter reads the same per-framework semantic table right-to-left:
-P-values come from the term, X-values from the profile (or the framework's
-default profile), and refusals mark the direction's I-ledger (e.g. weighted
-losses that NLLLoss cannot express).
+An emitter reads the front-end's table from the program back to the config:
+the program decides the knobs it holds, the profile gives the execution knobs,
+and a program the framework cannot express is refused (a weighted loss that
+NLLLoss cannot compute, for one).
 """

@@ -1,11 +1,13 @@
-"""Certificate assembly for a lifted program (translation validation,
-specs/015-lift/DESIGN.md §5). Stage A (stream identity) is CPU-side and
-lives in adapter.py; Stage B (training semantics on the frozen stream)
-reuses the 008/013 gate machinery on pods. This module owns the fingerprint
-utilities and the certificate record; the GPU driver binds at run time.
+"""The certificate of a lifted program: the record that a run of the emitted
+program was compared with a run of the source config.
 
-Rule: the certificate's measured level must equal the compilation report's
-pass-derived guarantee — a mismatch is a compiler bug by definition.
+The first stage, stream identity, needs no GPU and lives in adapter.py. The
+second compares training on the same frozen stream and is driven from
+outside this package; this module holds the stream fingerprint and the
+certificate record that driver fills.
+
+The level a certificate measures must equal the level the compilation report
+claims from its passes. A difference is a compiler bug.
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
+from enum import StrEnum
 
 
 @dataclass(frozen=True)
@@ -22,26 +25,40 @@ class StepFingerprint:
 
 
 def stream_fingerprint(batches: list[list[tuple[tuple[int, ...], tuple[int, ...]]]]):
-    """Per-step (token count, loss-token count) — the step-0 entry is the
-    38,055/27,067-style identity every arm must reproduce."""
+    """Per step, the token count and the loss-token count of its batch. Two
+    runs on the same stream agree on every step."""
     return [
         StepFingerprint(
-            num_tokens=sum(len(ids) for ids, _ in b),
-            num_loss_tokens=sum(sum(m) for _, m in b),
+            num_tokens=sum(len(token_ids) for token_ids, _ in batch),
+            num_loss_tokens=sum(sum(loss_mask) for _, loss_mask in batch),
         )
-        for b in batches
+        for batch in batches
     ]
 
 
-def fingerprint_digest(fps: list[StepFingerprint]) -> str:
-    body = json.dumps([[f.num_tokens, f.num_loss_tokens] for f in fps])
+def fingerprint_digest(fingerprints: list[StepFingerprint]) -> str:
+    body = json.dumps([[step.num_tokens, step.num_loss_tokens] for step in fingerprints])
     return hashlib.sha256(body.encode()).hexdigest()[:16]
+
+
+class CheckName(StrEnum):
+    STREAM_IDENTITY = "stream-identity"
+    STEP0_FINGERPRINT = "step0-fingerprint"
+    LOGPROB_PARITY = "logprob-parity"
+    ENDPOINT = "endpoint"
+
+
+class Verdict(StrEnum):
+    PASS = "PASS"
+    FAIL = "FAIL"
+    DECLARED_TRANSFORM = "DECLARED-T"  # differs, by a transform the ledger declares
+    SKIPPED = "SKIPPED"
 
 
 @dataclass
 class Check:
-    name: str  # "stream-identity" | "step0-fingerprint" | "logprob-parity" | "endpoint"
-    verdict: str  # "PASS" | "FAIL" | "DECLARED-T" | "SKIPPED"
+    name: CheckName
+    verdict: Verdict
     detail: str = ""
 
 
@@ -50,24 +67,24 @@ class Certificate:
     source: str
     program_hash: str
     pipeline: str
-    claimed_level: str  # meet of pass levels, from the CompilationReport
+    claimed_level: str  # the report's guarantee, by name ("E0")
     checks: list[Check] = field(default_factory=list)
-    measured_level: str = ""  # filled by the GPU driver
+    measured_level: str = ""  # filled by the driver of the training comparison
     obligations_waived: list[str] = field(
         default_factory=list
     )  # each waiver is a decision
 
     @property
     def consistent(self) -> bool:
-        """claimed == measured, and no FAIL. Inconsistency = compiler bug."""
+        """The measured level is the claimed one, and no check failed."""
         return self.measured_level == self.claimed_level and all(
-            c.verdict != "FAIL" for c in self.checks
+            check.verdict != Verdict.FAIL for check in self.checks
         )
 
     def to_json(self) -> str:
         return json.dumps(
             self.__dict__,
-            default=lambda o: o.__dict__,
+            default=lambda value: value.__dict__,
             indent=1,
             sort_keys=True,
         )

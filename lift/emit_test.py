@@ -5,7 +5,7 @@ import os
 from lift import ir
 from lift.emit import EMIT_PIPELINE, EmitResult, emit_registry
 from lift.frontends.nemo_rl import elaborate_sft
-from lift.pm import ELevel, PassManager
+from lift.pass_manager import EquivalenceLevel, PassManager
 
 TD = os.path.join(os.path.dirname(__file__), "testdata")
 SFT = os.path.join(TD, "nemo_rl_sft.yaml")
@@ -19,7 +19,7 @@ def _emit(path, pipeline=EMIT_PIPELINE):
 
 def test_emit_sft_yaml_kwargs_and_obligations():
     out, rpt = _emit(SFT)
-    assert not rpt.stopped and rpt.guarantee is ELevel.E0
+    assert not rpt.stopped and rpt.guarantee is EquivalenceLevel.E0
     assert isinstance(out, EmitResult)
     k = out.config_kwargs
     assert k["model_name"] == "meta-llama/Llama-3.2-1B"
@@ -43,14 +43,14 @@ def test_emit_refuses_warmup_without_approx():
     out, rpt = _emit(MEGA)
     assert rpt.stopped
     rec = rpt.records[-1]
-    assert rec.name == "emit" and rec.status == "refused"
+    assert rec.name == "convert-op-stream-to-recipe" and rec.status == "refused"
     assert "WarmupLR" in rec.refusal.reason
 
 
 def test_emit_after_sched_approx_succeeds_at_e1():
-    out, rpt = _emit(MEGA, pipeline="sched-approx,select,emit")
+    out, rpt = _emit(MEGA, pipeline="schedule-fold-warmup,convert-trainir-to-op-stream,convert-op-stream-to-recipe")
     assert not rpt.stopped
-    assert rpt.guarantee is ELevel.E1  # the fold is on the record
+    assert rpt.guarantee is EquivalenceLevel.E1  # the fold is on the record
     assert isinstance(out, EmitResult)
     assert out.config_kwargs["lr_schedule"] == "constant"
 
@@ -60,5 +60,5 @@ def test_select_refuses_open_terms():
     from dataclasses import replace
 
     open_prog = replace(prog, loss=ir.Hole("ENV", ty="x"))
-    _, rpt = PassManager("select", emit_registry()).run(open_prog)
+    _, rpt = PassManager("convert-trainir-to-op-stream", emit_registry()).run(open_prog)
     assert rpt.stopped and rpt.records[0].status == "refused"

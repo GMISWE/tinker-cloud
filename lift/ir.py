@@ -1,9 +1,14 @@
 """TrainIR: typed, immutable, content-hashed terms for lifted training programs.
 
-Semantics, judgments, and design rationale: specs/015-lift/IR.md.
-Carrier rules: frozen dataclasses, no framework imports, provenance (Loc)
-never enters the hash, no binders (Nested introduces the current group;
-CurGroup is only legal beneath it).
+A Program says what a training run computes, apart from how an engine runs it:
+the data stream, the loss, the optimizer, the learning-rate schedule and the
+points where it evaluates and saves. Two configs that lift to the same Program
+are the same training program.
+
+Carrier rules: every node is a frozen dataclass; nothing here imports a
+framework; a node's provenance (Loc) never enters its hash; there are no
+binders (Nested introduces the current group, and CurGroup is legal only
+beneath it).
 """
 
 from __future__ import annotations
@@ -12,13 +17,13 @@ import hashlib
 import json
 from collections.abc import Iterator
 from dataclasses import dataclass, fields, replace
-from enum import Enum
+from enum import Enum, StrEnum
 from typing import Union
 
 
 @dataclass(frozen=True)
 class Loc:
-    """Provenance: source file/key that elaborated this node. Excluded from hash."""
+    """Provenance: the source file and key a node was lifted from. Not hashed."""
 
     src: str = ""
     key: str = ""
@@ -32,54 +37,60 @@ class Node:
     loc: Loc  # every concrete node dataclass declares it (default NOLOC)
 
     def canon(self) -> dict:
-        out: dict = {"_": type(self).__name__}
-        for f in fields(self):  # type: ignore[arg-type]
-            if f.name == "loc":
+        """The node as plain data: its class name under "_", then every field but loc."""
+        canonical: dict = {"_": type(self).__name__}
+        for field in fields(self):  # type: ignore[arg-type]
+            if field.name == "loc":
                 continue
-            out[f.name] = _canon_val(getattr(self, f.name))
-        return out
+            canonical[field.name] = _canon_value(getattr(self, field.name))
+        return canonical
 
     @property
     def hash(self) -> str:
-        s = json.dumps(self.canon(), sort_keys=True, separators=(",", ":"))
-        return hashlib.sha256(s.encode()).hexdigest()
+        text = json.dumps(self.canon(), sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(text.encode()).hexdigest()
 
     def children(self) -> Iterator[Node]:
-        for f in fields(self):  # type: ignore[arg-type]
-            v = getattr(self, f.name)
-            if isinstance(v, Node):
-                yield v
-            elif isinstance(v, tuple):
-                for x in v:
-                    if isinstance(x, Node):
-                        yield x
+        for field in fields(self):  # type: ignore[arg-type]
+            value = getattr(self, field.name)
+            if isinstance(value, Node):
+                yield value
+            elif isinstance(value, tuple):
+                for item in value:
+                    if isinstance(item, Node):
+                        yield item
 
 
-def _canon_val(v):
-    if isinstance(v, Node):
-        return v.canon()
-    if isinstance(v, Enum):
-        return v.name
-    if isinstance(v, tuple):
-        return [_canon_val(x) for x in v]
-    if v is None or isinstance(v, (str, int, float, bool)):
-        return v
-    raise TypeError(f"non-canonicalizable value in IR: {type(v).__name__}")
+def _canon_value(value):
+    if isinstance(value, Node):
+        return value.canon()
+    if isinstance(value, StrEnum):
+        return value.value  # the same text as the plain string it compares equal to
+    if isinstance(value, Enum):
+        return value.name
+    if isinstance(value, tuple):
+        return [_canon_value(item) for item in value]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    raise TypeError(f"non-canonicalizable value in IR: {type(value).__name__}")
 
 
-def walk(n: Node) -> Iterator[Node]:
-    yield n
-    for c in n.children():
-        yield from walk(c)
+def walk(node: Node) -> Iterator[Node]:
+    """The node, then every node beneath it, depth first."""
+    yield node
+    for child in node.children():
+        yield from walk(child)
 
 
 # --- partitions and index sets -------------------------------------------------
 
 
 @dataclass(frozen=True)
-class Part(Node):
-    """A partition of the step's tokens. attr != None marks it as defined by an
-    execution attribute (micro-batch, dp shard) — the leak judgment keys on this."""
+class Partition(Node):
+    """A grouping of the step's tokens. attr names the execution attribute that
+    defines the groups (micro-batch, data-parallel shard); None means the data
+    defines them. A loss that reads an attr-defined Partition changes with how
+    the engine runs the step: the leak judgment keys on this."""
 
     name: str
     attr: str | None = None
@@ -94,7 +105,7 @@ class Tokens(Node):
 
 @dataclass(frozen=True)
 class CurGroup(Node):
-    """Tokens of the group bound by the enclosing Nested. WF: only under Nested."""
+    """Tokens of the group bound by the enclosing Nested. Legal only under Nested."""
     loc: Loc = NOLOC
 
 
@@ -106,12 +117,16 @@ Over = Union[Tokens, CurGroup]
 
 @dataclass(frozen=True)
 class Count(Node):
+    """The number of tokens in `over`."""
+
     over: Over
     loc: Loc = NOLOC
 
 
 @dataclass(frozen=True)
 class WSum(Node):
+    """The sum of the data-supplied weights over `over`."""
+
     over: Over
     loc: Loc = NOLOC
 
@@ -124,20 +139,24 @@ class Const(Node):
 
 @dataclass(frozen=True)
 class CountGroups(Node):
-    part: Part
+    """The number of groups of `part`."""
+
+    part: Partition
     loc: Loc = NOLOC
 
 
 Denom = Union[Count, WSum, Const, CountGroups]
 
 
-# --- per-token ops (registry-checked) ------------------------------------------
+# --- per-token losses ----------------------------------------------------------
 
-PER_TOK_OPS = frozenset({"ce", "logprob", "dpo", "ratio_clip"})
+PER_TOKEN_LOSS_OPS = frozenset({"ce", "logprob", "dpo", "ratio_clip"})
 
 
 @dataclass(frozen=True)
-class PerTok(Node):
+class PerTokenLoss(Node):
+    """The quantity computed at each token; `op` is one of PER_TOKEN_LOSS_OPS."""
+
     op: str
     loc: Loc = NOLOC
 
@@ -146,13 +165,13 @@ class PerTok(Node):
 
 
 @dataclass(frozen=True)
-class W(Node):
+class DataWeight(Node):
     """Data-supplied per-token weights."""
     loc: Loc = NOLOC
 
 
 @dataclass(frozen=True)
-class WScaled(Node):
+class ScaledWeight(Node):
     """base / denom, denom evaluated once over its index set."""
 
     base: Weight
@@ -160,18 +179,25 @@ class WScaled(Node):
     loc: Loc = NOLOC
 
 
+class GroupDenominator(StrEnum):
+    """What a GroupedWeight divides by, within the token's group."""
+
+    COUNT = "count"
+    WSUM = "wsum"
+
+
 @dataclass(frozen=True)
-class WGrouped(Node):
-    """base / denom(group(part) containing the token). Data-defined parts only
-    survive norm-canon; attr-defined parts here are a leak."""
+class GroupedWeight(Node):
+    """base / denominator of the group of `part` that holds the token. Only a
+    data-defined part reaches this form; an attr-defined part here is a leak."""
 
     base: Weight
-    part: Part
-    denom_kind: str  # "count" | "wsum"
+    part: Partition
+    denom_kind: GroupDenominator
     loc: Loc = NOLOC
 
 
-Weight = Union[W, WScaled, WGrouped]
+Weight = Union[DataWeight, ScaledWeight, GroupedWeight]
 
 
 # --- loss ----------------------------------------------------------------------
@@ -184,10 +210,12 @@ class Agg(Enum):
 
 @dataclass(frozen=True)
 class Reduce(Node):
+    """agg over the tokens of `over` of weight * of; denom is set iff agg is MEAN."""
+
     agg: Agg
-    denom: Denom | None  # required iff agg is MEAN
+    denom: Denom | None
     over: Over
-    of: PerTok
+    of: PerTokenLoss
     weight: Weight
     loc: Loc = NOLOC
 
@@ -197,16 +225,24 @@ class Nested(Node):
     """agg over the groups of `part` of an inner reduction over CurGroup."""
 
     agg: Agg
-    part: Part
+    part: Partition
     inner: LossExpr
     loc: Loc = NOLOC
 
 
+class HoleKind(StrEnum):
+    """Why a part of the program is missing."""
+
+    UNKNOWN = "U"  # the front-end does not know the knob
+    INEXPRESSIBLE = "I"  # the target surface cannot say it
+    ENVIRONMENT = "ENV"  # the RL environment supplies it
+
+
 @dataclass(frozen=True)
 class Hole(Node):
-    """Typed obligation: U unknown / I inexpressible / ENV the RL environment."""
+    """A part of the program still owed; `ty` describes what would fill it."""
 
-    kind: str  # "U" | "I" | "ENV"
+    kind: HoleKind
     ty: str = ""
     loc: Loc = NOLOC
 
@@ -225,6 +261,8 @@ class ConstLR(Node):
 
 @dataclass(frozen=True)
 class LinearLR(Node):
+    """Linear decay from base to end_frac * base over the horizon."""
+
     base: float
     end_frac: float = 0.0
     loc: Loc = NOLOC
@@ -232,6 +270,8 @@ class LinearLR(Node):
 
 @dataclass(frozen=True)
 class WarmupLR(Node):
+    """Linear warmup over warmup_steps into `inner`."""
+
     warmup_steps: int
     inner: Sched
     init_frac: float = 0.0  # start of warmup as a fraction of inner's base LR
@@ -243,19 +283,19 @@ Sched = Union[ConstLR, LinearLR, WarmupLR]
 
 @dataclass(frozen=True)
 class AdamW(Node):
-    b1: float = 0.9
-    b2: float = 0.95
+    beta1: float = 0.9
+    beta2: float = 0.95
     eps: float = 1e-8
-    wd: float = 0.0
-    clip: float | None = None
+    weight_decay: float = 0.0
+    grad_clip_norm: float | None = None  # None: no clipping
     loc: Loc = NOLOC
 
 
 @dataclass(frozen=True)
 class Lora(Node):
-    r: int
+    rank: int
     alpha: float
-    targets: tuple[str, ...] = ()
+    targets: tuple[str, ...] = ()  # empty: every linear layer
     loc: Loc = NOLOC
 
 
@@ -263,7 +303,9 @@ class Lora(Node):
 
 
 @dataclass(frozen=True)
-class SrcData(Node):
+class DataSource(Node):
+    """A dataset and split, written `<dataset>:<split>`."""
+
     ref: str
     loc: Loc = NOLOC
 
@@ -272,7 +314,7 @@ class SrcData(Node):
 class Render(Node):
     renderer: str
     inner: StreamExpr
-    train_on: str = "assistant"  # loss-mask rule: "assistant" | "final" | "all"
+    train_on: str = "assistant"  # loss-mask rule: a role name, "final" or "all"
     loc: Loc = NOLOC
 
 
@@ -285,14 +327,19 @@ class Tokenize(Node):
     loc: Loc = NOLOC
 
 
+class OverlengthPolicy(StrEnum):
+    """What happens to a sample longer than Truncate.max_len. The two give
+    different programs on over-length data."""
+
+    TRUNCATE = "truncate"  # cut to max_len
+    MASK_OUT = "mask_out"  # stub the sample and drop it from the loss; it keeps its batch slot
+
+
 @dataclass(frozen=True)
 class Truncate(Node):
     max_len: int
     inner: StreamExpr
-    # "truncate": cut to max_len. "mask_out": over-length samples are stubbed
-    # and removed from the loss (nemo_rl sft_processor: loss_multiplier=0) but
-    # still occupy batch slots — a DIFFERENT program from truncation.
-    policy: str = "truncate"
+    policy: OverlengthPolicy = OverlengthPolicy.TRUNCATE
     loc: Loc = NOLOC
 
 
@@ -300,91 +347,106 @@ class Truncate(Node):
 class BatchStream(Node):
     batch_size: int
     epochs: int
-    seed: int | None
+    seed: int | None  # None: no shuffle
     inner: StreamExpr
     loc: Loc = NOLOC
 
 
-StreamExpr = Union[SrcData, Render, Tokenize, Truncate, BatchStream, Hole]
+StreamExpr = Union[DataSource, Render, Tokenize, Truncate, BatchStream, Hole]
 
 
 # --- program -------------------------------------------------------------------
 
 
+class Publish(StrEnum):
+    """When the trained weights reach the sampler."""
+
+    NONE = "none"
+    ON_OPTIM_STEP = "on_optim_step"
+
+
 @dataclass(frozen=True)
-class Points(Node):
+class Checkpoints(Node):
+    """The steps at which the run evaluates, saves and publishes."""
+
     eval_every: int | None = None
     save_every: int | None = None
-    publish: str = "none"  # "none" | "on_optim_step" | ...
+    publish: Publish = Publish.NONE
     loc: Loc = NOLOC
 
 
 @dataclass(frozen=True)
 class Program(Node):
     model_ref: str
-    adapter: Lora | None
+    adapter: Lora | None  # None: full fine-tuning
     stream: StreamExpr
     loss: LossExpr
     opt: AdamW
     lr: Sched
-    horizon: int | None
-    points: Points
+    horizon: int | None  # optimizer steps; None: unbounded
+    checkpoints: Checkpoints
     loc: Loc = NOLOC
 
 
 # --- judgments -----------------------------------------------------------------
 
 
-def wf(n: Node) -> list[str]:
-    """Well-formedness. Returns errors; [] means WF. See IR.md Part II §5."""
-    errs: list[str] = []
+def well_formedness_errors(node: Node) -> list[str]:
+    """Every structural error in the term; [] means it is well formed."""
+    errors: list[str] = []
 
-    def go(x: Node, in_nested: bool):
-        if isinstance(x, CurGroup) and not in_nested:
-            errs.append("CurGroup outside Nested")
-        if isinstance(x, Reduce):
-            if x.agg is Agg.MEAN and x.denom is None:
-                errs.append("MEAN Reduce without denominator")
-            if x.agg is Agg.SUM and x.denom is not None:
-                errs.append("SUM Reduce with denominator")
-        if isinstance(x, PerTok) and x.op not in PER_TOK_OPS:
-            errs.append(f"unregistered per-token op: {x.op}")
-        if isinstance(x, Hole) and x.kind not in ("U", "I", "ENV"):
-            errs.append(f"bad hole kind: {x.kind}")
-        entered = in_nested or isinstance(x, Nested)
-        for c in x.children():
-            go(c, entered)
+    def visit(current: Node, in_nested: bool):
+        if isinstance(current, CurGroup) and not in_nested:
+            errors.append("CurGroup outside Nested")
+        if isinstance(current, Reduce):
+            if current.agg is Agg.MEAN and current.denom is None:
+                errors.append("MEAN Reduce without denominator")
+            if current.agg is Agg.SUM and current.denom is not None:
+                errors.append("SUM Reduce with denominator")
+        if isinstance(current, PerTokenLoss) and current.op not in PER_TOKEN_LOSS_OPS:
+            errors.append(f"unregistered per-token op: {current.op}")
+        if isinstance(current, Hole) and current.kind not in list(HoleKind):
+            errors.append(f"bad hole kind: {current.kind}")
+        entered = in_nested or isinstance(current, Nested)
+        for child in current.children():
+            visit(child, entered)
 
-    go(n, False)
-    return errs
+    visit(node, False)
+    return errors
 
 
-def leaks(n: Node) -> frozenset[str]:
-    """Attrs of execution-defined partitions occurring in the term (IR.md §5)."""
+def leaks(node: Node) -> frozenset[str]:
+    """The execution attributes whose partitions occur in the term."""
     return frozenset(
-        x.attr for x in walk(n) if isinstance(x, Part) and x.attr is not None
+        found.attr for found in walk(node) if isinstance(found, Partition) and found.attr is not None
     )
 
 
-def holes(n: Node) -> tuple[Hole, ...]:
-    return tuple(x for x in walk(n) if isinstance(x, Hole))
+def holes(node: Node) -> tuple[Hole, ...]:
+    return tuple(found for found in walk(node) if isinstance(found, Hole))
 
 
-def free_attrs(n: Node) -> frozenset[str]:
-    """FV over the Attr sort. Today attrs enter terms only via partitions."""
-    return leaks(n)
+def free_attrs(node: Node) -> frozenset[str]:
+    """The execution attributes the term reads. Today they enter only through partitions."""
+    return leaks(node)
 
 
 __all__ = [
     "AdamW",
     "Agg",
     "BatchStream",
+    "Checkpoints",
     "Const",
     "ConstLR",
     "Count",
     "CountGroups",
     "CurGroup",
+    "DataSource",
+    "DataWeight",
+    "GroupDenominator",
+    "GroupedWeight",
     "Hole",
+    "HoleKind",
     "LinearLR",
     "Loc",
     "Lora",
@@ -392,21 +454,19 @@ __all__ = [
     "NOLOC",
     "Nested",
     "Node",
-    "Part",
-    "PerTok",
-    "Points",
+    "OverlengthPolicy",
+    "Partition",
+    "PerTokenLoss",
     "Program",
+    "Publish",
     "Reduce",
     "Render",
+    "ScaledWeight",
     "Sched",
-    "SrcData",
     "StreamExpr",
     "Tokenize",
     "Tokens",
     "Truncate",
-    "W",
-    "WGrouped",
-    "WScaled",
     "WSum",
     "WarmupLR",
     "Weight",
@@ -415,5 +475,5 @@ __all__ = [
     "leaks",
     "replace",
     "walk",
-    "wf",
+    "well_formedness_errors",
 ]

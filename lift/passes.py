@@ -1,8 +1,10 @@
-"""Initial TrainIR passes. Semantics and refusal rules: specs/015-lift/IR.md §7.
+"""The passes over a TrainIR Program, and the pipelines built from them.
 
-norm-canon refuses on execution-defined groupings (the leak judgment) instead
-of silently normalizing them away — that refusal IS the Q1 defect-class
-detector. norm-repair is the declared, E2-graded semantic change.
+loss-canonicalize refuses a loss whose grouping the engine's execution defines,
+instead of normalizing the grouping away: such a loss changes with the
+micro-batch size, and the refusal is how that defect is found.
+loss-globalize-mean is the declared change of semantics that removes the
+grouping; it runs only when a pipeline names it.
 """
 
 from __future__ import annotations
@@ -10,117 +12,99 @@ from __future__ import annotations
 from dataclasses import replace
 
 from lift import ir
-from lift.pm import AnalysisManager, ELevel, Outcome
+from lift.pass_manager import AnalysisManager, EquivalenceLevel, Outcome, require_name
 
 
-def _denom_leak(d: ir.Node) -> ir.Part | None:
-    for x in ir.walk(d):
-        if isinstance(x, ir.Part) and x.attr is not None:
-            return x
+def _attr_partition(denominator: ir.Node) -> ir.Partition | None:
+    """The first execution-defined partition the denominator reads, if any."""
+    for node in ir.walk(denominator):
+        if isinstance(node, ir.Partition) and node.attr is not None:
+            return node
     return None
 
 
 class VerifyPass:
-    name = "wf"
-    level = ELevel.E0
+    name = "verify"
+    level = EquivalenceLevel.E0
 
-    def run(self, program: ir.Program, am: AnalysisManager, opts: dict) -> Outcome:
-        errs = am.get("wf", program)
-        return Outcome.error(*errs) if errs else Outcome.unchanged()
+    def run(self, program: ir.Program, analyses: AnalysisManager, options: dict) -> Outcome:
+        errors = analyses.get("well-formedness", program)
+        return Outcome.error(*errors) if errors else Outcome.unchanged()
 
 
-class SchedCanonPass:
-    name = "sched-canon"
-    level = ELevel.E0
+class ScheduleCanonicalizePass:
+    """A warmup of zero steps is its inner schedule."""
 
-    def run(self, program: ir.Program, am: AnalysisManager, opts: dict) -> Outcome:
-        lr = program.lr
-        if isinstance(lr, ir.WarmupLR) and lr.warmup_steps == 0:
-            return Outcome.changed(replace(program, lr=lr.inner))
+    name = "schedule-canonicalize"
+    level = EquivalenceLevel.E0
+
+    def run(self, program: ir.Program, analyses: AnalysisManager, options: dict) -> Outcome:
+        schedule = program.lr
+        if isinstance(schedule, ir.WarmupLR) and schedule.warmup_steps == 0:
+            return Outcome.changed(replace(program, lr=schedule.inner))
         return Outcome.unchanged()
 
 
-class NormCanonPass:
-    """Mean/nested forms -> weighted pure-sum. Side condition per rewrite: the
-    folded denominator/grouping must be grouping-invariant (no attr-defined
-    partition). Violation -> Refuse with the witness subterm."""
+class LossCanonicalizePass:
+    """Mean and nested losses become one weighted sum over the tokens. Each
+    rewrite needs the folded denominator or grouping to be the same however the
+    engine groups the tokens; a loss that reads an execution-defined partition
+    is refused, with the loss as witness."""
 
-    name = "norm-canon"
-    level = ELevel.E0
+    name = "loss-canonicalize"
+    level = EquivalenceLevel.E0
 
-    def run(self, program: ir.Program, am: AnalysisManager, opts: dict) -> Outcome:
+    def run(self, program: ir.Program, analyses: AnalysisManager, options: dict) -> Outcome:
         loss = program.loss
-
-        if isinstance(loss, ir.Hole) or (
-            isinstance(loss, ir.Reduce) and loss.agg is ir.Agg.SUM
-        ):
+        if isinstance(loss, ir.Hole) or (isinstance(loss, ir.Reduce) and loss.agg is ir.Agg.SUM):
             return Outcome.unchanged()
-
-        if isinstance(loss, ir.Reduce):  # MEAN over Tokens
-            bad = _denom_leak(loss.denom) if loss.denom else None
-            if bad is not None:
-                return Outcome.refused(
-                    f"denominator depends on execution attribute '{bad.attr}'", loss
-                )
-            new = ir.Reduce(
-                agg=ir.Agg.SUM,
-                denom=None,
-                over=loss.over,
-                of=loss.of,
-                weight=ir.WScaled(loss.weight, loss.denom),  # type: ignore[arg-type]
-                loc=loss.loc,
-            )
-            return Outcome.changed(replace(program, loss=new))
-
+        if isinstance(loss, ir.Reduce):  # a mean over the tokens
+            leaking = _attr_partition(loss.denom) if loss.denom else None
+            if leaking is not None:
+                return Outcome.refused(f"denominator depends on execution attribute '{leaking.attr}'", loss)
+            weight = ir.ScaledWeight(loss.weight, loss.denom)  # type: ignore[arg-type]
+            return Outcome.changed(replace(program, loss=replace(loss, agg=ir.Agg.SUM, denom=None, weight=weight)))
         if isinstance(loss, ir.Nested):
-            if loss.part.attr is not None:
-                return Outcome.refused(
-                    f"grouping depends on execution attribute '{loss.part.attr}'", loss
-                )
-            inner = loss.inner
-            if not isinstance(inner, ir.Reduce) or not isinstance(
-                inner.over, ir.CurGroup
-            ):
-                return Outcome.refused("unsupported nesting shape", loss)
-
-            weight: ir.Weight = inner.weight
-            if inner.agg is ir.Agg.MEAN:
-                if isinstance(inner.denom, ir.Count):
-                    weight = ir.WGrouped(weight, loss.part, "count")
-                elif isinstance(inner.denom, ir.WSum):
-                    weight = ir.WGrouped(weight, loss.part, "wsum")
-                else:
-                    return Outcome.refused("unsupported inner denominator", loss)
-            if loss.agg is ir.Agg.MEAN:
-                weight = ir.WScaled(weight, ir.CountGroups(loss.part))
-
-            new = ir.Reduce(
-                agg=ir.Agg.SUM,
-                denom=None,
-                over=ir.Tokens(),
-                of=inner.of,
-                weight=weight,
-                loc=loss.loc,
-            )
-            return Outcome.changed(replace(program, loss=new))
-
+            return self._canonicalize_nested(program, loss)
         return Outcome.unchanged()
 
+    def _canonicalize_nested(self, program: ir.Program, loss: ir.Nested) -> Outcome:
+        if loss.part.attr is not None:
+            return Outcome.refused(f"grouping depends on execution attribute '{loss.part.attr}'", loss)
+        inner = loss.inner
+        if not isinstance(inner, ir.Reduce) or not isinstance(inner.over, ir.CurGroup):
+            return Outcome.refused("unsupported nesting shape", loss)
 
-class NormRepairPass:
-    """Execution-grouped mean -> global mean. A DECLARED semantic change,
-    graded E2 by the certificate harness (never applied implicitly; only via
-    an explicit policy=repair:norm-repair in the pipeline)."""
+        weight: ir.Weight = inner.weight
+        if inner.agg is ir.Agg.MEAN:
+            if isinstance(inner.denom, ir.Count):
+                weight = ir.GroupedWeight(weight, loss.part, ir.GroupDenominator.COUNT)
+            elif isinstance(inner.denom, ir.WSum):
+                weight = ir.GroupedWeight(weight, loss.part, ir.GroupDenominator.WSUM)
+            else:
+                return Outcome.refused("unsupported inner denominator", loss)
+        if loss.agg is ir.Agg.MEAN:
+            weight = ir.ScaledWeight(weight, ir.CountGroups(loss.part))
+        weighted_sum = ir.Reduce(
+            agg=ir.Agg.SUM, denom=None, over=ir.Tokens(), of=inner.of, weight=weight, loc=loss.loc
+        )
+        return Outcome.changed(replace(program, loss=weighted_sum))
 
-    name = "norm-repair"
-    level = ELevel.E2
 
-    def run(self, program: ir.Program, am: AnalysisManager, opts: dict) -> Outcome:
+class LossGlobalizeMeanPass:
+    """A mean grouped by execution becomes the mean over all tokens. A declared
+    change of semantics: it runs only where a pipeline names it, as a stage or
+    as `policy=repair:loss-globalize-mean`."""
+
+    name = "loss-globalize-mean"
+    level = EquivalenceLevel.E2
+
+    def run(self, program: ir.Program, analyses: AnalysisManager, options: dict) -> Outcome:
         loss = program.loss
         if isinstance(loss, ir.Nested) and loss.part.attr is not None:
             inner = loss.inner
             if isinstance(inner, ir.Reduce):
-                new = ir.Reduce(
+                global_mean = ir.Reduce(
                     agg=ir.Agg.MEAN,
                     denom=ir.Count(ir.Tokens()),
                     over=ir.Tokens(),
@@ -128,64 +112,64 @@ class NormRepairPass:
                     weight=inner.weight,
                     loc=loss.loc,
                 )
-                return Outcome.changed(replace(program, loss=new))
+                return Outcome.changed(replace(program, loss=global_mean))
         if isinstance(loss, ir.Reduce) and loss.denom is not None:
-            bad = _denom_leak(loss.denom)
-            if bad is not None:
-                new = replace(loss, denom=ir.Count(ir.Tokens()))
-                return Outcome.changed(replace(program, loss=new))
+            if _attr_partition(loss.denom) is not None:
+                return Outcome.changed(replace(program, loss=replace(loss, denom=ir.Count(ir.Tokens()))))
         return Outcome.unchanged()
 
 
-class SchedApproxPass:
-    """Fold a DEGENERATE warmup (init_frac ~= 1 for very few steps) into its
-    inner schedule. Level E1 by declaration: the first `warmup_steps` steps see
-    an LR off by at most (1-init_frac) relative. Bound: warmup_steps *
-    (1-init_frac)/2 <= tol (default 1e-4 fractional step-LR mass). Anything
-    larger stays distinct — no silent thresholding beyond the declared tol."""
+class ScheduleFoldWarmupPass:
+    """A degenerate warmup (it starts near the full rate and lasts a few steps)
+    becomes its inner schedule. E1: the first warmup_steps steps see a rate off
+    by at most (1 - init_frac), relative. It folds only while
+    warmup_steps * (1 - init_frac) / 2 is at most the stage's `tol` (default
+    1e-4, in steps of full learning rate); a larger warmup stays."""
 
-    name = "sched-approx"
-    level = ELevel.E1
+    name = "schedule-fold-warmup"
+    level = EquivalenceLevel.E1
 
-    def run(self, program: ir.Program, am: AnalysisManager, opts: dict) -> Outcome:
-        lr = program.lr
-        tol = float(opts.get("tol", 1e-4))
-        if isinstance(lr, ir.WarmupLR):
-            mass = lr.warmup_steps * (1.0 - lr.init_frac) / 2.0
-            if 0 <= mass <= tol:
-                return Outcome.changed(replace(program, lr=lr.inner))
+    def run(self, program: ir.Program, analyses: AnalysisManager, options: dict) -> Outcome:
+        schedule = program.lr
+        tolerance = float(options.get("tol", 1e-4))
+        if isinstance(schedule, ir.WarmupLR):
+            missing_rate = schedule.warmup_steps * (1.0 - schedule.init_frac) / 2.0
+            if 0 <= missing_rate <= tolerance:
+                return Outcome.changed(replace(program, lr=schedule.inner))
         return Outcome.unchanged()
 
 
-class AnalysisPass:
-    """No-op transform that forces an analysis into the AM cache (ledger use)."""
+class RequirePass:
+    """Runs one analysis, so the manager's cache holds its result. Changes nothing."""
 
-    level = ELevel.E0
+    level = EquivalenceLevel.E0
 
     def __init__(self, analysis: str):
-        self.name = analysis
+        self.name = require_name(analysis)
         self.analysis = analysis
 
-    def run(self, program: ir.Program, am: AnalysisManager, opts: dict) -> Outcome:
-        am.get(self.analysis, program)
+    def run(self, program: ir.Program, analyses: AnalysisManager, options: dict) -> Outcome:
+        analyses.get(self.analysis, program)
         return Outcome.unchanged()
 
 
 def default_registry() -> dict:
-    ps = [
+    passes = [
         VerifyPass(),
-        SchedCanonPass(),
-        SchedApproxPass(),
-        NormCanonPass(),
-        NormRepairPass(),
-        AnalysisPass("leaks"),
-        AnalysisPass("hash"),
-        AnalysisPass("holes"),
+        ScheduleCanonicalizePass(),
+        ScheduleFoldWarmupPass(),
+        LossCanonicalizePass(),
+        LossGlobalizeMeanPass(),
+        RequirePass("leaks"),
+        RequirePass("hash"),
+        RequirePass("holes"),
     ]
-    return {p.name: p for p in ps}
+    return {pass_.name: pass_ for pass_ in passes}
 
 
-DEFAULT_PIPELINE = "wf,sched-canon,norm-canon,wf,hash"
-PERMISSIVE_PIPELINE = "wf,sched-canon,norm-canon<policy=repair:norm-repair>,wf,hash"
-LEDGER_PIPELINE = "wf,leaks,hash"
-COLLAPSE_PIPELINE = "wf,sched-canon,sched-approx,norm-canon,wf,hash"
+DEFAULT_PIPELINE = "verify,schedule-canonicalize,loss-canonicalize,verify,require<hash>"
+PERMISSIVE_PIPELINE = (
+    "verify,schedule-canonicalize,loss-canonicalize<policy=repair:loss-globalize-mean>,verify,require<hash>"
+)
+LEDGER_PIPELINE = "verify,require<leaks>,require<hash>"
+COLLAPSE_PIPELINE = "verify,schedule-canonicalize,schedule-fold-warmup,loss-canonicalize,verify,require<hash>"
