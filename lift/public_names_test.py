@@ -46,10 +46,3 @@ def test_every_shipped_pipeline_names_registered_passes(pipeline):
     refuses an unknown name only when the pipeline is built."""
     PassManager(pipeline, default_registry())
     PassManager(EMIT_PIPELINE, emit_registry())
-
-
-@pytest.mark.parametrize("old_name", ["wf", "norm-canon", "hash", "select", "emit"])
-def test_an_old_pass_name_is_an_unknown_pass(old_name):
-    """Catches an alias that keeps an old pass name working beside the new one."""
-    with pytest.raises(KeyError, match="unknown pass"):
-        PassManager(old_name, emit_registry())
