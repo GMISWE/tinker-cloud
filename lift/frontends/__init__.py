@@ -1,6 +1,5 @@
-"""Lift front-ends: parse + elaborate a framework's native config into TrainIR.
+"""Front-ends: a framework's native config -> TrainIR.
 
-Front-ends never import the framework (specs/015-lift/DESIGN.md §6): they
-parse the config text and apply a semantic table sourced from reading the
-framework's code, with the oracle + gates as the safety net.
+A front-end does not import the framework. It parses the config text and
+applies a table of what each knob means, read from the framework's code.
 """
