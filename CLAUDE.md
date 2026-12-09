@@ -64,7 +64,8 @@ A generator writes the block below from the conventions source shared by the rep
   `finally`.
 - **Every behaviour change has a test that fails before it and passes after, and every new test case names the bug it
   catches:** which regression passes every other test if it is deleted. A test of model-structure code builds one
-  case per layer type.
+  case per layer type. A rename gets no test of its own: no case asserts that an old name is gone or a new one
+  exists; the callers' imports and a grep decide that.
 - **A fix for a race, flake or hang names its reproduction** with counts before and after; **a speed, size or memory
   claim names a matched measurement.** Without them the commit says "hypothesis".
 - **A setting exists only if the caller can choose better than the code, and travels in its config object,** never as
