@@ -303,12 +303,81 @@ class Lora(Node):
 
 
 @dataclass(frozen=True)
-class DataSource(Node):
-    """A dataset and split, written `<dataset>:<split>`, and the file the
-    dataset reads when its name alone does not say which."""
+class HubSource(Node):
+    """A Hugging Face dataset: its path, its config name and one split. When a
+    local directory written by save_to_disk has that path, the loader reads
+    the directory; the term does not say which was read."""
 
-    ref: str
-    path: str | None = None
+    path: str
+    name: str | None = None  # the config name; None: the dataset's default config
+    split: str = "train"
+    loc: Loc = NOLOC
+
+
+@dataclass(frozen=True)
+class FileSource(Node):
+    """One local data file, all of its rows."""
+
+    path: str
+    loc: Loc = NOLOC
+
+
+class HoldoutPart(StrEnum):
+    TRAIN = "train"
+    HELD_OUT = "held_out"
+
+
+@dataclass(frozen=True)
+class Holdout(Node):
+    """One side of a split of `inner`: the rows are permuted with `seed`, the
+    first `size` are the held-out part and the rest the training part. `size`
+    is a row count (int) or a fraction of the rows (float below 1), as the
+    source wrote it."""
+
+    size: int | float
+    seed: int
+    part: HoldoutPart
+    inner: StreamExpr
+    loc: Loc = NOLOC
+
+
+@dataclass(frozen=True)
+class MessagesColumn(Node):
+    """The row holds its conversation in one column."""
+
+    column: str = "messages"
+    loc: Loc = NOLOC
+
+
+@dataclass(frozen=True)
+class PromptResponse(Node):
+    """Two turns: user = row[input_field], assistant = row[output_field]. With
+    messages_column_wins, rows that have a `messages` column use that column
+    and neither field is read."""
+
+    input_field: str
+    output_field: str
+    messages_column_wins: bool
+    loc: Loc = NOLOC
+
+
+@dataclass(frozen=True)
+class NamedMapping(Node):
+    """A mapping fixed in a framework's code. Equal names are equal mappings."""
+
+    name: str
+    loc: Loc = NOLOC
+
+
+RowMapping = Union[MessagesColumn, PromptResponse, NamedMapping]
+
+
+@dataclass(frozen=True)
+class Conversations(Node):
+    """The rows of `inner`, each turned into a conversation by `mapping`."""
+
+    mapping: RowMapping
+    inner: StreamExpr
     loc: Loc = NOLOC
 
 
@@ -354,7 +423,7 @@ class BatchStream(Node):
     loc: Loc = NOLOC
 
 
-StreamExpr = Union[DataSource, Render, Tokenize, Truncate, BatchStream, Hole]
+StreamExpr = Union[HubSource, FileSource, Holdout, Conversations, Render, Tokenize, Truncate, BatchStream, Hole]
 
 
 # --- program -------------------------------------------------------------------
@@ -440,29 +509,37 @@ __all__ = [
     "Checkpoints",
     "Const",
     "ConstLR",
+    "Conversations",
     "Count",
     "CountGroups",
     "CurGroup",
-    "DataSource",
     "DataWeight",
+    "FileSource",
     "GroupDenominator",
     "GroupedWeight",
+    "Holdout",
+    "HoldoutPart",
     "Hole",
     "HoleKind",
+    "HubSource",
     "LinearLR",
     "Loc",
     "Lora",
     "LossExpr",
+    "MessagesColumn",
     "NOLOC",
+    "NamedMapping",
     "Nested",
     "Node",
     "OverlengthPolicy",
     "Partition",
     "PerTokenLoss",
     "Program",
+    "PromptResponse",
     "Publish",
     "Reduce",
     "Render",
+    "RowMapping",
     "ScaledWeight",
     "Sched",
     "StreamExpr",

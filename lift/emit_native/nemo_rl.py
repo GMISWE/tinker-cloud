@@ -7,7 +7,10 @@ back to the config. What the framework cannot express is refused:
 - the DTensor SFT path has no learning-rate scheduler, so only a constant rate
   has a config (the cookbook's default "linear" does not);
 - Truncate.policy must be mask_out: that is what the framework does with an
-  over-length sample, and a program that truncates differs on such data.
+  over-length sample, and a program that truncates differs on such data;
+- the conversations must be what one of the framework's dataset classes the
+  front-end knows yields from that source, less the rows that class can hold
+  out (_dataset_config lists the cases).
 """
 
 from __future__ import annotations
@@ -19,6 +22,15 @@ import yaml
 
 from lift import ir
 from lift.pass_manager import AnalysisManager, EquivalenceLevel, Outcome
+from lift.frontends.nemo_rl import (
+    DEFAULT_HOLDOUT_SEED,
+    OPENMATHINSTRUCT2_HUB_PATH,
+    OPENMATHINSTRUCT2_INPUT_FIELD,
+    OPENMATHINSTRUCT2_SPLITS,
+    SQUAD_HUB_PATH,
+    SQUAD_MAPPING,
+    is_data_file,
+)
 from lift.stream import StreamLayers, stream_layers
 
 
@@ -63,9 +75,54 @@ def _nest(flat: dict) -> dict:
     return nested
 
 
+def _dataset_config(layers: StreamLayers) -> dict | str:
+    """The data.train mapping of the dataset class that yields the stream's
+    conversations, or the reason no class the front-end knows does. It holds
+    every key the class reads, None where the class's argument is None."""
+    source, mapping, holdout = layers.source, layers.conversations.mapping, layers.holdout
+    if holdout is not None and holdout.part is not ir.HoldoutPart.TRAIN:
+        return "the framework trains on the training part of a split, never on the held-out part"
+    held_out = {
+        "split_validation_size": holdout.size if holdout is not None else 0,
+        "seed": holdout.seed if holdout is not None else DEFAULT_HOLDOUT_SEED,
+    }
+    # the Hugging Face path when the source is a dataset's default config, as the fixed classes read it
+    hub_path = source.path if isinstance(source, ir.HubSource) and source.name is None else None
+    split = source.split if isinstance(source, ir.HubSource) else "train"
+    if isinstance(mapping, ir.NamedMapping):
+        if mapping.name != SQUAD_MAPPING or hub_path != SQUAD_HUB_PATH:
+            return f"no dataset class maps rows of {source.path} by {mapping.name}"
+        if holdout is not None:
+            return "the squad dataset class holds no rows out"
+        return {"dataset_name": "squad", "split": split}
+    if isinstance(mapping, ir.MessagesColumn):
+        return "no dataset class the emitter knows reads a messages column and nothing else"
+    if not isinstance(mapping, ir.PromptResponse):
+        raise TypeError(f"not a row mapping: {type(mapping).__name__}")
+    if not mapping.messages_column_wins:
+        if (
+            mapping.input_field != OPENMATHINSTRUCT2_INPUT_FIELD
+            or hub_path != OPENMATHINSTRUCT2_HUB_PATH
+            or split not in OPENMATHINSTRUCT2_SPLITS
+        ):
+            return "only the OpenMathInstruct-2 class maps two fields without looking for a messages column"
+        return {"dataset_name": "OpenMathInstruct-2", "split": split, "output_key": mapping.output_field, **held_out}
+    # ResponseDataset decides file or Hugging Face path by the suffix alone
+    if isinstance(source, ir.FileSource) != is_data_file(source.path):
+        return f"the framework reads {source.path} as the other kind of source, by its suffix"
+    return {
+        "dataset_name": "ResponseDataset",
+        "data_path": source.path,
+        "subset": source.name if isinstance(source, ir.HubSource) else None,
+        "split": split,
+        "input_key": mapping.input_field,
+        "output_key": mapping.output_field,
+        **held_out,
+    }
+
+
 def _flat_config(program: ir.Program, layers: StreamLayers) -> dict:
-    """The config keys the program decides, chat template and adapter apart."""
-    dataset_name, _, split = layers.source.ref.rpartition(":")
+    """The config keys the program decides, apart from the chat template, the adapter and the training dataset."""
     optimizer, checkpoints, batches = program.opt, program.checkpoints, layers.batches
     flat: dict = {
         "policy.model_name": program.model_ref,
@@ -77,8 +134,6 @@ def _flat_config(program: ir.Program, layers: StreamLayers) -> dict:
         "policy.optimizer.kwargs.betas": [optimizer.beta1, optimizer.beta2],
         "policy.optimizer.kwargs.eps": optimizer.eps,
         "policy.max_grad_norm": optimizer.grad_clip_norm,
-        "data.train.dataset_name": dataset_name,
-        "data.train.split": split,
         "data.add_bos": layers.tokenize.add_bos,
         "data.add_eos": layers.tokenize.add_eos,
         "data.max_input_seq_length": layers.truncate.max_len,
@@ -87,8 +142,6 @@ def _flat_config(program: ir.Program, layers: StreamLayers) -> dict:
         "sft.max_num_steps": program.horizon,
         "checkpointing.enabled": checkpoints.save_every is not None,
     }
-    if layers.source.path is not None:
-        flat["data.train.data_path"] = layers.source.path
     if batches.seed is not None:
         flat["sft.seed"] = batches.seed
     if checkpoints.eval_every is not None:
@@ -142,6 +195,9 @@ class EmitNativeNemoRLPass:
                 "inherent stub+mask_out behavior on over-length data",
                 layers.truncate,
             )
+        dataset_config = _dataset_config(layers)
+        if isinstance(dataset_config, str):
+            return Outcome.refused(dataset_config, layers.conversations)
         flat = _flat_config(program, layers)
         renderer = layers.render.renderer
         if renderer.startswith("jinja:"):
@@ -151,8 +207,13 @@ class EmitNativeNemoRLPass:
             flat["policy.tokenizer.chat_template"] = template_text
         if program.adapter is not None:
             flat.update(_adapter_config(program.adapter))
-        # execution knobs verbatim from the profile; a key the program decides wins
-        merged = {**self.profile, **flat}
-        merged = {key: value for key, value in merged.items() if value is not None}
+        # execution knobs verbatim from the profile; a key the program decides wins, and the
+        # training dataset is the program's alone
+        profile = {key: value for key, value in self.profile.items() if not key.startswith("data.train.")}
+        merged = {key: value for key, value in {**profile, **flat}.items() if value is not None}
+        for key, value in dataset_config.items():
+            # a null is written only where a data.default value would decide the key otherwise
+            if value is not None or f"data.default.{key}" in merged:
+                merged[f"data.train.{key}"] = value
         yaml_text = yaml.safe_dump(_nest(merged), sort_keys=True, default_flow_style=False)
         return Outcome.changed(NativeEmission("nemo_rl", merged, yaml_text))

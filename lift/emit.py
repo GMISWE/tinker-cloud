@@ -159,7 +159,8 @@ def _optimizer_obligations(optimizer: ir.AdamW) -> list[Obligation]:
 
 def _dataset_spec(layers: StreamLayers) -> dict:
     spec = {
-        "source": layers.source.ref,
+        "source": layers.source.canon(),
+        "conversations": layers.conversations.mapping.canon(),
         "renderer": layers.render.renderer,
         "train_on": layers.render.train_on,
         "tokenizer": layers.tokenize.tokenizer,
@@ -171,8 +172,9 @@ def _dataset_spec(layers: StreamLayers) -> dict:
         "epochs": layers.batches.epochs,
         "seed": layers.batches.seed,
     }
-    if layers.source.path is not None:
-        spec["data_path"] = layers.source.path
+    if layers.holdout is not None:
+        holdout = layers.holdout
+        spec["holdout"] = {"size": holdout.size, "seed": holdout.seed, "part": holdout.part.value}
     return spec
 
 
@@ -198,7 +200,7 @@ class EmitPass:
             Obligation(
                 ObligationKind.DATASET,
                 "dataset_builder",
-                f"needs a SupervisedDatasetBuilder adapter for {layers.source.ref}",
+                f"needs a SupervisedDatasetBuilder adapter for {layers.source.path}",
             )
         )
         config_kwargs = {

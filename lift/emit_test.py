@@ -35,7 +35,7 @@ def test_emit_sft_yaml_kwargs_and_obligations():
     assert ("recipe-gap", "grad_clip_norm") in kinds
     assert ("dataset", "dataset_builder") in kinds
     assert not out.runnable
-    assert out.dataset_spec["source"] == "squad:train"
+    assert out.dataset_spec["source"] == {"_": "HubSource", "path": "rajpurkar/squad", "name": None, "split": "train"}
     assert out.dataset_spec["batch_size"] == 32
 
 

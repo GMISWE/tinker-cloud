@@ -14,7 +14,7 @@ def _prog(loss: ir.LossExpr) -> ir.Program:
             1,
             0,
             ir.Truncate(
-                4096, ir.Tokenize("qwen", ir.Render("chat", ir.DataSource("norobots")))
+                4096, ir.Tokenize("qwen", ir.Render("chat", ir.Conversations(ir.MessagesColumn(), ir.HubSource("norobots"))))
             ),
         ),
         loss=loss,
