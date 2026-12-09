@@ -283,33 +283,154 @@ def _train_dataset_key(knobs: _Knobs, name: str) -> str | None:
     return None
 
 
-def _data_source(knobs: _Knobs) -> ir.DataSource:
-    # the name picks the dataset class (load_response_dataset, nemo_rl/data/datasets/response_datasets)
+# What the front-end knows of NeMo RL's dataset classes; the native emitter reads the same names.
+# A data_path with one of these suffixes is read as one local file (FILEEXT2TYPE,
+# nemo_rl/data/datasets/utils.py); any other is a Hugging Face path.
+DATA_FILE_SUFFIXES = (".arrow", ".csv", ".json", ".jsonl", ".parquet", ".txt")
+SQUAD_HUB_PATH = "rajpurkar/squad"  # response_datasets/squad.py
+# SquadDataset.format_data: system = context, user = question, assistant = answers.text[0]
+SQUAD_MAPPING = "nemo_rl.squad"
+OPENMATHINSTRUCT2_HUB_PATH = "nvidia/OpenMathInstruct-2"  # response_datasets/openmathinstruct2.py
+OPENMATHINSTRUCT2_INPUT_FIELD = "problem"
+OPENMATHINSTRUCT2_SPLITS = ("train", "train_1M", "train_2M", "train_5M")
+DEFAULT_HOLDOUT_SEED = 42  # the seed default of both classes that hold rows out
+
+
+def is_data_file(data_path: str) -> bool:
+    return os.path.splitext(data_path)[-1] in DATA_FILE_SUFFIXES
+
+
+def _class_key(knobs: _Knobs, name: str, default, note: str, kind: type | tuple[type, ...] = object):
+    """The value of a dataset key the class reads: the config's, recorded as a
+    program knob, or the class's `default` when the config lacks the key. NeMo
+    RL fills a default only for an absent key (update_single_dataset_config)
+    and hands an explicit null to the class, so a null is refused here, as is
+    a value that is not of `kind`."""
+    key = _train_dataset_key(knobs, name)
+    if key is None:
+        return default
+    value = knobs.take(key)
+    if value is None:
+        raise LiftError(f"{knobs.source}: {key} is null; NeMo RL passes the null to the dataset class")
+    if isinstance(value, bool) or not isinstance(value, kind):
+        raise LiftError(f"{knobs.source}: {key} is {value!r}, of type {type(value).__name__}")
+    return knobs.program(key, value, note)
+
+
+def _inert_keys(knobs: _Knobs, names: tuple[str, ...], reader: str) -> None:
+    """Dataset keys the class accepts and does not read."""
+    for name in names:
+        key = _train_dataset_key(knobs, name)
+        if key:
+            knobs.execution(key, knobs.take(key), f"inert ({reader} does not read it)")
+
+
+def _split(knobs: _Knobs, default: str, null_is_default: bool) -> tuple[str, str]:
+    """The key that decides the split and the split, recorded once as a program
+    knob, whether or not the config sets it."""
+    key = _train_dataset_key(knobs, "split") or "data.train.split"
+    value = knobs.take(key)
+    if null_is_default:
+        # load_dataset_from_path tests the split for truth: "" is no split either
+        value = value or default
+    elif value is None:
+        if key in knobs.flat:
+            raise LiftError(f"{knobs.source}: {key} is null; the dataset class indexes the splits with it")
+        value = default
+    return key, knobs.program(key, value)
+
+
+def _less_held_out(knobs: _Knobs, source: ir.HubSource | ir.FileSource, default_size: float) -> ir.StreamExpr:
+    """`source` less the rows the class holds out for validation
+    (RawDataset.split_train_validation: train_test_split(test_size, seed), only
+    when the size is above 0; a size of 1 or more is a row count)."""
+    size = _class_key(knobs, "split_validation_size", default_size, "rows held out of training", kind=(int, float))
+    if not size > 0:  # as upstream tests it: a NaN is no split either
+        _inert_keys(knobs, ("seed",), "no rows are held out, so the class")
+        return source
+    seed = _class_key(knobs, "seed", DEFAULT_HOLDOUT_SEED, "seed of the held-out split", kind=int)
+    return ir.Holdout(int(size) if size >= 1 else float(size), seed, ir.HoldoutPart.TRAIN, source)
+
+
+def _squad(knobs: _Knobs) -> ir.Conversations:
+    _, split = _split(knobs, "train", null_is_default=False)
+    _inert_keys(knobs, ("data_path", "subset", "input_key", "output_key", "split_validation_size", "seed"), "squad")
+    source = ir.HubSource(SQUAD_HUB_PATH, None, split, loc=knobs.loc("data.train"))
+    return ir.Conversations(ir.NamedMapping(SQUAD_MAPPING), source)
+
+
+def _openmathinstruct2(knobs: _Knobs) -> ir.Conversations:
+    split_key, split = _split(knobs, "train_1M", null_is_default=False)
+    if split not in OPENMATHINSTRUCT2_SPLITS:
+        raise LiftError(
+            f"{knobs.source}: {split_key} is {split!r}; OpenMathInstruct-2 has {', '.join(OPENMATHINSTRUCT2_SPLITS)}"
+        )
+    output_field = _class_key(knobs, "output_key", "expected_answer", "the assistant turn's field", kind=str)
+    _inert_keys(knobs, ("data_path", "subset", "input_key"), "OpenMathInstruct-2")
+    source = ir.HubSource(OPENMATHINSTRUCT2_HUB_PATH, None, split, loc=knobs.loc("data.train"))
+    mapping = ir.PromptResponse(OPENMATHINSTRUCT2_INPUT_FIELD, output_field, messages_column_wins=False)
+    return ir.Conversations(mapping, _less_held_out(knobs, source, default_size=0.05))
+
+
+def _response_dataset(knobs: _Knobs) -> ir.Conversations:
+    data_path = _class_key(knobs, "data_path", None, "the file or Hugging Face dataset the class reads", kind=str)
+    if data_path is None:
+        raise LiftError(f"{knobs.source}: dataset_name ResponseDataset needs data.train.data_path")
+    subset_key = _train_dataset_key(knobs, "subset")
+    subset = knobs.program(subset_key, knobs.take(subset_key), "Hugging Face config name") if subset_key else None
+    split_key, split = _split(knobs, "train", null_is_default=True)
+    source: ir.HubSource | ir.FileSource
+    if is_data_file(data_path):
+        if subset is not None:  # load_dataset_from_path asserts it, "" included
+            raise LiftError(f"{knobs.source}: {subset_key} is set for the data file {data_path}; NeMo RL refuses it")
+        if split != "train":
+            raise LiftError(
+                f"{knobs.source}: {split_key} is {split!r} for the data file {data_path}; a file has only train"
+            )
+        source = ir.FileSource(data_path, loc=knobs.loc("data.train"))
+    else:
+        # for a Hugging Face path the loader tests the subset for truth: "" is no config name
+        source = ir.HubSource(data_path, subset or None, split, loc=knobs.loc("data.train"))
+    mapping = ir.PromptResponse(
+        _class_key(knobs, "input_key", "input", "the user turn's field", kind=str),
+        _class_key(knobs, "output_key", "output", "the assistant turn's field", kind=str),
+        messages_column_wins=True,  # ResponseDataset.__init__ maps only rows without a messages column
+    )
+    return ir.Conversations(mapping, _less_held_out(knobs, source, default_size=0))
+
+
+# dataset_name -> the conversations its class yields. NeMo RL's registry (DATASET_REGISTRY,
+# nemo_rl/data/datasets/response_datasets) holds more names; one not listed here is an unknown knob.
+_DATASET_CLASSES = {
+    "squad": _squad,
+    "OpenMathInstruct-2": _openmathinstruct2,
+    "ResponseDataset": _response_dataset,
+}
+
+
+def _training_dataset(knobs: _Knobs) -> ir.StreamExpr:
+    if isinstance(knobs.flat.get("data.train"), list):
+        # NeMo RL concatenates the list's datasets (merge_datasets); the term has no node for that
+        knobs.unknown("data.train", knobs.take("data.train"), "several datasets, concatenated")
+        return ir.Hole(ir.HoleKind.UNKNOWN, ty="conversations of several datasets", loc=knobs.loc("data.train"))
     name_key = _train_dataset_key(knobs, "dataset_name")
     dataset_name = knobs.take(name_key) if name_key else None
     if dataset_name is None:
         raise LiftError(f"{knobs.source}: no dataset name in data.train.dataset_name or data.default.dataset_name")
+    if dataset_name not in _DATASET_CLASSES:
+        knobs.unknown(name_key, dataset_name, "dataset class not in the front-end's table")
+        return ir.Hole(ir.HoleKind.UNKNOWN, ty=f"conversations of {dataset_name}", loc=knobs.loc(name_key))
     knobs.program(name_key, dataset_name)
-    data_path = None
-    path_key = _train_dataset_key(knobs, "data_path")
-    if path_key:
-        data_path = knobs.program(path_key, knobs.take(path_key), "the file the dataset class reads")
-    split_key = _train_dataset_key(knobs, "split") or "data.train.split"
-    split = knobs.program(split_key, knobs.take(split_key) or "train")
-    # ResponseDataset's field mapping and derived-split knobs (docs/guides/sft.md)
-    for name in ("input_key", "output_key", "seed"):
-        key = _train_dataset_key(knobs, name)
-        value = knobs.take(key) if key else None
-        if value is not None:
-            knobs.program(key, value, "dataset field/split-seed mapping")
-    size_key = _train_dataset_key(knobs, "split_validation_size")
-    validation_size = knobs.take(size_key) if size_key else None
-    if validation_size is not None:
-        knobs.transform(size_key, validation_size, "derived val split -> eval data spec")
+    return _DATASET_CLASSES[dataset_name](knobs)
+
+
+def _conversations(knobs: _Knobs) -> ir.StreamExpr:
+    """The training conversations, or a hole for a dataset the table above does not hold."""
+    conversations = _training_dataset(knobs)
     if "data.validation" in knobs.unread and knobs.flat["data.validation"] is None:
         knobs.take("data.validation")
         knobs.program("data.validation", None, "val derived from train split")
-    return ir.DataSource(f"{dataset_name}:{split}", path=data_path, loc=knobs.loc("data.train"))
+    return conversations
 
 
 def _renderer(knobs: _Knobs) -> str:
@@ -372,9 +493,9 @@ def _processor(knobs: _Knobs) -> None:
 
 
 def _stream(knobs: _Knobs, model: str) -> ir.BatchStream:
-    source = _data_source(knobs)
+    conversations = _conversations(knobs)
     # roles_to_train_on defaults to ["assistant"] (llm_message_utils.py:150)
-    rendered = ir.Render(_renderer(knobs), source, train_on="assistant")
+    rendered = ir.Render(_renderer(knobs), conversations, train_on="assistant")
     truncated = _tokenize_and_truncate(knobs, model, rendered)
     batch_size = knobs.program(
         "policy.train_global_batch_size", knobs.take("policy.train_global_batch_size", required=True)

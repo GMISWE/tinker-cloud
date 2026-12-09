@@ -1,6 +1,8 @@
-"""What lift prints and emits for the three test configs, pinned as digests read
-before the rework that renamed the IR. None of these outputs reads an IR name,
-so a rename or a restructuring that changes one has changed behaviour."""
+"""What lift prints and emits for the three test configs, pinned as digests. The
+ledger, the profile and the native yaml read no IR name, so a rename or a
+restructuring that changes one has changed behaviour. The recipe's dataset spec
+holds the source and mapping nodes in canonical form, so its digest also changes
+when one of those nodes is renamed."""
 
 import hashlib
 import json
@@ -20,9 +22,9 @@ REFUSED = "refused"
 
 # config -> (ledger, profile, EmitResult hash, native yaml hash), each cut to 16 hex digits
 DIGESTS = {
-    "nemo_rl_sft.yaml": ("17031f2c615f4ca9", "1636c593384f5ac9", "67c5906ea1828ff7", "c26671ca09480309"),
-    "sft_openmathinstruct2.yaml": ("27901833a2edc64d", "461dc16f1d1c7974", "bb73affa9ba0a2fe", "ddfafc4ea9b29900"),
-    "sft_openmathinstruct2_megatron.yaml": ("faf77fa3157b4709", "9e0adeddf646a106", REFUSED, REFUSED),
+    "nemo_rl_sft.yaml": ("17031f2c615f4ca9", "1636c593384f5ac9", "5b588f7367f99814", "c26671ca09480309"),
+    "sft_openmathinstruct2.yaml": ("2e61aee739c7200e", "461dc16f1d1c7974", "dcde14f1e3547aeb", "445fe29a80ebf299"),
+    "sft_openmathinstruct2_megatron.yaml": ("8b30345cbe92f668", "9e0adeddf646a106", REFUSED, REFUSED),
 }
 
 
@@ -59,8 +61,8 @@ def test_the_coverage_table_prints_what_it_did():
     assert lines[0] == "| config | algo | status | E | P/X/T/I/U | blockers |"
     assert lines[2:5] == [
         "| nemo_rl_sft.yaml | sft | lifted | E0 | 29/121/4/0/0 |  |",
-        "| sft_openmathinstruct2.yaml | sft | lifted | E0 | 31/43/6/0/0 |  |",
-        "| sft_openmathinstruct2_megatron.yaml | sft | lifted | E0 | 37/82/6/0/0 |  |",
+        "| sft_openmathinstruct2.yaml | sft | lifted | E0 | 32/43/5/0/0 |  |",
+        "| sft_openmathinstruct2_megatron.yaml | sft | lifted | E0 | 38/82/5/0/0 |  |",
     ]
     assert lines[6].startswith("strict (E0): lifted 3/3 -> 3 programs")
     assert lines[7].startswith("approx (E1 sched): lifted 3/3 -> 2 programs")

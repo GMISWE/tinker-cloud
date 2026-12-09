@@ -11,6 +11,7 @@ from lift.frontends.base import KnobClass, LiftResult
 from lift.frontends.nemo_rl import LiftError, elaborate_sft, load_config
 from lift.pass_manager import PassManager
 from lift.passes import default_registry
+from lift.stream import stream_layers
 
 SHIPPED = os.path.join(os.path.dirname(__file__), "..", "testdata", "nemo_rl_sft.yaml")
 
@@ -35,9 +36,9 @@ def _ledger(lifted: LiftResult) -> dict:
 def test_a_key_data_train_lacks_is_read_from_data_default(tmp_path):
     """Catches a dataset key read from data.train only: a split or a field
     mapping set once in data.default was an unknown knob that blocked emission."""
-    lifted = _lift(tmp_path, {"data_path": "/a.jsonl"}, {"dataset_name": "ResponseDataset", "split": "validation"})
+    lifted = _lift(tmp_path, {"data_path": "org/set"}, {"dataset_name": "ResponseDataset", "split": "validation"})
     assert lifted.unmapped == []
-    assert lifted.program.stream.inner.inner.inner.inner.ref == "ResponseDataset:validation"
+    assert stream_layers(lifted.program.stream).source.split == "validation"
     ledger = _ledger(lifted)
     assert ledger["data.default.dataset_name"] == (KnobClass.PROGRAM, "ResponseDataset")
     assert ledger["data.default.split"] == (KnobClass.PROGRAM, "validation")
@@ -112,19 +113,20 @@ def test_a_default_the_validation_dataset_reads_comes_back_in_the_native_config(
 def test_an_explicit_null_split_is_one_ledger_entry(tmp_path):
     """Catches a null split recorded twice, as None and as the default: the
     ledger then counted one knob as two program knobs."""
-    lifted = _lift(tmp_path, {"dataset_name": "squad", "split": None}, {})
+    lifted = _lift(tmp_path, {"dataset_name": "ResponseDataset", "data_path": "org/set", "split": None}, {})
     splits = [entry.value for entry in lifted.ledger if entry.key == "data.train.split"]
     assert splits == ["train"]
 
 
 def test_data_path_reaches_the_recipe_dataset_spec(tmp_path):
     """Catches the path dropped on the way to the tinker recipe: two configs
-    that train on two files emitted one dataset spec. A source without a path
-    emits no such key, so the specs of the shipped configs keep their hashes."""
+    that train on two files emitted one dataset spec."""
     train = {"dataset_name": "ResponseDataset", "split": "train"}
-    with_path, _ = PassManager(EMIT_PIPELINE, emit_registry()).run(
+    first, _ = PassManager(EMIT_PIPELINE, emit_registry()).run(
         _lift(tmp_path, {**train, "data_path": "/a.jsonl"}, {}).program
     )
-    without_path, _ = PassManager(EMIT_PIPELINE, emit_registry()).run(_lift(tmp_path, train, {}).program)
-    assert with_path.dataset_spec["data_path"] == "/a.jsonl"
-    assert "data_path" not in without_path.dataset_spec
+    second, _ = PassManager(EMIT_PIPELINE, emit_registry()).run(
+        _lift(tmp_path, {**train, "data_path": "/b.jsonl"}, {}).program
+    )
+    assert first.dataset_spec["source"]["path"] == "/a.jsonl"
+    assert second.dataset_spec["source"]["path"] == "/b.jsonl"

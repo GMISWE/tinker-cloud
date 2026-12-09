@@ -42,8 +42,8 @@ def test_program_fields_match_yaml():
     assert isinstance(bs, ir.BatchStream) and bs.batch_size == 32 and bs.seed == 42
     tr = bs.inner
     assert isinstance(tr, ir.Truncate) and tr.max_len == 1024
-    src = tr.inner.inner.inner
-    assert isinstance(src, ir.DataSource) and src.ref == "squad:train"
+    src = tr.inner.inner.inner.inner
+    assert isinstance(src, ir.HubSource) and (src.path, src.split) == ("rajpurkar/squad", "train")
 
 
 def test_loss_is_global_token_mean_not_microbatch_mean():
