@@ -11,7 +11,7 @@ from lift.frontends.nemo_rl import elaborate_sft
 from lift.frontends.nemo_rl_dataset_test import _lift
 from lift.pass_manager import PassManager
 from lift.passes import default_registry
-from lift.stream import stream_layers
+from lift.dataset import with_conversations
 
 SQUAD = ir.Conversations(ir.NamedMapping("nemo_rl.squad"), ir.HubSource("rajpurkar/squad"))
 TWO_FIELDS = ir.PromptResponse("input", "output", messages_column_wins=True)
@@ -44,10 +44,8 @@ def _emitted_train(lifted, program=None) -> dict:
 
 
 def _with_conversations(program: ir.Program, conversations: ir.Conversations) -> ir.Program:
-    layers = stream_layers(program.stream)
-    render = replace(layers.render, inner=conversations)
-    tokenize = replace(layers.tokenize, inner=render)
-    return replace(program, stream=replace(layers.batches, inner=replace(layers.truncate, inner=tokenize)))
+    rows = with_conversations(program.train_dataset, conversations)
+    return replace(program, train_dataset=replace(program.train_dataset, inner=rows))
 
 
 @pytest.mark.parametrize("train", ROUND_TRIPS, ids=lambda train: train["dataset_name"])
@@ -104,8 +102,8 @@ def test_round_trip_a_default_subset_does_not_reach_a_source_without_one(tmp_pat
 @pytest.mark.parametrize(
     "conversations",
     [
-        ir.Conversations(ir.MessagesColumn("chat"), ir.FileSource("/a.jsonl")),
-        ir.Conversations(ir.MessagesColumn("messages"), ir.FileSource("/a.jsonl")),
+        ir.Conversations(ir.MessagesColumn("chat"), ir.FileSource("/a.parquet")),
+        ir.Conversations(ir.MessagesColumn("messages"), ir.HubSource("org/set")),
         ir.Conversations(ir.NamedMapping("other.mapping"), ir.HubSource("rajpurkar/squad")),
         ir.Conversations(ir.NamedMapping("nemo_rl.squad"), ir.HubSource("org/other")),
         replace(SQUAD, inner=ir.Holdout(0.1, 42, ir.HoldoutPart.TRAIN, SQUAD.inner)),
@@ -115,8 +113,8 @@ def test_round_trip_a_default_subset_does_not_reach_a_source_without_one(tmp_pat
         ir.Conversations(replace(TWO_FIELDS, messages_column_wins=False), ir.FileSource("/a.jsonl")),
     ],
     ids=[
-        "messages-column-other",
-        "messages-column",
+        "messages-column-of-a-file-that-is-not-json",
+        "messages-column-of-a-hub-dataset",
         "unknown-named-mapping",
         "squad-mapping-other-source",
         "squad-holdout",

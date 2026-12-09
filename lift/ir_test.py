@@ -9,7 +9,7 @@ def _prog(loss: ir.LossExpr) -> ir.Program:
     return ir.Program(
         model_ref="Qwen/Qwen2.5-0.5B",
         adapter=ir.Lora(rank=32, alpha=32.0),
-        stream=ir.BatchStream(
+        train_dataset=ir.Batches(
             128,
             1,
             0,

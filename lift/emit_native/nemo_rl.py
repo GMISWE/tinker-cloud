@@ -10,28 +10,39 @@ back to the config. What the framework cannot express is refused:
   over-length sample, and a program that truncates differs on such data;
 - the conversations must be what one of the framework's dataset classes the
   front-end knows yields from that source, less the rows that class can hold
-  out (_dataset_config lists the cases).
+  out (_dataset_config lists the cases);
+- the evaluation dataset must be one set the framework scores with the
+  training dataset's rendering: the rows the training class holds out, or one
+  dataset of its own beside a training class that holds none out
+  (_evaluation_config lists the cases).
+
+Every dataset is written with the processor whose rules the term's Render and
+Truncate hold. The evaluation side is the term's alone: no key of it comes
+from the profile, apart from the batch size the cap is divided by.
 """
 
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import yaml
 
 from lift import ir
 from lift.pass_manager import AnalysisManager, EquivalenceLevel, Outcome
+from lift.dataset import DatasetLayers, dataset_layers, with_conversations
 from lift.frontends.nemo_rl import (
     DEFAULT_HOLDOUT_SEED,
+    OPENAI_FORMAT_FILE_SUFFIXES,
     OPENMATHINSTRUCT2_HUB_PATH,
     OPENMATHINSTRUCT2_INPUT_FIELD,
     OPENMATHINSTRUCT2_SPLITS,
+    SFT_PROCESSOR,
     SQUAD_HUB_PATH,
     SQUAD_MAPPING,
+    VAL_BATCH_SIZE_KEY,
     is_data_file,
 )
-from lift.stream import StreamLayers, stream_layers
 
 
 @dataclass(frozen=True)
@@ -75,13 +86,14 @@ def _nest(flat: dict) -> dict:
     return nested
 
 
-def _dataset_config(layers: StreamLayers) -> dict | str:
-    """The data.train mapping of the dataset class that yields the stream's
-    conversations, or the reason no class the front-end knows does. It holds
-    every key the class reads, None where the class's argument is None."""
+def _dataset_config(layers: DatasetLayers) -> dict | str:
+    """The mapping (data.train, or a data.validation dataset) of the dataset
+    class that yields the dataset's conversations, or the reason no class the
+    front-end knows does. It holds every key the class reads, None where the
+    class's argument is None."""
     source, mapping, holdout = layers.source, layers.conversations.mapping, layers.holdout
     if holdout is not None and holdout.part is not ir.HoldoutPart.TRAIN:
-        return "the framework trains on the training part of a split, never on the held-out part"
+        return "a dataset class yields the training part of its split, never the held-out part alone"
     held_out = {
         "split_validation_size": holdout.size if holdout is not None else 0,
         "seed": holdout.seed if holdout is not None else DEFAULT_HOLDOUT_SEED,
@@ -96,7 +108,23 @@ def _dataset_config(layers: StreamLayers) -> dict | str:
             return "the squad dataset class holds no rows out"
         return {"dataset_name": "squad", "split": split}
     if isinstance(mapping, ir.MessagesColumn):
-        return "no dataset class the emitter knows reads a messages column and nothing else"
+        if not isinstance(source, ir.FileSource) or not source.path.endswith(OPENAI_FORMAT_FILE_SUFFIXES):
+            return f"the openai_format class reads one JSON file, which {source.path} is not"
+        if holdout is not None:
+            return "the openai_format dataset class holds no rows out"
+        config = {
+            "dataset_name": "openai_format",
+            "data_path": source.path,
+            "chat_key": mapping.column,
+            "tool_key": mapping.tools_column,
+            "system_key": None,
+            "system_prompt": None,
+        }
+        if mapping.tools_column is not None and source.path.endswith(".jsonl"):
+            # with tools, the loader that reads a JSON-lines file line by line gives the file's
+            # rows under any library version; it cannot read a .json file that is one document
+            config["use_preserving_dataset"] = True
+        return config
     if not isinstance(mapping, ir.PromptResponse):
         raise TypeError(f"not a row mapping: {type(mapping).__name__}")
     if not mapping.messages_column_wins:
@@ -121,9 +149,79 @@ def _dataset_config(layers: StreamLayers) -> dict | str:
     }
 
 
-def _flat_config(program: ir.Program, layers: StreamLayers) -> dict:
-    """The config keys the program decides, apart from the chat template, the adapter and the training dataset."""
-    optimizer, checkpoints, batches = program.opt, program.checkpoints, layers.batches
+# The one key a null is always written for: its class default is a column name, not null.
+_NULL_IS_NOT_THE_CLASS_DEFAULT = "tool_key"
+
+
+def _dataset_keys(prefix: str, dataset_config: dict, profile: dict) -> dict:
+    """One dataset's mapping as config keys under `prefix`, with its processor."""
+    keys = {
+        f"{prefix}.{key}": value
+        for key, value in dataset_config.items()
+        # a null is written only where the class default or a data.default value would decide the key otherwise
+        if value is not None or key == _NULL_IS_NOT_THE_CLASS_DEFAULT or profile.get(f"data.default.{key}") is not None
+    }
+    return {**keys, f"{prefix}.processor": SFT_PROCESSOR}
+
+
+def _evaluation_config(program: ir.Program, train: DatasetLayers, profile: dict) -> tuple[dict, dict | None] | Outcome:
+    """The sft.val_* keys that score the program's evaluation dataset and its
+    data.validation mapping (None: the config needs none), or the refusal. A
+    cap on the rows is written in batches of the profile's evaluation batch
+    size, which a profile used with a capped dataset must hold."""
+    checkpoints = program.checkpoints
+    if program.eval_dataset is None:
+        # the framework scores the rows a training class holds out unless every trigger is off
+        return {"sft.val_period": 0, "sft.val_at_start": False, "sft.val_at_end": False}, None
+    evaluated = dataset_layers(program.eval_dataset)
+    if with_conversations(program.train_dataset, evaluated.conversations).hash != program.eval_dataset.hash:
+        return Outcome.refused(
+            "the framework renders, tokenizes and truncates the evaluation rows as the training rows",
+            program.eval_dataset,
+        )
+    flat = {
+        "sft.val_period": checkpoints.eval_every or 0,
+        "sft.val_at_start": checkpoints.eval_at_start,
+        "sft.val_at_end": checkpoints.eval_at_end,
+        "sft.val_batches": 0,
+    }
+    if evaluated.take is not None:
+        size = profile[VAL_BATCH_SIZE_KEY]
+        if evaluated.take.rows <= 0:
+            return Outcome.refused("the framework reads a cap of no rows as no cap", evaluated.take)
+        if evaluated.take.rows % size:
+            return Outcome.refused(
+                f"the framework scores whole batches: {evaluated.take.rows} rows are no multiple of "
+                f"{VAL_BATCH_SIZE_KEY} {size}",
+                evaluated.take,
+            )
+        flat["sft.val_batches"] = evaluated.take.rows // size
+    if evaluated.holdout is not None and evaluated.holdout.part is ir.HoldoutPart.HELD_OUT:
+        training_part = replace(evaluated.holdout, part=ir.HoldoutPart.TRAIN)
+        if (
+            train.holdout is None
+            or training_part.hash != train.holdout.hash
+            or evaluated.conversations.mapping.hash != train.conversations.mapping.hash
+        ):
+            return Outcome.refused(
+                "the framework scores the held-out part only of the split its training dataset makes",
+                evaluated.conversations,
+            )
+        return flat, None
+    if train.holdout is not None:
+        return Outcome.refused(
+            "the framework would score the rows the training dataset holds out with this dataset, concatenated",
+            evaluated.conversations,
+        )
+    validation = _dataset_config(evaluated)
+    if isinstance(validation, str):
+        return Outcome.refused(validation, evaluated.conversations)
+    return flat, validation
+
+
+def _flat_config(program: ir.Program, batches: ir.Batches, layers: DatasetLayers) -> dict:
+    """The config keys the program decides, apart from the chat template, the adapter, the datasets and the evaluation."""
+    optimizer, checkpoints = program.opt, program.checkpoints
     flat: dict = {
         "policy.model_name": program.model_ref,
         "policy.tokenizer.name": layers.tokenize.tokenizer,
@@ -144,8 +242,6 @@ def _flat_config(program: ir.Program, layers: StreamLayers) -> dict:
     }
     if batches.seed is not None:
         flat["sft.seed"] = batches.seed
-    if checkpoints.eval_every is not None:
-        flat["sft.val_period"] = checkpoints.eval_every
     if checkpoints.save_every is not None:
         flat["checkpointing.save_period"] = checkpoints.save_every
     return flat
@@ -185,10 +281,12 @@ class EmitNativeNemoRLPass:
                 "only constant LR is expressible",
                 program.lr,
             )
-        batches = program.stream
-        if not isinstance(batches, ir.BatchStream):
-            return Outcome.refused("stream has no batch boundary", program)
-        layers = stream_layers(batches)
+        batches = program.train_dataset
+        if not isinstance(batches, ir.Batches):
+            return Outcome.refused("the training dataset has no batch boundary", program)
+        layers = dataset_layers(batches)
+        if layers.take is not None:
+            return Outcome.refused("the framework has no cap on the rows it trains on", layers.take)
         if layers.truncate.policy != ir.OverlengthPolicy.MASK_OUT:
             return Outcome.refused(
                 "overlength policy 'truncate' differs from the framework's "
@@ -198,7 +296,11 @@ class EmitNativeNemoRLPass:
         dataset_config = _dataset_config(layers)
         if isinstance(dataset_config, str):
             return Outcome.refused(dataset_config, layers.conversations)
-        flat = _flat_config(program, layers)
+        evaluation = _evaluation_config(program, layers, self.profile)
+        if isinstance(evaluation, Outcome):
+            return evaluation
+        evaluation_flat, validation_config = evaluation
+        flat = {**_flat_config(program, batches, layers), **evaluation_flat}
         renderer = layers.render.renderer
         if renderer.startswith("jinja:"):
             template_text = self.assets.get(renderer)
@@ -208,12 +310,15 @@ class EmitNativeNemoRLPass:
         if program.adapter is not None:
             flat.update(_adapter_config(program.adapter))
         # execution knobs verbatim from the profile; a key the program decides wins, and the
-        # training dataset is the program's alone
-        profile = {key: value for key, value in self.profile.items() if not key.startswith("data.train.")}
+        # two datasets are the program's alone
+        profile = {
+            key: value
+            for key, value in self.profile.items()
+            if key.split(".")[:2] not in (["data", "train"], ["data", "validation"])
+        }
         merged = {key: value for key, value in {**profile, **flat}.items() if value is not None}
-        for key, value in dataset_config.items():
-            # a null is written only where a data.default value would decide the key otherwise
-            if value is not None or f"data.default.{key}" in merged:
-                merged[f"data.train.{key}"] = value
+        merged.update(_dataset_keys("data.train", dataset_config, profile))
+        if validation_config is not None:
+            merged.update(_dataset_keys("data.validation", validation_config, profile))
         yaml_text = yaml.safe_dump(_nest(merged), sort_keys=True, default_flow_style=False)
         return Outcome.changed(NativeEmission("nemo_rl", merged, yaml_text))

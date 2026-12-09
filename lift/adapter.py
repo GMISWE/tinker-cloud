@@ -1,11 +1,11 @@
-"""Rebuilds the data stream from an emitted dataset_spec, without the native
-framework, so the two streams can be compared byte for byte: the first stage
+"""Rebuilds the training dataset from an emitted dataset_spec, without the native
+framework, so the two datasets can be compared byte for byte: the first stage
 of certifying a lifted program.
 
 The renderer is passed in, so the rules here are tested without a tokenizer
 download; a caller binds the real tokenizer and template. Content and order
 are judged apart: order depends on the framework's random-number internals,
-so a stream with the same samples in another order gets its own verdict.
+so a dataset with the same samples in another order gets its own verdict.
 """
 
 from __future__ import annotations
@@ -73,7 +73,7 @@ def _truncate_regions(regions: list[Region], max_length: int) -> list[Region]:
     return kept
 
 
-def build_stream(
+def build_dataset(
     samples: list[BuiltSample], batch_size: int
 ) -> list[list[BuiltSample]]:
     return [samples[i : i + batch_size] for i in range(0, len(samples), batch_size)]
@@ -96,7 +96,7 @@ class IdentityReport:
         return "MISMATCH"
 
 
-def stream_identity(
+def dataset_identity(
     built: list[BuiltSample], native: list[tuple[tuple[int, ...], tuple[int, ...]]]
 ) -> IdentityReport:
     """native: [(token_ids, loss_mask)] as exported from the framework side."""

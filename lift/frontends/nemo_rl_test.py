@@ -38,8 +38,8 @@ def test_program_fields_match_yaml():
     assert p.opt == ir.AdamW(beta1=0.9, beta2=0.98, eps=1e-5, weight_decay=0.1, grad_clip_norm=1.0)
     assert p.lr == ir.ConstLR(5.0e-6)
     assert p.checkpoints.eval_every == 10 and p.checkpoints.save_every == 10
-    bs = p.stream
-    assert isinstance(bs, ir.BatchStream) and bs.batch_size == 32 and bs.seed == 42
+    bs = p.train_dataset
+    assert isinstance(bs, ir.Batches) and bs.batch_size == 32 and bs.seed == 42
     tr = bs.inner
     assert isinstance(tr, ir.Truncate) and tr.max_len == 1024
     src = tr.inner.inner.inner.inner

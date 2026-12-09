@@ -1,9 +1,9 @@
 """The certificate of a lifted program: the record that a run of the emitted
 program was compared with a run of the source config.
 
-The first stage, stream identity, needs no GPU and lives in adapter.py. The
-second compares training on the same frozen stream and is driven from
-outside this package; this module holds the stream fingerprint and the
+The first stage, dataset identity, needs no GPU and lives in adapter.py. The
+second compares training on the same frozen dataset and is driven from
+outside this package; this module holds the dataset fingerprint and the
 certificate record that driver fills.
 
 The level a certificate measures must equal the level the compilation report
@@ -24,9 +24,9 @@ class StepFingerprint:
     num_loss_tokens: int
 
 
-def stream_fingerprint(batches: list[list[tuple[tuple[int, ...], tuple[int, ...]]]]):
+def dataset_fingerprint(batches: list[list[tuple[tuple[int, ...], tuple[int, ...]]]]):
     """Per step, the token count and the loss-token count of its batch. Two
-    runs on the same stream agree on every step."""
+    runs on the same dataset agree on every step."""
     return [
         StepFingerprint(
             num_tokens=sum(len(token_ids) for token_ids, _ in batch),
@@ -42,7 +42,7 @@ def fingerprint_digest(fingerprints: list[StepFingerprint]) -> str:
 
 
 class CheckName(StrEnum):
-    STREAM_IDENTITY = "stream-identity"
+    DATASET_IDENTITY = "dataset-identity"
     STEP0_FINGERPRINT = "step0-fingerprint"
     LOGPROB_PARITY = "logprob-parity"
     ENDPOINT = "endpoint"

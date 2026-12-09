@@ -1,8 +1,8 @@
 """TrainIR: typed, immutable, content-hashed terms for lifted training programs.
 
 A Program says what a training run computes, apart from how an engine runs it:
-the data stream, the loss, the optimizer, the learning-rate schedule and the
-points where it evaluates and saves. Two configs that lift to the same Program
+the training dataset, the evaluation dataset, the loss, the optimizer, the
+learning-rate schedule and the points where it evaluates and saves. Two configs that lift to the same Program
 are the same training program.
 
 Carrier rules: every node is a frozen dataclass; nothing here imports a
@@ -299,7 +299,7 @@ class Lora(Node):
     loc: Loc = NOLOC
 
 
-# --- stream --------------------------------------------------------------------
+# --- dataset -------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -337,15 +337,27 @@ class Holdout(Node):
     size: int | float
     seed: int
     part: HoldoutPart
-    inner: StreamExpr
+    inner: DatasetExpr
+    loc: Loc = NOLOC
+
+
+@dataclass(frozen=True)
+class Take(Node):
+    """The first `rows` rows of `inner`, in its order; all of them when it has fewer."""
+
+    rows: int
+    inner: DatasetExpr
     loc: Loc = NOLOC
 
 
 @dataclass(frozen=True)
 class MessagesColumn(Node):
-    """The row holds its conversation in one column."""
+    """The row holds its conversation in one column. With tools_column, a row
+    that has that column also carries its tool definitions there, and the
+    renderer is given them."""
 
     column: str = "messages"
+    tools_column: str | None = None
     loc: Loc = NOLOC
 
 
@@ -377,14 +389,14 @@ class Conversations(Node):
     """The rows of `inner`, each turned into a conversation by `mapping`."""
 
     mapping: RowMapping
-    inner: StreamExpr
+    inner: DatasetExpr
     loc: Loc = NOLOC
 
 
 @dataclass(frozen=True)
 class Render(Node):
     renderer: str
-    inner: StreamExpr
+    inner: DatasetExpr
     train_on: str = "assistant"  # loss-mask rule: a role name, "final" or "all"
     loc: Loc = NOLOC
 
@@ -392,7 +404,7 @@ class Render(Node):
 @dataclass(frozen=True)
 class Tokenize(Node):
     tokenizer: str
-    inner: StreamExpr
+    inner: DatasetExpr
     add_bos: bool = True
     add_eos: bool = True
     loc: Loc = NOLOC
@@ -409,21 +421,24 @@ class OverlengthPolicy(StrEnum):
 @dataclass(frozen=True)
 class Truncate(Node):
     max_len: int
-    inner: StreamExpr
+    inner: DatasetExpr
     policy: OverlengthPolicy = OverlengthPolicy.TRUNCATE
     loc: Loc = NOLOC
 
 
 @dataclass(frozen=True)
-class BatchStream(Node):
+class Batches(Node):
+    """`inner` cut into batches, for `epochs` passes. A training dataset has
+    this node on top; an evaluation dataset is rows and has none."""
+
     batch_size: int
     epochs: int
     seed: int | None  # None: no shuffle
-    inner: StreamExpr
+    inner: DatasetExpr
     loc: Loc = NOLOC
 
 
-StreamExpr = Union[HubSource, FileSource, Holdout, Conversations, Render, Tokenize, Truncate, BatchStream, Hole]
+DatasetExpr = Union[HubSource, FileSource, Holdout, Take, Conversations, Render, Tokenize, Truncate, Batches, Hole]
 
 
 # --- program -------------------------------------------------------------------
@@ -438,9 +453,14 @@ class Publish(StrEnum):
 
 @dataclass(frozen=True)
 class Checkpoints(Node):
-    """The steps at which the run evaluates, saves and publishes."""
+    """The steps at which the run evaluates, saves and publishes. The run
+    scores the evaluation dataset after every eval_every-th step (None: at no
+    step), before the first step with eval_at_start, and after the last step
+    with eval_at_end."""
 
     eval_every: int | None = None
+    eval_at_start: bool = False
+    eval_at_end: bool = False
     save_every: int | None = None
     publish: Publish = Publish.NONE
     loc: Loc = NOLOC
@@ -450,12 +470,13 @@ class Checkpoints(Node):
 class Program(Node):
     model_ref: str
     adapter: Lora | None  # None: full fine-tuning
-    stream: StreamExpr
+    train_dataset: DatasetExpr
     loss: LossExpr
     opt: AdamW
     lr: Sched
     horizon: int | None  # optimizer steps; None: unbounded
     checkpoints: Checkpoints
+    eval_dataset: DatasetExpr | None = None  # rows, with no Batches; None: the run scores no evaluation set
     loc: Loc = NOLOC
 
 
@@ -505,7 +526,7 @@ def free_attrs(node: Node) -> frozenset[str]:
 __all__ = [
     "AdamW",
     "Agg",
-    "BatchStream",
+    "Batches",
     "Checkpoints",
     "Const",
     "ConstLR",
@@ -514,6 +535,7 @@ __all__ = [
     "CountGroups",
     "CurGroup",
     "DataWeight",
+    "DatasetExpr",
     "FileSource",
     "GroupDenominator",
     "GroupedWeight",
@@ -542,7 +564,7 @@ __all__ = [
     "RowMapping",
     "ScaledWeight",
     "Sched",
-    "StreamExpr",
+    "Take",
     "Tokenize",
     "Tokens",
     "Truncate",

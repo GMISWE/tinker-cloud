@@ -86,6 +86,8 @@ data:
   # default settings for all datasets
   default:
     prompt_file: examples/prompts/math.txt
+    system_prompt_file: null
+    processor: "sft_processor"
 
 logger:
   log_dir: "logs"  # Base directory for all logs
