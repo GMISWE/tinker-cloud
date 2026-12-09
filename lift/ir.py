@@ -304,9 +304,11 @@ class Lora(Node):
 
 @dataclass(frozen=True)
 class DataSource(Node):
-    """A dataset and split, written `<dataset>:<split>`."""
+    """A dataset and split, written `<dataset>:<split>`, and the file the
+    dataset reads when its name alone does not say which."""
 
     ref: str
+    path: str | None = None
     loc: Loc = NOLOC
 
 

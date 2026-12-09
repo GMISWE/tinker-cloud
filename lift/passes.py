@@ -66,7 +66,7 @@ class LossCanonicalizePass:
             return Outcome.changed(replace(program, loss=replace(loss, agg=ir.Agg.SUM, denom=None, weight=weight)))
         if isinstance(loss, ir.Nested):
             return self._canonicalize_nested(program, loss)
-        return Outcome.unchanged()
+        raise TypeError(f"loss is no Hole, Reduce or Nested: {type(loss).__name__}")
 
     def _canonicalize_nested(self, program: ir.Program, loss: ir.Nested) -> Outcome:
         if loss.part.attr is not None:

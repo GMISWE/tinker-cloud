@@ -218,6 +218,19 @@ def _registered(name: str, options: dict) -> tuple[str, dict]:
     return name, options
 
 
+DEFAULT_REFUSAL_POLICY = "abort"
+
+
+def _repair_pass(policy: str) -> str | None:
+    """The pass a refusal policy runs in place of the refused one; None for
+    `abort` and `skip`. Any other policy than these and `repair:<pass>` raises."""
+    if policy in ("abort", "skip"):
+        return None
+    if policy.startswith("repair:"):
+        return policy.split(":", 1)[1]
+    raise ValueError(f"unknown refusal policy: {policy}")
+
+
 # --- the manager ---------------------------------------------------------------
 
 
@@ -234,9 +247,11 @@ class PassManager:
         self.registry = registry
         self.verify_each = verify_each
         self.analyses = AnalysisManager(analyses)
-        for name, _ in self.stages:
-            if name not in registry:
-                raise KeyError(f"unknown pass: {name}")
+        for name, options in self.stages:
+            repair = _repair_pass(options.get("policy", DEFAULT_REFUSAL_POLICY))
+            for required in (name, repair):
+                if required is not None and required not in registry:
+                    raise KeyError(f"unknown pass: {required}")
 
     def run(self, unit, source: str = "") -> tuple[object, CompilationReport]:
         """Runs the pipeline over `unit` and returns the last unit with the report.
@@ -272,7 +287,7 @@ class PassManager:
             return unit, True
         if outcome.status == Status.REFUSED:
             record.refusal = outcome.refusal
-            return self._after_refusal(options.get("policy", "abort"), unit, report)
+            return self._after_refusal(options.get("policy", DEFAULT_REFUSAL_POLICY), unit, report)
         if outcome.status == Status.CHANGED:
             if outcome.term is None:
                 raise ValueError(f"pass {name!r} reported changed without a term")
@@ -284,19 +299,18 @@ class PassManager:
                 return unit, True
             record.hash_after = outcome.term.hash
             return outcome.term, False
-        return unit, False
+        if outcome.status == Status.UNCHANGED:
+            return unit, False
+        raise ValueError(f"pass {name!r} returned an unknown status: {outcome.status!r}")
 
     def _after_refusal(self, policy: str, unit, report: CompilationReport) -> tuple[object, bool]:
         """What the stage's `policy` option makes of a refusal: `abort` stops the
         pipeline, `skip` goes on without the pass, `repair:<pass>` runs that pass
         in its place."""
-        if policy == "abort":
-            return unit, True
-        if policy == "skip":
-            return unit, False
-        if policy.startswith("repair:"):
-            return self._run_stage(policy.split(":", 1)[1], {}, unit, report)
-        raise ValueError(f"unknown refusal policy: {policy}")
+        repair = _repair_pass(policy)
+        if repair is not None:
+            return self._run_stage(repair, {}, unit, report)
+        return unit, policy == "abort"
 
     def _errors_of_change(self, changed, holes_before: int | None, fills_holes: bool) -> tuple[str, ...]:
         """Why a changed unit cannot be accepted; () when it can. A pass may not
