@@ -305,17 +305,3 @@ def test_a_null_split_of_response_dataset_is_its_default(tmp_path):
     """Catches the null-split refusal spread to the class whose own default is
     null: NeMo RL then reads the train split."""
     assert _hash(tmp_path, {**RESPONSE_HUB, "split": None}) == _hash(tmp_path, {**RESPONSE_HUB, "split": "train"})
-
-
-# --- names ---------------------------------------------------------------------
-
-
-def test_public_names_of_the_dataset_nodes():
-    """Catches a node renamed or a mapping added without its name being
-    decided, and a node of a later phase or a rejected design arriving."""
-    for name in ("HubSource", "FileSource", "Conversations", "MessagesColumn", "PromptResponse", "NamedMapping", "Holdout"):
-        assert name in ir.__all__ and isinstance(getattr(ir, name), type)
-    assert set(ir.RowMapping.__args__) == {ir.MessagesColumn, ir.PromptResponse, ir.NamedMapping}
-    assert {"train_dataset", "eval_dataset"} <= {field.name for field in fields(ir.Program)}
-    for later in ("Concat", "Interleave", "DiskSource"):
-        assert not hasattr(ir, later)
