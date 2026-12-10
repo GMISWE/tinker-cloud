@@ -17,14 +17,12 @@ as its own per-position model output and `padded_logprobs` stacks them back.
 import torch
 import torch.nn.functional as F
 
-from ..common.importance_ratio import importance_ratio
+from ..common.importance_ratio import CLAMPED_POSITIONS, importance_ratio
 
 _METRIC_KEYS = ("weights", "advantages", "old_log_probs", "ref_log_prob")
 _COLUMN_KEY = "target_logprobs_{}"
 # the batch's non-tensor key that holds a clipped loss's (low, high) thresholds for the pass
 CLIP_RANGE_KEY = "clip_range"
-# an RL loss's metric: the positions of its micro-batch whose log-ratio the clamp changed
-CLAMPED_POSITIONS = "clamped_positions"
 
 
 def target_logprob_columns(student_logits, data):

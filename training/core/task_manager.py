@@ -17,6 +17,7 @@ import logging
 import time
 from typing import Callable, Dict, Any, Optional, Awaitable
 from ..storage import FuturesStorage
+from . import model_state
 from .request_log import RequestLine, RequestSize
 from ..services import ordering
 from ..models.responses import validate_result
@@ -35,7 +36,7 @@ class TaskManager:
     endpoint of api_refactored.py.
 
     Example usage:
-        task_manager = TaskManager(futures_storage)
+        task_manager = TaskManager(futures_storage, training_clients)
 
         async def my_business_logic():
             # Do work
@@ -55,14 +56,16 @@ class TaskManager:
     # needs to find tasks created by the training router).
     _active_tasks: Dict[str, asyncio.Task] = {}
 
-    def __init__(self, futures_storage: FuturesStorage):
+    def __init__(self, futures_storage: FuturesStorage, training_clients: Dict[str, Dict[str, Any]]):
         """
         Initialize task manager.
 
         Args:
             futures_storage: Storage backend for task status tracking
+            training_clients: The engine's model registry, read for a model's failure
         """
         self.futures_storage = futures_storage
+        self.training_clients = training_clients
 
     def create_task(
         self,
@@ -118,6 +121,9 @@ class TaskManager:
         if owner != request_id:
             return owner
         kind = ordering.KINDS.get(operation)
+        # The unload of a failed model runs and answers for itself; every other request of one
+        # answers with the model's failure.
+        answers_for_failed_model = operation != "unload_model"
         stored = time.monotonic()
         left_queue_at: Optional[float] = None    # monotonic; set when task_func starts
         returned_at: Optional[float] = None      # monotonic; set when task_func returns or raises
@@ -126,6 +132,9 @@ class TaskManager:
             nonlocal left_queue_at, returned_at
             left_queue_at = time.monotonic()
             try:
+                if answers_for_failed_model and model_state.failure_of(self.training_clients, model_id) is not None:
+                    # queued behind the request that failed the model: it never reaches the backend
+                    raise RuntimeError(f"model {model_id} failed before this {operation} ran")
                 return await task_func()
             finally:
                 returned_at = time.monotonic()
@@ -188,11 +197,14 @@ class TaskManager:
                 logger.error(f"[{request_id}] {operation} failed: {e}")
                 logger.error(f"[{request_id}] Traceback: {traceback.format_exc()}")
 
-                # Update storage with error
+                # A request of a model that failed (the one that failed it, one queued behind it,
+                # one the failure caught in flight) answers with the model's failure, whatever
+                # its own error was.
+                failure = model_state.failure_of(self.training_clients, model_id) if answers_for_failed_model else None
                 self.futures_storage.update_status(
                     request_id=request_id,
                     status="failed",
-                    result={"error": str(e)}
+                    result={"error": str(e)} if failure is None else model_state.failed_response(model_id, failure),
                 )
                 log_request("failed")
 
@@ -209,7 +221,8 @@ class TaskManager:
         task.add_done_callback(lambda t: None)
         return request_id
 
-    def get_task(self, request_id: str) -> Optional[asyncio.Task]:
+    @classmethod
+    def get_task(cls, request_id: str) -> Optional[asyncio.Task]:
         """
         Get active task by request ID.
 
@@ -219,7 +232,7 @@ class TaskManager:
         Returns:
             Task if active, None if not found or completed
         """
-        return self._active_tasks.get(request_id)
+        return cls._active_tasks.get(request_id)
 
     def cancel_task(self, request_id: str) -> bool:
         """

@@ -12,7 +12,7 @@ pytest.importorskip("verl", reason="the backend nests the batch with verl's padd
 
 from tinkercloud.training.backends.verl import backend as verl_backend
 from tinkercloud.training.backends.verl.backend import VerlBackend
-from tinkercloud.training.backends.verl.losses import CLAMPED_POSITIONS
+from tinkercloud.training.backends.common.importance_ratio import CLAMPED_POSITIONS
 from tinkercloud.training.core.loss_registry import clip_thresholds
 from tinkercloud.training.models.requests import Datum
 

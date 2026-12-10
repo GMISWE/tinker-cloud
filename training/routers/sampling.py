@@ -19,12 +19,12 @@ from ..core.dependencies import (
     verify_api_key_dep,
     get_checkpoint_store,
     get_sampling_service,
-    get_futures_storage,
     get_sample_futures,
+    get_task_manager,
     get_training_clients,
 )
 from ..checkpoints import CheckpointRef, CheckpointStore
-from ..storage import FuturesStorage, SampleFutureStore
+from ..storage import SampleFutureStore
 from ..models.requests import (
     ASampleRequest,
     SampleRequest,
@@ -41,17 +41,11 @@ from ..models.responses import (
 from ..utils import generate_request_id
 from ..utils.helpers import BASE_MODEL_HEADER, BASE_MODEL_SAMPLING_UNSUPPORTED, MODEL_ID_HEADER, PINNED_VERSION_HEADER
 from ..utils.model_config import check_model_code
+from ..core.model_state import refuse_failed
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
-
-
-def get_task_manager(
-    futures_storage: FuturesStorage = Depends(get_futures_storage),
-) -> TaskManager:
-    """Create TaskManager with FuturesStorage dependency."""
-    return TaskManager(futures_storage)
 
 
 # ============================================================================
@@ -89,6 +83,7 @@ def resolve_target_model(
                 status_code=404,
                 detail=f"Sampler {sampling_session_id}'s model {model_id_header} no longer exists",
             )
+        refuse_failed(training_clients, model_id_header)
         if pinned_version_header is None:
             return model_id_header, None
         try:
@@ -109,6 +104,7 @@ def resolve_target_model(
                 status_code=404,
                 detail=f"Model {ref.model_id!r} from model_path {model_path!r} not found",
             )
+        refuse_failed(training_clients, ref.model_id)
         rec = store.get(ref) or {}
         return ref.model_id, rec.get("weight_version")
     if base_model:
@@ -245,7 +241,7 @@ async def asample(
             latest_weight_version=result_dict.get("latest_weight_version"),
         )
 
-    start_sample_task(sample_futures, request_id, "asample", execute)
+    start_sample_task(sample_futures, training_clients, request_id, "asample", execute)
     return AsyncOperationResponse(
         request_id=request_id,
         model_id=model_id,
@@ -308,7 +304,7 @@ async def sample(
         sequences = [SamplingSequence(**seq) for seq in result_dict["sequences"]]
         return SampleResult(sequences=sequences)
 
-    start_sample_task(sample_futures, request_id, "sample", execute)
+    start_sample_task(sample_futures, training_clients, request_id, "sample", execute)
     return AsyncOperationResponse(
         request_id=request_id,
         model_id=model_id,

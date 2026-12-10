@@ -27,7 +27,9 @@ Set FAKE_BACKEND_GATE=<dir> to hold a model's create while <dir>/<model_id>.hold
 exists, fail it when <dir>/<model_id>.fail exists, fail a checkpoint load into it
 when <dir>/<model_id>.load.fail exists, fail a forward of it when
 <dir>/<model_id>.forward.fail exists, hold its forward_backward while
-<dir>/<model_id>.fb.hold exists, and hold its delete while <dir>/<model_id>.delete.hold exists.
+<dir>/<model_id>.fb.hold exists, hold its delete while <dir>/<model_id>.delete.hold exists, hold a
+sample of it while <dir>/<model_id>.sample.hold exists, and fail the model itself (ModelFailed, as
+a backend whose workers are gone) at an optimizer step while <dir>/<model_id>.step.fail_model exists.
 """
 import asyncio
 import json
@@ -38,7 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from ..base import BackendError, BackendHandle, TrainingBackend
+from ..base import BackendError, BackendHandle, ModelFailed, TrainingBackend
 from ..common.scheduler import GroupScheduler, PassKey, one_at_a_time, pass_key
 from ...checkpoints.interchange import ADAPTER_CONFIG_FILE, ADAPTER_WEIGHTS_FILE, hf_adapter_dir
 from ...utils.model_config import model_context_length, read_raw_hf_config
@@ -134,10 +136,16 @@ class FakeBackend(TrainingBackend[FakeHandle]):
             f.write(json.dumps({"op": op, "model_id": model_id, **kw}, default=str) + "\n")
 
     def _handle(self, handle: FakeHandle, op: str) -> FakeHandle:
+        if handle.failure is not None:
+            raise self._failed(handle, op)
         h = self._models.get(handle.model_id)
         if h is None:
             raise BackendError(f"Model {handle.model_id} not found", backend="fake", operation=op)
         return h
+
+    def _failed(self, handle: FakeHandle, op: str) -> ModelFailed:
+        assert handle.failure is not None
+        return ModelFailed(handle.failure, backend="fake", operation=op)
 
     def model_repositories(self, base_model: str) -> List[str]:
         return []   # a model directory's config.json is read as JSON; no model loads
@@ -176,8 +184,16 @@ class FakeBackend(TrainingBackend[FakeHandle]):
 
     async def delete_model(self, handle: FakeHandle) -> None:
         """The model's scheduler closes with the delete: what is queued behind it, and what is
-        submitted after it, gets the scheduler's closed error."""
-        await handle.scheduler.submit_barrier(lambda: self._delete_model(handle))
+        submitted after it, gets the scheduler's closed error. A failed model's scheduler closed
+        at the failure, so its delete runs here."""
+        if handle.failure is None:
+            try:
+                await handle.scheduler.submit_barrier(lambda: self._delete_model(handle))
+                return
+            except ModelFailed:   # the model failed while this delete waited
+                pass
+        self._models.pop(handle.model_id, None)
+        self._trace("delete_model", handle.model_id)
 
     async def _delete_model(self, handle: FakeHandle) -> None:
         try:
@@ -257,6 +273,10 @@ class FakeBackend(TrainingBackend[FakeHandle]):
 
     async def _apply_optimizer_step(self, handle: FakeHandle, optim_params: OptimParams) -> Dict[str, Any]:
         h = self._handle(handle, "apply_optimizer_step")
+        if self._gate and (Path(self._gate) / f"{h.model_id}.step.fail_model").exists():
+            h.failure = f"step failed by {self._gate}"
+            h.scheduler.fail(lambda: self._failed(h, "schedule"))
+            raise self._failed(h, "apply_optimizer_step")
         lr = optim_params.learning_rate
         h.step_count += 1
         h.w += lr * h.pending
@@ -305,6 +325,11 @@ class FakeBackend(TrainingBackend[FakeHandle]):
         pinned_version: Optional[int] = None, topk_sample_logprobs: int = 0, topk_prompt_logprobs: int = 0,
     ) -> Dict[str, Any]:
         h = self._bases[handle.model_id] if handle.model_id in self._bases else self._handle(handle, "sample")
+        if self._gate:
+            while (Path(self._gate) / f"{h.model_id}.sample.hold").exists():
+                await asyncio.sleep(0.02)
+            if h.model_id not in self._bases:
+                self._handle(handle, "sample")   # the model may have failed, or gone, while the sample was held
         params = dict(sampling_params or {})
         max_tokens = int(params.get("max_tokens") or 4)
         seed = params.get("seed")

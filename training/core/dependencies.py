@@ -9,6 +9,7 @@ from typing import Any, Dict, Optional
 from fastapi import Depends, HTTPException, Request
 
 from .runtime_state import TrainingRuntimeState
+from .task_manager import TaskManager
 from ..checkpoints import CheckpointStore
 from ..config import TrainingConfig
 from ..models.requests import UnknownProject, require_known_projects
@@ -55,6 +56,10 @@ def get_futures_storage(request: Request) -> FuturesStorage:
 
 def get_sample_futures(request: Request) -> SampleFutureStore:
     return request.app.state.sample_futures
+
+def get_task_manager(request: Request) -> TaskManager:
+    return TaskManager(request.app.state.futures_storage, request.app.state.runtime.training_clients)
+
 
 def get_metadata_storage(request: Request) -> MetadataStorage:
     return request.app.state.metadata_storage

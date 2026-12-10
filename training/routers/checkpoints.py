@@ -37,6 +37,7 @@ from ..core.dependencies import (
     get_training_runs_metadata,
     get_metadata_storage, 
     get_futures_storage, 
+    get_task_manager,
     get_training_clients,
 )
 from ..checkpoints import CheckpointKind, CheckpointRef, CheckpointSaveOptions, CheckpointStore
@@ -64,16 +65,11 @@ from ..services.checkpoint_service import CHECKPOINT_TYPES
 from ..utils import generate_request_id
 from ..utils.helpers import create_via_load_id
 from ..utils import signed_urls
+from ..core.model_state import serving_model
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
-
-def get_task_manager(
-    futures_storage: FuturesStorage = Depends(get_futures_storage)
-) -> TaskManager:
-    """Create TaskManager with FuturesStorage dependency."""
-    return TaskManager(futures_storage)
 
 # ============================================================================
 # Checkpoint Management Endpoints
@@ -95,8 +91,7 @@ async def save_weights(
     request_id = generate_request_id()
 
     # Check if model exists
-    if request.model_id not in training_clients:
-        raise HTTPException(status_code=404, detail=f"Model {request.model_id} not found")
+    serving_model(training_clients, request.model_id)
 
     options = CheckpointSaveOptions(
         ttl_seconds=request.ttl_seconds,
@@ -146,8 +141,7 @@ async def save_weights_for_sampler(
     request_id = generate_request_id()
 
     # Check if model exists
-    if request.model_id not in training_clients:
-        raise HTTPException(status_code=404, detail=f"Model {request.model_id} not found")
+    serving_model(training_clients, request.model_id)
 
     if request.kind not in service.backend.SUPPORTED_SAMPLER_KINDS:
         raise HTTPException(status_code=400, detail=f"sampler kind {request.kind!r} is not served by "
@@ -229,8 +223,7 @@ async def save_weights_external(
     if request.age_encryption_recipients:
         raise HTTPException(status_code=400, detail="encryption not supported on this server: "
                             "age_encryption_recipients must be empty")
-    if request.model_id not in training_clients:
-        raise HTTPException(status_code=404, detail=f"Model {request.model_id} not found")
+    serving_model(training_clients, request.model_id)
     request_id = generate_request_id()
     options = CheckpointSaveOptions(
         ttl_seconds=request.ttl_seconds,
@@ -282,8 +275,7 @@ async def load_weights(
         return await _create_via_load(request, http_request, service, model_service, task_manager, futures_storage,
                                       metadata_storage, training_clients, training_runs_metadata, store)
     assert request.model_id is not None  # creates() is False only with model_id set
-    if request.model_id not in training_clients:
-        raise HTTPException(status_code=404, detail=f"Model {request.model_id} not found")
+    serving_model(training_clients, request.model_id)
     if futures_storage.has_training_requests(request.model_id):
         raise HTTPException(
             status_code=400,

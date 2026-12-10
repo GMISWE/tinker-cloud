@@ -5,6 +5,9 @@ import torch
 
 # |logp - q| beyond which the log-ratio is clamped before exp (exp(20) ~ 4.8e8).
 RATIO_LOG_CLAMP = 20.0
+# An RL loss's metric: the positions of its micro-batch whose log-ratio the clamp changed. A step
+# result carries their sum under `:sum`.
+CLAMPED_POSITIONS = "clamped_positions"
 
 
 def importance_ratio(log_prob: torch.Tensor, sampling_logprob: torch.Tensor,

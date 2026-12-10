@@ -76,7 +76,10 @@ async def _completed_response(fut: Dict[str, Any], accept: str, futures_storage:
 
 
 async def _sample_response(fut: SampleFuture, accept: str, sample_futures: SampleFutureStore) -> Response:
-    """Terminal in-memory sample future -> 200 (proto when accepted) or 400 """
+    """Terminal in-memory sample future -> 200 (proto when accepted) or 400; a failed model's
+    sample -> 200 with Tinker's RequestFailedResponse (core/model_state.py)."""
+    if fut.failed_response is not None:
+        return JSONResponse(content=fut.failed_response)
     if fut.status == "failed":
         raise HTTPException(status_code=400, detail=fut.error or "Operation failed")
     sample_futures.mark_retrieved(fut.request_id)
@@ -102,6 +105,8 @@ async def retrieve_future(
       application/x-protobuf` and the operation has a proto view, else JSON)
     - 400 if the operation terminally failed (the SDK retries 408 and every
       5xx indefinitely, so a failed future MUST return 4xx or clients hang)
+    - 200 with `{"error", "category"}` if the operation's model failed: the
+      SDK raises it without submitting the request again
     """
     # Smart logging for polling operations
     if request_id not in poll_tracking:
@@ -160,9 +165,12 @@ async def retrieve_future(
                 f"[retrieve_future] {request_id} failed: "
                 f"{stats['count']} polls over {duration:.2f}s"
             )
+        result = fut.get("result")
+        if isinstance(result, dict) and "category" in result:
+            # a failed model's request (core/model_state.py): Tinker's RequestFailedResponse with 200
+            return JSONResponse(content=result)
         # Extract error message
         error = None
-        result = fut.get("result")
         if result and isinstance(result, dict) and "error" in result:
             error = result["error"]
         elif "error" in fut:
@@ -175,11 +183,10 @@ async def retrieve_future(
     if future["status"] != "pending":
         return await _respond(future)
 
-    # Pending: long-poll on the operation's task, then re-check once. The
-    # registry is class-level, so a fresh TaskManager sees tasks created by
-    # the training router. get_task returning None means the task finished
-    # (or predates a restart) — the re-read below covers that race.
-    task = TaskManager(futures_storage).get_task(request_id)
+    # Pending: long-poll on the operation's task, then re-check once.
+    # get_task returning None means the task finished (or predates a
+    # restart) — the re-read below covers that race.
+    task = TaskManager.get_task(request_id)
     if task is not None:
         try:
             await asyncio.wait_for(asyncio.shield(task), timeout=LONG_POLL_HOLD_S)

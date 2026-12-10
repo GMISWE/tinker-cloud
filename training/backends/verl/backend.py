@@ -40,12 +40,13 @@ import torch
 
 from ..common import gpu_memory
 from ..common.errors import NonFiniteGradNorm
+from ..common.importance_ratio import CLAMPED_POSITIONS
 from ..common.scheduler import GroupScheduler, PassKey, one_at_a_time, pass_key
 from ..base import BackendError, BackendHandle, SampleRequestError, TrainingBackend, UnsupportedFeatureError
 from ...utils.model_config import read_raw_hf_config
 from ..objectives import classification_spec
 from .config import VerlConfig
-from .losses import CLAMPED_POSITIONS, CLIP_RANGE_KEY, LOSS_FNS, padded_logprobs
+from .losses import CLIP_RANGE_KEY, LOSS_FNS, padded_logprobs
 from ...models.requests import AdamParams, Datum, OptimParams
 from ...core.loss_registry import CLIP_KEYS, LOSS_FNS as LOSS_FN_CONFIG_KEYS, clip_metrics, clip_thresholds
 from ...checkpoints.interchange import (

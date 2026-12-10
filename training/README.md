@@ -37,6 +37,12 @@ Async operations return `{request_id}`; retrieve with `POST /api/v1/retrieve_fut
 (200 result, 408 still running, 400 failed). Every async result is validated
 against its response model before it is stored.
 
+A model whose backend can no longer vouch for its state is failed (`core/model_state.py`): a request it
+had accepted resolves at `retrieve_future` as 200 `{"error", "category": "server"}`, Tinker's
+`RequestFailedResponse`, which the SDK raises without sending the request again; a request submitted
+afterwards is refused with 410. `unload_model` and `delete_model` run on it; `get_info` and `get_tokenizer`,
+which read the registry only, still answer.
+
 | Area | Endpoints |
 |---|---|
 | Sessions | `POST create_session`, `POST session_heartbeat`, `GET sessions`, `GET sessions/{id}`, `POST create_sampling_session`, `GET samplers/{id}` |

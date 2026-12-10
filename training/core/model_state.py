@@ -1,0 +1,40 @@
+"""Whether a model this engine holds still takes requests, and what a failed one answers.
+
+A backend that can no longer vouch for a model's state records why on the model's handle
+(`BackendHandle.failure`) and releases its workers. From then on the model can only be deleted:
+a request submitted to it is refused with 410, and a request that was accepted before the failure
+resolves as Tinker's `RequestFailedResponse`, which the SDK raises without submitting it again.
+"""
+from typing import Any, Dict, Optional
+
+from fastapi import HTTPException
+
+
+def failure_of(training_clients: Dict[str, Dict[str, Any]], model_id: str) -> Optional[str]:
+    """Why `model_id` failed, as its backend recorded it; None for a model whose state is known good
+    and for one this engine does not hold (not created yet, or deleted)."""
+    if model_id not in training_clients:
+        return None
+    return training_clients[model_id]["backend_handle"].failure
+
+
+def failed_response(model_id: str, failure: str) -> Dict[str, str]:
+    """The `RequestFailedResponse` body of a request the failed model had accepted."""
+    return {"error": f"Model {model_id} failed and can only be deleted: {failure}", "category": "server"}
+
+
+def refuse_failed(training_clients: Dict[str, Dict[str, Any]], model_id: str) -> None:
+    """Raises 410 naming the failure when `model_id` failed. 410, not a failed future: the SDK
+    raises it at the submit and sends the request once."""
+    failure = failure_of(training_clients, model_id)
+    if failure is not None:
+        raise HTTPException(status_code=410, detail=failed_response(model_id, failure)["error"])
+
+
+def serving_model(training_clients: Dict[str, Dict[str, Any]], model_id: str) -> Dict[str, Any]:
+    """The registry entry of a model that takes requests: 404 for a model this engine does not
+    hold, 410 for a failed one."""
+    if model_id not in training_clients:
+        raise HTTPException(status_code=404, detail=f"Model {model_id} not found")
+    refuse_failed(training_clients, model_id)
+    return training_clients[model_id]

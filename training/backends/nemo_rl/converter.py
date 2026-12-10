@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Optional
 import torch
 
 from ..base import DataConverter
+from ..common.importance_ratio import CLAMPED_POSITIONS
 from ...models.requests import Datum
 
 logger = logging.getLogger(__name__)
@@ -377,6 +378,10 @@ class NemoRLDataConverter(DataConverter):
                     )
                 else:
                     metrics[tinker_key] = _to_python_scalar(vals)
+
+        if CLAMPED_POSITIONS in all_mb_metrics:
+            # one count per microbatch and rank
+            metrics[f"{CLAMPED_POSITIONS}:sum"] = int(sum(_to_python_scalar(v) for v in all_mb_metrics[CLAMPED_POSITIONS]))
 
         return {
             "loss_fn_output_type": loss_fn,
