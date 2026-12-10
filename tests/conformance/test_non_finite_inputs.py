@@ -1,6 +1,7 @@
 """Numbers no loss can train on are refused with 400 when the request is posted, on the JSON and on the
 proto arrival: NaN in a datum's `logprobs`, `advantages` or `weights`, and a `loss_fn_config` number
-that is inf or NaN. Before this the request was queued and its future failed, or returned NaN metrics."""
+that is inf or NaN. Before this the request was queued and its future failed, or returned NaN metrics.
+A body the request model refuses is 422 when it holds NaN or Infinity, as when it does not."""
 import json
 import math
 
@@ -77,3 +78,18 @@ def test_a_non_finite_loss_config_number_is_400_naming_the_key(server, model, ar
               {"clip_high_threshold": value})
     assert r.status_code == 400, (r.status_code, r.text)
     assert "loss_fn_config['clip_high_threshold'] must be finite" in r.json()["error"]
+
+
+@pytest.mark.parametrize("body,field", [
+    # the refused value itself is NaN
+    ('{"model_id": "MODEL", "adam_params": {"learning_rate": 1e-3, "grad_clip_norm": NaN}}', "grad_clip_norm"),
+    # the refused value is the body, which holds Infinity two levels down: a conversion of the top level alone
+    # passes the case above and fails this one
+    ('{"adam_params": {"learning_rate": Infinity}}', "model_id"),
+])
+def test_a_body_refused_for_a_field_is_422_naming_it_when_it_holds_a_non_finite_number(server, model, body, field):
+    """FastAPI's 422 echoes the input it refused; JSON has no NaN or Infinity, so the echo raised and the client
+    was answered 500."""
+    r = server.post_raw("/api/v1/optim_step", body.replace("MODEL", model).encode(), {"Content-Type": "application/json"})
+    assert r.status_code == 422, (r.status_code, r.text)
+    assert field in r.text
