@@ -36,7 +36,9 @@ MAC_DIR="$T/mac-dir"
 mkdir -p "$MAC_DIR/.venv/bin" "$MAC_DIR/tinker-cloud/training"
 ln -s "$(command -v python3)" "$MAC_DIR/.venv/bin/python"
 cat > "$MAC_DIR/tinker-cloud/training/__main__.py" <<'PY'
-import os, time
+import os, signal, time
+if os.environ.get("IGNORE_TERM"):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 with open("env.tmp", "w") as f:
     f.write("".join(f"{k}={v}\n" for k, v in os.environ.items()) + f"cwd={os.getcwd()}\npid={os.getpid()}\n")
 os.rename("env.tmp", "env")
@@ -59,9 +61,53 @@ case_is "  with the backend the profile names" mlx "$(env_of TINKERCLOUD_BACKEND
 # catches: data paths left relative, which the server would resolve against whatever directory it runs in
 case_is "  with its metadata under the Mac's directory" "$MAC_DIR/data/metadata" "$(env_of METADATA_DIR)"
 case_is "  and its checkpoints" "$MAC_DIR/data/checkpoints" "$(env_of TINKERCLOUD_CHECKPOINT_BASE)"
-# catches: a boot line SERVER_STOP's pattern does not match (a wrapper, `python -um training`). The next
-# deploy's stop then finds no server, and a second one fails on the port after the code changed under the first.
-case_is "the server is a process SERVER_STOP finds" 1 "$(pgrep -f "$SERVER_PATTERN" | grep -cx "${server_pid:-none}")"
+# catches: a boot that records no pid, or another process's. The next deploy's stop then leaves the server
+# running, and refuses the deploy on its port.
+case_is "the pid file names the server" "${server_pid:-none}" "$(cat "$MAC_DIR/server.pid")"
+
+# --- the stop -------------------------------------------------------------------------------------------------------
+API_PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+# a second server of the same shape in another directory, as another project or another MAC_DIR runs one
+other=$T/other; mkdir -p "$other"; cp -r "$MAC_DIR/.venv" "$MAC_DIR/tinker-cloud" "$other/"
+( cd "$other" && PYTHONPATH=$other/tinker-cloud exec .venv/bin/python -m training ) & other_pid=$!
+for _ in $(seq 1 50); do [ -f "$other/env" ] && break; sleep 0.2; done
+out=$(EX "$(mac_server_stop)" 2>&1); rc=$?
+alive() { if kill -0 "$1" 2> /dev/null; then echo alive; else echo gone; fi; }
+# catches: a stop by pattern (pkill), which ends every `python -m training` on a workstation
+case_is "the stop ends the server the pid file names, and no other" "0 gone alive" "$rc $(alive "$server_pid") $(alive "$other_pid")"
+# catches: a pid file left behind, which a later stop would read after the pid went to another process
+case_is "  and removes the pid file" 0 "$(find "$MAC_DIR" -name server.pid | wc -l)"
+# catches: a stop that trusts a stale pid file. After a restart of the Mac the pid can be any program's.
+sleep 60 & stale=$!
+echo "$stale" > "$MAC_DIR/server.pid"
+out=$(EX "$(mac_server_stop)" 2>&1); rc=$?
+case_is "a pid file that names no API server stops nothing" "0 alive" "$rc $(alive "$stale")"
+kill "$stale" "$other_pid"
+# catches: a stop that fails on a pid long gone, or leaves its file for a later stop to read
+echo "$stale" > "$MAC_DIR/server.pid"; wait "$stale" 2> /dev/null
+out=$(EX "$(mac_server_stop)" 2>&1); rc=$?
+case_is "a pid file that names a dead process is removed" "0 0" "$rc $(find "$MAC_DIR" -name server.pid | wc -l)"
+# catches: a stop that goes on, or forgets the pid, while the server it could not end still holds the port
+rm "$MAC_DIR/env"
+IGNORE_TERM=1 EX "$(mac_server_boot mlx)"
+for _ in $(seq 1 50); do [ -f "$MAC_DIR/env" ] && break; sleep 0.2; done
+server_pid=$(env_of pid)
+out=$(EX "$(mac_server_stop)" 2>&1); rc=$?
+case_is "a server that outlives TERM fails the stop and keeps its pid file" "1 1 $server_pid" \
+  "$rc $(grep -c 'still runs' <<< "$out") $(cat "$MAC_DIR/server.pid" 2> /dev/null)"
+kill -9 "$server_pid"; rm -f "$MAC_DIR/server.pid"
+# catches: a deploy over a server no pid file names. Its boot fails on the port, and the health probe then
+# reads 200 from the old server: "healthy" on code the deploy replaced under it.
+python3 -m http.server --bind 127.0.0.1 "$API_PORT" > /dev/null 2>&1 & holder=$!
+for _ in $(seq 1 50); do python3 -c 'import socket, sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), 1)' "$API_PORT" 2> /dev/null && break; sleep 0.2; done
+out=$(EX "$(mac_server_stop)" 2>&1); rc=$?
+case_is "a port another process holds is refused" "1 1 alive" "$rc $(grep -c "port $API_PORT of this host answers" <<< "$out") $(alive "$holder")"
+kill "$holder"
+# catches: a probe that cannot run read as a free port. The deploy would then replace the code under a server
+# it did not see.
+mkdir "$T/nopy"; printf '#!/bin/sh\nexit 1\n' > "$T/nopy/python3"; chmod +x "$T/nopy/python3"
+out=$(PATH=$T/nopy:$PATH EX "$(mac_server_stop)" 2>&1); rc=$?
+case_is "a probe that cannot run fails the stop" "1 1" "$rc $(grep -c 'could not probe' <<< "$out")"
 
 # catches: a boot that goes on after a failed cd and starts whatever .venv the home directory holds
 MAC_DIR="$T/absent"
@@ -78,7 +124,7 @@ calls=$T/calls; : > "$calls"
 CP() { :; }
 EX() { echo "$1" >> "$calls"; case "$1" in *setup_mac.sh*) PATH=$T/bin:$PATH bash -c "${1//\/tmp\/setup_mac.sh/$here/setup_mac.sh}" ;; esac; }
 out=$(mac_setup "$here/setup_mac.sh" 2>&1); rc=$?
-case_is "a host the setup refuses is not stopped" "1 0 1" "$rc $(grep -c pkill "$calls") $(grep -c 'runs on an Apple Silicon Mac' <<< "$out")"
+case_is "a host the setup refuses is not stopped" "1 0 1" "$rc $(grep -c server.pid "$calls") $(grep -c 'runs on an Apple Silicon Mac' <<< "$out")"
 
 # --- what the deploy script refuses before it reaches a target ---------------------------------------------------
 deploy=$here/../deploy_tinkercloud.sh
