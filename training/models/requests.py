@@ -343,6 +343,22 @@ class Datum(BaseModel):
     loss_fn_inputs: Dict[str, TensorData] = Field(..., description="Loss function inputs")
 
 
+def refuse_empty_model_inputs(data: Sequence[Datum]) -> None:
+    """Raises ValueError (a 400) naming the first datum whose model_input holds no token: the form it is read
+    in (chunks, else tokens, else input_ids, as verl's, nemo_rl's and automodel's converters read it) is absent
+    or empty, as
+    PromptInput.get_tokens refuses a prompt. An image chunk carries no token ids: its placeholder tokens sit
+    in the text chunks beside it (nemo_rl's converter), so a datum of image chunks alone is refused too."""
+    for i, datum in enumerate(data):
+        model_input = datum.model_input
+        if model_input.chunks:
+            empty = not any(chunk.tokens for chunk in model_input.chunks)
+        else:
+            empty = not (model_input.tokens or model_input.input_ids)
+        if empty:
+            raise ValueError(f"model_input of datum {i} holds no tokens")
+
+
 # The loss inputs in which NaN is refused: no loss can guard against it (a clamp keeps NaN, and NaN times
 # a zero advantage is NaN). -inf stays a value of `logprobs`: a sampler returns it for a token whose
 # logprob was not finite, and the RL losses clamp and count it.
