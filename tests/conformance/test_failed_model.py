@@ -181,7 +181,7 @@ def test_a_submit_on_a_failed_model_is_refused_with_410_and_sent_once(model, ser
         ("/api/v1/forward_backward", lambda: client.forward([datum], "cross_entropy").result(timeout=60)),
         ("/api/v1/save_weights", lambda: client.save_state("after").result(timeout=60)),
         ("/api/v1/save_weights_for_sampler", lambda: client.save_weights_for_sampler("after").result(timeout=60)),
-        ("/api/v1/load_weights", lambda: client.load_state(checkpoint).result(timeout=60)),
+        # load_weights goes raw only: tinker 0.43.0's TrainingClient has no load_state
         ("/api/v1/asample", lambda: sampler.sample(
             prompt=tinker.ModelInput.from_ints(TOKENS), num_samples=1,
             sampling_params=tinker.SamplingParams(max_tokens=2)).result(timeout=60)),
