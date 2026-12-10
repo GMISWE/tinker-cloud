@@ -83,6 +83,29 @@ def test_a_negative_adam_clip_is_422_naming_the_field(server, adamw):
     assert r.status_code == 200, r.text
 
 
+# one case per bound: deleting the bound lets its case through to the optimizer
+@pytest.mark.parametrize("field,value", [
+    ("learning_rate", -1e-4),   # a gradient ascent step
+    ("beta1", 1.0),             # bias correction 1 - beta1**t is 0: the update divides by it
+    ("beta1", -0.1),
+    ("beta2", 1.0),
+    ("beta2", -0.1),
+    ("eps", -1.0),              # sqrt(v) + eps can reach 0: the update divides by it
+    ("weight_decay", -0.1),
+])
+def test_adam_params_outside_adamws_domain_are_422_naming_the_field(server, adamw, field, value):
+    """automodel's worker writes a step's values into its AdamW's param_groups, past the constructor's checks."""
+    r = _step(server, adamw.model_id, {"adam_params": {"learning_rate": 1e-3, field: value}})
+    assert r.status_code == 422 and field in r.text, (r.status_code, r.text)
+
+
+def test_adam_params_on_adamws_bounds_are_accepted(server, adamw):
+    """The bounds AdamW includes: a strict bound refuses tests/gpu/test_automodel_worker.py's linear step."""
+    r = _step(server, adamw.model_id, {"adam_params": {"learning_rate": 0.0, "beta1": 0.0, "beta2": 0.0,
+                                                       "eps": 0.0, "weight_decay": 0.0}})
+    assert r.status_code == 200, r.text
+
+
 def test_both_or_neither_parameter_key_is_400(server, dimuon):
     r = _step(server, dimuon.model_id, {"adam_params": {"learning_rate": 1e-3},
                                         "optimizer_params": {"type": "dimuon", "learning_rate": 1e-3}})

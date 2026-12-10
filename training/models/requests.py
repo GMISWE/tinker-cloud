@@ -471,13 +471,19 @@ class ForwardBackwardRequest(BaseModel):
 
 
 class AdamParams(BaseModel):
-    """One AdamW step's hyperparameters (SDK `AdamParams`, sent as `adam_params`)."""
+    """One AdamW step's hyperparameters (SDK `AdamParams`, sent as `adam_params`).
+
+    The bounds are the ones torch.optim.AdamW's constructor checks. They are checked here because a backend
+    writes each step's values into its live optimizer's param_groups (automodel's worker optim_step), which
+    the constructor's checks never see. A value that is not finite is refused as DimuonParams refuses it."""
+    model_config = ConfigDict(allow_inf_nan=False)
+
     type: Literal["adamw"] = "adamw"   # the SDK's adam_params carry no type: the field names the family
-    learning_rate: float = Field(default=0.0001, description="Learning rate")
-    beta1: float = Field(default=0.9, description="Beta1 coefficient")
-    beta2: float = Field(default=0.95, description="Beta2 coefficient")
-    eps: float = Field(default=1e-12, description="Epsilon for numerical stability")
-    weight_decay: float = Field(default=0.0, description="Weight decay")
+    learning_rate: float = Field(default=0.0001, ge=0, description="Learning rate")
+    beta1: float = Field(default=0.9, ge=0, lt=1, description="Beta1 coefficient")
+    beta2: float = Field(default=0.95, ge=0, lt=1, description="Beta2 coefficient")
+    eps: float = Field(default=1e-12, ge=0, description="Epsilon for numerical stability")
+    weight_decay: float = Field(default=0.0, ge=0, description="Weight decay")
     # the SDK defines 0 (no clipping) and positive norms; a negative one is a caller bug
     grad_clip_norm: float = Field(default=0.0, ge=0, description="Gradient clip norm (0.0 = no clipping)")
 
