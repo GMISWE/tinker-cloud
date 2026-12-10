@@ -7,6 +7,7 @@ load the configuration and call it.
 """
 import asyncio
 import logging
+import math
 import os
 import signal
 
@@ -15,6 +16,8 @@ os.environ["RAY_DISABLE_AUTO_INIT"] = "1"
 
 import ray
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 # Import modules
@@ -224,6 +227,12 @@ def create_app(config: TrainingConfig) -> FastAPI:
         return JSONResponse(status_code=exc.status_code, content={"error": str(exc), "status_code": exc.status_code,
                                                                   "path": str(request.url.path)})
 
+    @application.exception_handler(RequestValidationError)
+    async def request_validation_handler(request: Request, exc: RequestValidationError):
+        """FastAPI's own 422 body, with each float that is not finite written as its name: the body echoes the
+        input it refused, JSON has no NaN or Infinity, and the server's parser reads both."""
+        return JSONResponse(status_code=422, content={"detail": _name_non_finite(jsonable_encoder(exc.errors()))})
+
     @application.exception_handler(HTTPException)
     async def http_exception_handler(request: Request, exc: HTTPException):
         """Handle HTTP exceptions with structured responses"""
@@ -249,6 +258,17 @@ def create_app(config: TrainingConfig) -> FastAPI:
         )
 
     return application
+
+
+def _name_non_finite(value):
+    """`value` (JSON-shaped) with each float that is not finite replaced by its name: 'nan', 'inf' or '-inf'."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: _name_non_finite(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_name_non_finite(item) for item in value]
+    return value
 
 
 async def _free_within_limit(application: FastAPI) -> None:
