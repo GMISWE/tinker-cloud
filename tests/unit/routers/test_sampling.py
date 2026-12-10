@@ -43,12 +43,14 @@ def test_a_prompt_with_no_tokens_is_a_400_and_registers_no_sample(client, prompt
     assert sample_futures.register("r2", "asample", None, "s", 0) == "r2"
 
 
-@pytest.mark.parametrize("prompts", [
-    [[]],               # one prompt with no tokens; was sampled as an empty prompt
-    [],                 # no prompts; was registered and resolved to zero sequences
-    [[5, 6, 7], []],    # an empty prompt after a non-empty one; a check of prompts[0] alone lets it through
+@pytest.mark.parametrize("prompts, detail", [
+    ([[]], "No tokens found in prompts [0]"),   # one prompt with no tokens; was sampled as an empty prompt
+    ([], "No prompts given"),                   # no prompts; was registered and resolved to zero sequences
+    # an empty prompt after a non-empty one; a check of prompts[0] alone lets it through, and a detail
+    # that names index 0 is wrong
+    ([[5, 6, 7], []], "No tokens found in prompts [1]"),
 ])
-def test_sample_with_a_prompt_of_no_tokens_is_a_400_and_registers_no_sample(client, prompts):
+def test_sample_with_a_prompt_of_no_tokens_is_a_400_and_registers_no_sample(client, prompts, detail):
     c, sample_futures = client
     # a base-model sampler names its model in a header, so the route resolves its target without the
     # store; without the check the request is registered and answered 200
@@ -56,5 +58,5 @@ def test_sample_with_a_prompt_of_no_tokens_is_a_400_and_registers_no_sample(clie
         "prompts": prompts, "sampling_session_id": "s", "seq_id": 0, "sampling_params": {"max_tokens": 4},
     })
     assert response.status_code == 400
-    assert "prompt" in response.json()["detail"]
+    assert response.json()["detail"] == detail
     assert sample_futures.register("r2", "sample", None, "s", 0) == "r2"
