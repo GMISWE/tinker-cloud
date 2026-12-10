@@ -68,7 +68,9 @@
 #           host), MAC_DIR (the directory on the Mac that holds the code, the venv and the data; default
 #           tinkercloud, under the ssh user's home). The Mac needs uv and python3. Every deploy replaces the code,
 #           brings the venv up to date and restarts the server, with or without --code-only. The server
-#           listens on 127.0.0.1 only: nothing on a Mac stands between its port and the network.
+#           listens on 127.0.0.1 only: nothing on a Mac stands between its port and the network. Only the
+#           server MAC_DIR/server.pid names is stopped; a deploy is refused while another process answers
+#           on the port (lib/mac.sh).
 #
 # --code-only  Skip pod/container creation; redeploy code + restart server.
 #
