@@ -40,6 +40,7 @@ jobs:
       - run: scripts/lib/server_health_test.sh
       - run: scripts/lib/setup_pins_test.sh
       - run: scripts/lib/pod_spec_test.sh
+      - run: scripts/lib/mac_test.sh
       # the runner ships shellcheck; `source=` directives resolve from the repo root
       - run: shellcheck -S warning $(git ls-files '*.sh')
       # SC2006 is a style finding, but backticks inside an unquoted heredoc run as a command: a comment's
