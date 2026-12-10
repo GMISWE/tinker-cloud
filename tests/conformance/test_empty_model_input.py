@@ -15,8 +15,10 @@ def test_the_sdks_empty_datum_is_400_naming_it(model):
     """ModelInput.from_ints([]) is one text chunk holding no tokens, sent as proto: a check on the JSON
     arrival alone, or on the flat tokens form alone, passes it."""
     empty = types.Datum(model_input=types.ModelInput.from_ints([]), loss_fn_inputs={"weights": [], "target_tokens": []})
-    with pytest.raises(tinker.BadRequestError, match="model_input of datum 0 holds no tokens"):
+    with pytest.raises(tinker.BadRequestError) as refused:
         model.forward_backward([empty], "cross_entropy").result()
+    assert refused.value.status_code == 400
+    assert refused.value.body["error"] == "model_input of datum 0 holds no tokens", refused.value.body
 
 
 @pytest.mark.parametrize("model_input", [
@@ -30,4 +32,4 @@ def test_a_json_datum_with_no_tokens_is_400_naming_it(server, model, model_input
     r = server.post("/api/v1/forward_backward", {"model_id": model.model_id, "forward_backward_input": {
         "data": [datum], "loss_fn": "cross_entropy"}})
     assert r.status_code == 400, (r.status_code, r.text)
-    assert "model_input of datum 0 holds no tokens" in r.json()["error"]
+    assert r.json()["error"] == "model_input of datum 0 holds no tokens"
