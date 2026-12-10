@@ -84,19 +84,22 @@ def test_a_negative_adam_clip_is_422_naming_the_field(server, adamw):
 
 
 # one case per bound: deleting the bound lets its case through to the optimizer
-@pytest.mark.parametrize("field,value", [
-    ("learning_rate", -1e-4),   # a gradient ascent step
-    ("beta1", 1.0),             # bias correction 1 - beta1**t is 0: the update divides by it
-    ("beta1", -0.1),
-    ("beta2", 1.0),
-    ("beta2", -0.1),
-    ("eps", -1.0),              # sqrt(v) + eps can reach 0: the update divides by it
-    ("weight_decay", -0.1),
+@pytest.mark.parametrize("field,value,bound", [
+    ("learning_rate", -1e-4, "greater_than_equal"),   # a gradient ascent step
+    ("beta1", 1.0, "less_than"),                      # bias correction 1 - beta1**t is 0: the update divides by it
+    ("beta1", -0.1, "greater_than_equal"),
+    ("beta2", 1.0, "less_than"),
+    ("beta2", -0.1, "greater_than_equal"),
+    ("eps", -1.0, "greater_than_equal"),              # sqrt(v) + eps can reach 0: the update divides by it
+    ("weight_decay", -0.1, "greater_than_equal"),
 ])
-def test_adam_params_outside_adamws_domain_are_422_naming_the_field(server, adamw, field, value):
-    """automodel's worker writes a step's values into its AdamW's param_groups, past the constructor's checks."""
+def test_adam_params_outside_adamws_domain_are_422_naming_the_field(server, adamw, field, value, bound):
+    """automodel's worker writes a step's values into its AdamW's param_groups, past the constructor's checks.
+    The 422 holds one error, on the field and its bound: every body also carries learning_rate, so a body that
+    only names the field passes a refusal of the wrong one."""
     r = _step(server, adamw.model_id, {"adam_params": {"learning_rate": 1e-3, field: value}})
-    assert r.status_code == 422 and field in r.text, (r.status_code, r.text)
+    assert r.status_code == 422, (r.status_code, r.text)
+    assert [(e["loc"], e["type"]) for e in r.json()["detail"]] == [(["body", "adam_params", field], bound)], r.text
 
 
 def test_adam_params_on_adamws_bounds_are_accepted(server, adamw):
