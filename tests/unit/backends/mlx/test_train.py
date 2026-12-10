@@ -52,11 +52,11 @@ class _Block(nn.Module):
 
 
 class _Tiny(nn.Module):
-    def __init__(self):
+    def __init__(self, dim=8):
         super().__init__()
-        self.embed = nn.Embedding(16, 8)
-        self.layers = [_Block(8), _Block(8)]
-        self.lm_head = nn.Linear(8, 16, bias=False)
+        self.embed = nn.Embedding(16, dim)
+        self.layers = [_Block(dim), _Block(dim)]
+        self.lm_head = nn.Linear(dim, 16, bias=False)
 
     def __call__(self, token_ids):
         hidden = self.embed(token_ids)
@@ -66,11 +66,19 @@ class _Tiny(nn.Module):
         return self.lm_head(hidden)
 
 
+class _Tok:
+    """The two things the backend asks of mlx-lm's tokenizer wrapper. Token 15 is EOS; id i decodes to a letter."""
+    eos_token_ids = {15}
+
+    def decode(self, ids):
+        return "".join(chr(ord("a") + i) for i in ids)
+
+
 def _open():
     mx.random.seed(0)
     backend = MlxBackend()
     spec = lora_spec({"rank": 4, "alpha": 8, "train_unembed": False})
-    handle = backend.open_model("m", _Tiny(), spec, "tiny", 32)
+    handle = backend.open_model("m", _Tiny(), _Tok(), spec, "tiny", 32)
     return backend, handle
 
 
@@ -83,8 +91,8 @@ def test_rank_zero_is_refused_and_the_unembedding_trains_by_default():
 
 
 def test_train_unembed_adapts_lm_head():
-    on = MlxBackend().open_model("on", _Tiny(), lora_spec({"rank": 4, "alpha": 8}), "tiny", 32)
-    off = MlxBackend().open_model("off", _Tiny(), lora_spec({"rank": 4, "alpha": 8, "train_unembed": False}), "tiny", 32)
+    on = MlxBackend().open_model("on", _Tiny(), _Tok(), lora_spec({"rank": 4, "alpha": 8}), "tiny", 32)
+    off = MlxBackend().open_model("off", _Tiny(), _Tok(), lora_spec({"rank": 4, "alpha": 8, "train_unembed": False}), "tiny", 32)
     assert isinstance(on.model.lm_head, LoRALinear)
     assert on.model.lm_head.scale == 8 / 4
     assert sorted(key for key, _ in tree_flatten(on.model.lm_head.trainable_parameters())) == ["lora_a", "lora_b"]
@@ -157,7 +165,7 @@ def test_an_adapter_round_trips(tmp_path):
         await backend.forward_backward(handle, data, "cross_entropy")
         await backend.apply_optimizer_step(handle, AdamParams(learning_rate=0.2))
         await backend.save_checkpoint(handle, tmp_path, step=1)
-        fresh = backend.open_model("n", _Tiny(), handle.spec, "tiny", 32)
+        fresh = backend.open_model("n", _Tiny(), _Tok(), handle.spec, "tiny", 32)
         await backend.load_checkpoint(fresh, tmp_path, optimizer=True)
         return handle, fresh
 

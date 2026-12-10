@@ -70,26 +70,44 @@ def _keep(key: str, spec: LoraSpec) -> bool:
     return spec.train_attn and spec.train_mlp
 
 
+def tied_embedding_owner(model):
+    """The module whose `embed_tokens` is also the unembedding, or None for a model with an `lm_head`."""
+    inner = getattr(model, "model", model)
+    if getattr(model, "lm_head", None) is None and hasattr(inner, "embed_tokens"):
+        return inner
+    return None
+
+
 def adapt(model, spec: LoraSpec) -> None:
     """Replace every selected linear in every block, and the unembedding when asked, with a LoRA layer.
     Freeze the base weights."""
     import mlx.nn as nn
-    from mlx_lm.tuner.lora import LoRAEmbedding, LoRALinear, LoRASwitchLinear
+    from mlx_lm.tuner.lora import LoRAEmbedding, LoRALinear, QuantizedSwitchLinear, SwitchLinear
     from mlx_lm.tuner.utils import linear_to_lora_layers
 
     body = transformer_body(model)
     keys: Set[str] = set()
+    experts: Set[str] = set()
 
     def collect(path, module):
         if isinstance(module, (nn.Linear, nn.QuantizedLinear, nn.Embedding)):
             keys.add(path)
+        elif isinstance(module, (SwitchLinear, QuantizedSwitchLinear)):
+            experts.add(path)
 
     for layer in body.layers:
         layer.apply_to_modules(collect)
     chosen = {key for key in keys if _keep(key, spec)}
+    skipped = sorted(key for key in experts if _keep(key, spec))
+    if skipped:
+        # a mixture-of-experts layer holds one weight per expert; the adapter file has no form for it yet
+        raise BackendError(
+            f"mlx does not adapt mixture-of-experts layers ({len(skipped)} selected, the first is {skipped[0]})",
+            backend="mlx", operation="create_model",
+        )
     head = getattr(model, "lm_head", None)
-    inner = getattr(model, "model", model)
-    tied = head is None and hasattr(inner, "embed_tokens")
+    inner = tied_embedding_owner(model)
+    tied = inner is not None
     if spec.train_unembed and not (tied or isinstance(head, (nn.Linear, nn.QuantizedLinear))):
         raise BackendError(
             f"mlx found no unembedding to adapt on {type(model).__name__}; train_unembed=True",
@@ -114,7 +132,7 @@ def adapt(model, spec: LoraSpec) -> None:
             model.lm_head = LoRALinear.from_base(head, **lora)
 
     def thaw(_path, module):
-        if isinstance(module, (LoRALinear, LoRAEmbedding, LoRASwitchLinear)):
+        if isinstance(module, (LoRALinear, LoRAEmbedding)):
             module.freeze()
             module.unfreeze(keys=["lora_a", "lora_b"], recurse=False)
 
