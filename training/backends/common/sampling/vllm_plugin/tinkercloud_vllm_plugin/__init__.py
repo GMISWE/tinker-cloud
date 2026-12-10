@@ -22,6 +22,7 @@ request.
 Loaded by vLLM >= 0.26 when VLLM_PLUGINS names `tinkercloud`.
 """
 
+import logging
 import math
 from argparse import Namespace
 from typing import Any, Optional
@@ -38,6 +39,8 @@ from vllm.utils import random_uuid
 
 # Matches the floor vLLM applies at its own serving boundaries.
 CLAMPED_LOGPROB = -9999.0
+
+logger = logging.getLogger(__name__)
 
 
 class GenerateRequest(msgspec.Struct):
@@ -119,6 +122,13 @@ def _response(request_id: str, req: GenerateRequest, final, k_sample: int, k_pro
                 for i, t in enumerate(ids)
             ])
         choices.append(Choice(index=out.index, finish_reason=out.finish_reason, token_ids=ids, logprobs=logprobs))
+    sampled = [out.logprobs[i][t].logprob
+               for out in final.outputs if out.logprobs is not None for i, t in enumerate(out.token_ids)]
+    floored = sum(not math.isfinite(logprob) for logprob in sampled)
+    if floored:
+        # the trainer reads the floor as a sampling logprob: a ratio against it is clamped there
+        logger.warning("request %s: floored %d of %d sampled logprobs that were not finite to %s",
+                       request_id, floored, len(sampled), CLAMPED_LOGPROB)
     prompt_logprobs = None
     prompt_top_logprobs = None
     if final.prompt_logprobs is not None:

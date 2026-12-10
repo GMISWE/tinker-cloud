@@ -47,6 +47,7 @@ class SampleFuture:
     result: Optional[Dict[str, Any]] = None
     result_proto: Optional[bytes] = None
     error: Optional[str] = None
+    failed_response: Optional[Dict[str, str]] = None   # set with `error` when the sample's model failed
     task: Optional[asyncio.Task] = None
     done: asyncio.Event = field(default_factory=asyncio.Event)
     created_at: float = field(default_factory=time.monotonic)
@@ -147,11 +148,12 @@ class SampleFutureStore:
         fut.status, fut.result, fut.result_proto = "completed", result, result_proto
         self._finish(fut, "finished")
 
-    def fail(self, request_id: str, error: str) -> None:
+    def fail(self, request_id: str, error: str, failed_response: Optional[Dict[str, str]] = None) -> None:
+        """`failed_response`: the body the future answers with when the sample's model failed."""
         fut = self._futures[request_id]
         if fut.status != "pending":
             return
-        fut.status, fut.error = "failed", error
+        fut.status, fut.error, fut.failed_response = "failed", error, failed_response
         self._finish(fut, "failed")
 
     def _finish(self, fut: SampleFuture, state: str) -> None:

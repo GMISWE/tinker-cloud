@@ -34,6 +34,12 @@ class BackendError(Exception):
         super().__init__(detail)
 
 
+class ModelFailed(BackendError):
+    """The model's state is no longer known good and the backend released its workers. The handle
+    carries the reason (`BackendHandle.failure`) from here on: the model can only be deleted, and
+    the service answers its other requests with that reason (core/model_state.py)."""
+
+
 @dataclass
 class BackendHandle:
     """Opaque handle to backend-specific runtime state."""
@@ -63,6 +69,9 @@ class BackendHandle:
     # language modeling unless a classification backend read one.
     objective: str = "language_modeling"
     num_labels: Optional[int] = None
+    # Why the model failed, set by the backend before it raises ModelFailed; None while the model's
+    # state is known good. The service reads it to answer the model's requests (core/model_state.py).
+    failure: Optional[str] = None
 
 
 # Each backend's handle subclass: a backend only ever receives the handles its

@@ -21,12 +21,14 @@ from ..models.responses import AsyncOperationResponse
 from ..services.training_service import TrainingService
 from ..core.task_manager import TaskManager
 from ..core.request_log import RequestSize
-from ..core.dependencies import verify_api_key_dep, get_training_clients, get_futures_storage, get_training_service
+from ..core.dependencies import (
+    verify_api_key_dep, get_task_manager, get_training_clients, get_training_service,
+)
 from ..core import loss_registry
+from ..core.model_state import serving_model
 from ..proto import PROTO_CONTENT_TYPE
 from ..proto.request_conv import WireError, parse_forward_backward_request
 from .body_encoding import decompress_zstd
-from ..storage import FuturesStorage
 from ..utils.helpers import generate_request_id
 
 logger = logging.getLogger(__name__)
@@ -37,12 +39,6 @@ router = APIRouter(
     responses={404: {"description": "Model not found"}}
 )
 
-
-def get_task_manager(
-    futures_storage: FuturesStorage = Depends(get_futures_storage)
-) -> TaskManager:
-    """Dependency: Get task manager instance"""
-    return TaskManager(futures_storage)
 
 
 def _validate_loss(loss_fn: str, loss_fn_config) -> None:
@@ -60,9 +56,7 @@ def _submit_pass(
     """Queue a forward or forward_backward pass over `batch` (a ForwardInput /
     ForwardBackwardInput) and return its future. Shared by both endpoints:
     which pass runs is decided here, not by the URL."""
-    if model_id not in training_clients:
-        raise HTTPException(status_code=404, detail=f"Model {model_id} not found")
-    client_info = training_clients[model_id]
+    client_info = serving_model(training_clients, model_id)
     _validate_loss(batch.loss_fn, batch.loss_fn_config)
     try:
         refuse_nan_inputs(batch.data)
@@ -173,12 +167,7 @@ async def optim_step(
     request_id = generate_request_id()
 
     # Check if model exists
-    if request.model_id not in training_clients:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Model {request.model_id} not found"
-        )
-    client_info = training_clients[request.model_id]
+    client_info = serving_model(training_clients, request.model_id)
     # The SDK sends Adam as `adam_params` and every other family as
     # `optimizer_params`; the parameters must be the model's own family
     # or the step fails here, not under the wrong optimizer.

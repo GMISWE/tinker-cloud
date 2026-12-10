@@ -24,6 +24,10 @@ Order. The service's per-model ordering (services/ordering.py) delivers a model'
 and in program order, and a barrier only after its earlier passes complete. With `same_key` this
 queue keeps that order. A backend whose `admit` defers answers for the order it gives up.
 
+Close. `abandon(reason)` closes the group: what is queued and what is submitted later fails with the
+closed error. `fail(make_error)` closes it with the owner's error instead, for a group whose workers
+are gone: every such operation then reports why.
+
 Failure. One run, one fault: a `run_pass` that raises fails every request in the run. An `admit` that
 raises fails the run and the operation it was ruling on. So a backend refuses a bad request before it
 submits it. Errors raised here carry the backend's name, given at construction.
@@ -125,6 +129,7 @@ class GroupScheduler(Generic[K, P, R]):
         self._waiting: Deque[Op] = deque()   # ruled on (DEFER or END), not run; runs before `_queue`
         self._wakeup = asyncio.Event()
         self._closed: Optional[str] = None   # the close reason
+        self._closed_with: Optional[Callable[[], BackendError]] = None   # `fail`'s error, in place of the closed error
         self._in_progress: Tuple[Op, ...] = ()   # what the worker awaits; a worker that dies fails it too
         self._worker = asyncio.create_task(self._loop(), name=f"scheduler:{name}")
         self._worker.add_done_callback(self._on_worker_exit)
@@ -150,6 +155,13 @@ class GroupScheduler(Generic[K, P, R]):
                 self._fail(ops.popleft().future, self._closed_error())
         self._wakeup.set()
 
+    def fail(self, make_error: Callable[[], BackendError]) -> None:
+        """abandon, with `make_error()` in place of the closed error: every queued op and every
+        later submission fail with an error of their own from it. Callable from inside the op in
+        progress, which finishes."""
+        self._closed_with = make_error
+        self.abandon(str(make_error()))
+
     async def close(self, reason: str) -> None:
         """abandon(reason), then wait for the op in progress. A worker that
         already ended (cancelled through an earlier close, or dead) is not
@@ -164,7 +176,9 @@ class GroupScheduler(Generic[K, P, R]):
         return asyncio.get_running_loop().create_future()
 
     def _closed_error(self) -> BackendError:
-        """One message for a closed group: what the close failed and what is submitted after it."""
+        """One error for a closed group: what the close failed and what is submitted after it."""
+        if self._closed_with is not None:
+            return self._closed_with()
         return BackendError(f"training group {self.name} is closed: {self._closed}",
                             backend=self.backend, operation="schedule")
 

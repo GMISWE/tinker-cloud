@@ -13,6 +13,7 @@ forward + backward + optimizer.step() in a single call.
 """
 import asyncio
 import logging
+import math
 import weakref
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -23,7 +24,8 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
-from ..base import BackendError, BackendHandle, SampleRequestError, TrainingBackend
+from ..base import BackendError, BackendHandle, ModelFailed, SampleRequestError, TrainingBackend
+from ..common.errors import NonFiniteGradNorm
 from ..common.scheduler import GroupScheduler, PassKey, one_at_a_time, pass_key
 from ...utils.model_config import is_vlm_config, read_raw_hf_config
 from ..objectives import classification_spec
@@ -92,7 +94,9 @@ class NemoRLHandle(BackendHandle):
     # The model's training operations, each alone, in arrival order; set by create_model, so a
     # handle built otherwise has none. It stays closed after the delete, for as long as the handle.
     scheduler: GroupScheduler = field(init=False, repr=False)
-    torn_down: bool = False              # the delete's teardown completed
+    torn_down: bool = False              # the model's workers and placement groups are released
+    # One release of a failed model's workers at a time: its delete waits for the release the failure started.
+    _release_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class NemoRLBackend(TrainingBackend[NemoRLHandle]):
@@ -409,9 +413,16 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
         regardless of train_global_batch_size. Micro-batching is controlled
         by train_micro_batch_size. Ensure config matches expected total.
 
-        Failure recovery: Buffer is cleared BEFORE policy.train() to
-        prevent stale data re-processing. If policy.train() fails (OOM),
-        the client must re-send all forward_backward() data.
+        Failure: the buffer is cleared BEFORE policy.train(), so a failed step
+        takes its batch with it. On the DTensor worker the model trains on:
+        the client sends the forward_backward() data again. That worker takes
+        no step on a gradient norm that is not finite, and the step fails by
+        name with the weights and their version where they were. The Megatron
+        worker stops a training pass where it failed and leaves its rerun
+        state machine mid-pass, so any exception out of policy.train() there
+        fails the model (ModelFailed): its workers are released and it can
+        only be deleted. So does a norm that is not finite coming back from
+        it: that worker has no guard on its step.
         """
         try:
             if not handle.data_buffer:
@@ -511,13 +522,19 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
                     # defaulting to config train_global_batch_size.
                     _ensure_dyn_mb_budget(handle, all_data)
                     _t = time.time()
-                    train_result = await asyncio.to_thread(
-                        handle.policy.train,
-                        data=all_data,
-                        loss_fn=active_loss_fn,
-                        eval_mode=False,
-                        gbs=all_data.size,
-                    )
+                    megatron = handle.config["policy"]["megatron_cfg"]["enabled"]
+                    try:
+                        train_result = await asyncio.to_thread(
+                            handle.policy.train,
+                            data=all_data,
+                            loss_fn=active_loss_fn,
+                            eval_mode=False,
+                            gbs=all_data.size,
+                        )
+                    except Exception as e:
+                        if not megatron:
+                            raise
+                        raise await _fail_model(handle, _last_line(e), "apply_optimizer_step") from e
                     phases["train"] = time.time() - _t
 
                     logger.info(
@@ -526,6 +543,22 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
                         list(train_result.keys()),
                         {k: v for k, v in train_result.get("all_mb_metrics", {}).items()},
                     )
+
+                    grad_norm = float(train_result["grad_norm"])
+                    if not math.isfinite(grad_norm):
+                        if megatron:
+                            raise await _fail_model(
+                                handle, f"policy.train returned grad norm {grad_norm}", "apply_optimizer_step")
+                        # The DTensor worker took no step on this norm and zeroed the gradients: the
+                        # weights and their version stay and no refit is owed. The engine this step
+                        # put to sleep wakes with the weights it holds; left asleep, the next sample
+                        # never returns (read 2026-12-09: none in 300 s).
+                        if handle.policy_generation is not None and not handle.debug_train_only:
+                            await asyncio.to_thread(_wake_generation_stale, handle.policy,
+                                                    handle.policy_generation, handle.colocated_inference)
+                            if handle.colocated_inference:
+                                handle.training_resident = False   # the wake offloaded the policy
+                        raise NonFiniteGradNorm(grad_norm)
 
                     # BUG-015: weights advanced — the version bumps so pinned
                     # samplers (e.g. DPO's frozen reference) stop matching the
@@ -542,7 +575,8 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
                     # If training failed before refit, reset state so sampling
                     # doesn't get permanently stuck in training_ready.
                     async with handle._generation_state_lock:
-                        if handle.generation_state == "training_ready":
+                        # a failed model keeps "training_ready": no sample is admitted to its killed engine
+                        if handle.generation_state == "training_ready" and handle.failure is None:
                             logger.warning(
                                 "apply_optimizer_step failed before refit for %s "
                                 "— resetting generation_state to generation_ready",
@@ -591,6 +625,8 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
 
         except BackendError:
             raise
+        except NonFiniteGradNorm as e:
+            raise BackendError(str(e), backend="nemo_rl", operation="apply_optimizer_step") from e
         except Exception as e:
             raise BackendError(
                 str(e), backend="nemo_rl", operation="apply_optimizer_step", original_error=e,
@@ -732,7 +768,12 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
     async def delete_model(self, handle: NemoRLHandle) -> None:
         """Tear down NeMo RL Policy and release GPU resources. The model's scheduler
         closes with the delete, failed or not: what is queued behind it, and what
-        is submitted after it, gets the scheduler's closed error."""
+        is submitted after it, gets the scheduler's closed error. A failed model
+        released its workers at the failure: its delete waits for that release,
+        and runs it again only if it did not finish."""
+        if handle.failure is not None:
+            await _release_failed(handle)
+            return
         ran = False
 
         async def delete() -> None:
@@ -743,6 +784,9 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
         try:
             await handle.scheduler.submit_barrier(delete)
         except BackendError:
+            if handle.failure is not None:   # the model failed while this delete waited behind the step
+                await _release_failed(handle)
+                return
             if ran or handle.torn_down:   # the teardown's own fault, or a model already gone: the caller hears it
                 raise
             # The scheduler closed before this delete ran: an earlier delete failed half-way (the
@@ -1089,6 +1133,8 @@ async def _ensure_generation_ready(handle: NemoRLHandle) -> None:
         handle.model_id,
     )
     async with handle._training_lock:
+        if handle.failure is not None:   # the step this sample waited for failed the model: its engine is gone
+            raise ModelFailed(handle.failure, backend="nemo_rl", operation="sample")
         # Re-check: training may have completed and already set generation_ready
         async with handle._generation_state_lock:
             if handle.generation_state == "generation_ready":
@@ -1351,6 +1397,53 @@ def _init_nemo_rl_components(
         # create_model would see fewer free GPUs than the pod has.
         _release_clusters(inference_cluster, cluster)
         raise
+
+
+def _last_line(error: Exception) -> str:
+    """`error` in one line: its type and the last line of its message, which for a worker's
+    error (a RayTaskError, whose message is the remote traceback) is the worker's own exception."""
+    lines = str(error).strip().splitlines()
+    return f"{type(error).__name__}: {lines[-1]}" if lines else type(error).__name__
+
+
+async def _fail_model(handle: NemoRLHandle, reason: str, operation: str) -> ModelFailed:
+    """Fail `handle`'s model for `reason`: record it on the handle, fail what waits in the model's
+    scheduler and what is submitted later with ModelFailed, and release the workers. The caller is
+    the model's training operation in progress and raises the error returned here."""
+    handle.failure = reason
+    handle.scheduler.fail(lambda: ModelFailed(reason, backend="nemo_rl", operation="schedule"))
+    logger.error("NeMo RL model %s failed: %s", handle.model_id, reason)
+    try:
+        await _release_failed(handle)
+    except BackendError:
+        logger.exception("Could not release the workers of failed model %s; its delete tries again", handle.model_id)
+    return ModelFailed(reason, backend="nemo_rl", operation=operation)
+
+
+async def _release_failed(handle: NemoRLHandle) -> None:
+    """Release the workers and placement groups of a failed model, once: a call that finds a
+    release running waits for it, and one that finds it done does nothing."""
+    async with handle._release_lock:
+        if handle.torn_down:
+            return
+        try:
+            await asyncio.to_thread(_force_release, handle)
+        except Exception as e:
+            raise BackendError(str(e), backend="nemo_rl", operation="delete_model", original_error=e) from e
+        handle.torn_down = True
+        logger.info("NeMo RL model %s: workers of the failed model released", handle.model_id)
+
+
+def _force_release(handle: NemoRLHandle) -> None:
+    """Kill the model's policy and generation workers without asking them to clean up (a worker of a
+    failed model may be dead or mid-pass: `Policy.shutdown` calls each worker first), then remove the
+    placement groups."""
+    try:
+        handle.policy.worker_group.shutdown(force=True)
+        if handle.policy_generation is not None and handle.policy_generation is not handle.policy:
+            handle.policy_generation.worker_group.shutdown(force=True)
+    finally:
+        _release_clusters(handle.inference_cluster, handle.cluster)
 
 
 def _release_clusters(*clusters: Any) -> None:

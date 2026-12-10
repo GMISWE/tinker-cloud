@@ -58,6 +58,7 @@ from ...models.requests import Datum, LoraConfig, OptimParams
 from ...utils.model_config import model_context_length, read_raw_hf_config, remote_code_trusted
 from ..base import BackendError, BackendHandle, TrainingBackend, UnsupportedFeatureError
 from ..common import gpu_memory
+from ..common.importance_ratio import CLAMPED_POSITIONS
 from ..common.sampling.generation import sample_over_http
 from ..common.sampling.vllm_client import VllmLoraClient
 from ..common.scheduler import GroupScheduler, PassKey, pass_key, same_key
@@ -714,7 +715,8 @@ def _per_request(batch: Batch, outs: List[Dict[str, Any]], clip_range: Dict[str,
     for i, (start, end) in enumerate(batch.request_rows):
         outputs = [{"logprobs": _tensor(lp), "elementwise_loss": _tensor(el)}
                    for lp, el in zip(logprobs[i], elementwise[i])]
-        metrics: Dict[str, Any] = {"loss:sum": losses[i], "clamped_positions:sum": int(clamped[i]), "swap_seconds:max": swap,
+        metrics: Dict[str, Any] = {"loss:sum": losses[i], f"{CLAMPED_POSITIONS}:sum": int(clamped[i]),
+                                   "swap_seconds:max": swap,
                                    **memory, **clip_range}
         if batch.loss_fn is LossFn.GSPO:   # Tinker's gspo diagnostics: means over the request's sequences
             metrics["gspo_sequence_log_ratio:mean"] = float(cat["seq_log_ratio"][start:end].mean())

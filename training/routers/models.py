@@ -25,11 +25,11 @@ from ..core.dependencies import (
     get_model_service, 
     known_project,
     get_metadata_storage,
-    get_futures_storage, 
+    get_task_manager,
     get_training_clients,
     get_training_runs_metadata, 
 )
-from ..storage import MetadataStorage, FuturesStorage
+from ..storage import MetadataStorage
 from ..models.requests import (
     MAX_PAGE_LIMIT,
     CreateModelRequest,
@@ -55,12 +55,6 @@ from ..utils.helpers import MODEL_ID_HEADER, engine_name, engine_name_of
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
-
-def get_task_manager(
-    futures_storage: FuturesStorage = Depends(get_futures_storage)
-) -> TaskManager:
-    """Create TaskManager with FuturesStorage dependency."""
-    return TaskManager(futures_storage)
 
 
 # ============================================================================

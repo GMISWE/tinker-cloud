@@ -426,7 +426,7 @@ def sdk_face(gateway: Gateway) -> FastAPI:
             resp = await gateway.engine_call(engine, "POST", "/api/v1/resolve_sampler_target", ask)
         except EngineUnreachable as exc:
             raise HTTPException(status_code=503, detail=f"engine {engine.name} unreachable: {exc}") from exc
-        if resp.status != 200:   # the engine's verdict on the path: 404 unknown, 425 still saving, 400 malformed
+        if resp.status != 200:   # the engine's verdict on the path: 404 unknown, 425 still saving, 400 malformed, 410 its model failed
             return Response(content=resp.body, status_code=resp.status, headers=_str_headers(resp.headers))
         target = ResolveSamplerTargetResponse.model_validate(orjson.loads(resp.body))   # the engine's reply, checked once here
         if request.base_model and request.base_model != target.base_model:
