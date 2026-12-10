@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Cases for pod_memory_request and recreate_hint of scripts/lib/cluster.sh. kx and EX answer from a fake pod
-# spec, so no cluster is needed. One line per case, `ok <case>` or `not ok <case>`; exit 1 if any case is not ok.
+# Cases for pod_memory_request and recreate_hint of scripts/lib/cluster.sh, and for what the deploy script
+# puts in the pod spec and the `docker run` line. kx and EX answer from a fake pod spec, so no cluster is needed.
+# One line per case, `ok <case>` or `not ok <case>`; exit 1 if any case is not ok.
 #
 #   scripts/lib/pod_spec_test.sh
 set -uo pipefail
@@ -44,6 +45,14 @@ deploy=$here/../deploy_tinkercloud.sh
 case_is "the deploy computes its request from the limit" 1 \
   "$(grep -c '^POD_MEMORY_REQUEST=$(pod_memory_request "$POD_MEMORY_LIMIT")' "$deploy")"
 case_is "  and the pod spec requests it" 1 "$(grep -c 'requests: {cpu: "16", memory: $POD_MEMORY_REQUEST,' "$deploy")"
+# The torchtitan image's default user is not root and cannot create /app: without the uid the deploy stops at
+# setup_container.sh, on a cluster only.
+case_is "the torchtitan profile's container runs as root" 1 \
+  "$(sed -n '/^  torchtitan)/,/;;/p' "$deploy" | grep -c '^    CONTAINER_USER=0 ')"
+case_is "  and the pod spec names that user" 1 \
+  "$(grep -c 'securityContext: {${CONTAINER_USER:+runAsUser: $CONTAINER_USER, }capabilities' "$deploy")"
+case_is "  and the docker container runs as that user" 1 \
+  "$(grep -c 'DOCKER run .* ${CONTAINER_USER:+--user $CONTAINER_USER} ' "$deploy")"
 case_is "an emptyDir pod is warned about" 1 "$(recreate_hint deploy.sh automodel | grep -c 'emptyDir')"
 FAKE_PVC=p-data
 case_is "a PVC pod keeps its size" 1 "$(recreate_hint deploy.sh automodel | grep -c 'DATA_PVC_SIZE=500Gi ')"
