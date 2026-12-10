@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One-key deploy of a TinkerCloud dev environment (k8s pod, docker container or Slurm job).
 #
-#   deploy_tinkercloud.sh [--profile nemo_rl|bionemo|megatron_bridge|miles|automodel|verl] \
+#   deploy_tinkercloud.sh [--profile nemo_rl|bionemo|megatron_bridge|miles|automodel|verl|torchtitan] \
 #                         [--source dev|git] [--target k8s|docker|slurm] [--code-only]
 #
 # Profiles (cased by BASE IMAGE — the images ship incompatible stacks)
@@ -35,6 +35,10 @@
 #            at /workspace/verl and its wheels as a uv cache. Setup builds /workspace/verl/.venv, first
 #            on the image's PATH, so the Ray head, its workers and the server run from it. Starts Ray
 #            head + `python3 -m training` (TINKERCLOUD_BACKEND=verl), health-checks API_PORT. GPUS=4.
+#   torchtitan  TorchTitan env. Image built from training/backends/torchtitan/docker: TorchTitan's CI image
+#            with the torch build, the torchtitan wheel and the attention backend its release is validated
+#            with. No registry holds it: build it on the node (that directory's README). Env only (code,
+#            no server): no backend runs on TorchTitan yet. GPUS=2. Targets k8s and docker.
 #   Per-profile defaults (IMAGE, GPUS, NODE, BACKEND) are overridable by env vars;
 #   KUBECONFIG, NS and the node come from scripts/lib/cluster.sh.
 #   See specs/004-bionemo-classification/P5-TINKER-BACKEND.md.
@@ -91,6 +95,7 @@ done
 # shellcheck disable=SC1091  # sourced by path at run time: KUBECONFIG, NS, DEFAULT_NODE
 . "$SCRIPT_DIR/lib/cluster.sh"   # KUBECONFIG, NS, DEFAULT_NODE, require_tunnel, kx, EX, EX_TIMEOUT, pod_cmd, ray_head, TRUST_DOMAIN_LABEL, SERVER_PATTERN, SERVER_STOP, API_PORT, HF_TOKEN_POD_FILE, HF_TOKEN_CHECK, secret_write, DEV_API_KEY, API_KEY_POD_FILE, api_key_file_check, api_key_ready, server_boot, SERVER_BOOT_TIMEOUT, SERVER_HEALTH, pod_memory_request, recreate_hint
 BACKEND_ENV=()   # backend knobs as KEY=VAL, exported to the server process (step 6)
+CONTAINER_USER=  # uid the container runs as; blank keeps the image's default user
 case "$PROFILE" in
   nemo_rl)
     IMAGE="${IMAGE:-nvcr.io/nvidia/nemo-rl:v0.7.0}"
@@ -160,6 +165,15 @@ case "$PROFILE" in
     POD="${POD:-tinkercloud-verl}"
     CONTAINER="${CONTAINER:-tinkercloud-verl}"
     RUN_SERVER=1 ;;   # Ray head + `python3 -m training` (TINKERCLOUD_BACKEND=verl)
+  torchtitan)
+    IMAGE="${IMAGE:-torchtitan:v0.4.0}"
+    BACKEND="${BACKEND:-torchtitan}"   # the name its backend will register under; none does yet
+    GPUS="${GPUS:-2}"
+    NODE="${NODE:-$DEFAULT_NODE}"
+    POD="${POD:-tinkercloud-torchtitan}"
+    CONTAINER="${CONTAINER:-tinkercloud-torchtitan}"
+    CONTAINER_USER=0   # the image's default user is not root and cannot create /app (setup_container.sh)
+    RUN_SERVER=0 ;;   # env only: no backend runs on TorchTitan yet
   *) echo "unknown --profile $PROFILE (the header of $0 lists the profiles)"; exit 1 ;;
 esac
 
@@ -244,6 +258,7 @@ elif [ "$TARGET" = slurm ]; then
   # shellcheck source=scripts/lib/slurm.sh
   # shellcheck disable=SC1091
   . "$SCRIPT_DIR/lib/slurm.sh"
+  [ -z "$CONTAINER_USER" ] || { echo "ERROR: profile $PROFILE runs its container as uid $CONTAINER_USER, which --target slurm does not set"; exit 1; }
   slurm_cluster_load "$SLURM_CLUSTER"
   slurm_job_for "$CODE_ONLY"
 else
@@ -341,7 +356,7 @@ spec:
     # the runtime's default capability set omits it and the host's Yama
     # ptrace_scope=1 then refuses the attach (observed: py-spy dump on a Ray
     # worker fails with EACCES)
-    securityContext: {capabilities: {add: [${POD_CAPS// /, }]}}
+    securityContext: {${CONTAINER_USER:+runAsUser: $CONTAINER_USER, }capabilities: {add: [${POD_CAPS// /, }]}}
     env:
 $(for kv in "${TARGET_ENV[@]}"; do printf '    - {name: %s, value: "%s"}\n' "${kv%%=*}" "${kv#*=}"; done)
     resources:
@@ -384,7 +399,7 @@ EOF
     echo "==> [1/6] starting container $CONTAINER (data: $DATA_DIR)"
     # only the API port leaves the container: Ray's ports and the vLLM servers stay inside it
     docker_env=(); for kv in "${TARGET_ENV[@]}"; do docker_env+=(-e "$kv"); done
-    $DOCKER run -d --name "$CONTAINER" --init --gpus all -p "$API_PORT:$API_PORT" \
+    $DOCKER run -d --name "$CONTAINER" --init ${CONTAINER_USER:+--user $CONTAINER_USER} --gpus all -p "$API_PORT:$API_PORT" \
       --shm-size=32g -v "$DATA_DIR:/data" "${docker_env[@]}" \
       "$IMAGE" bash -c "sleep infinity & wait"   # bash as PID 1 reaps orphans; sleep does not
   fi
@@ -470,7 +485,7 @@ if [ "$RUN_SERVER" = 1 ]; then
   EX "$HF_TOKEN_CHECK" || {
     echo "ERROR: no HF token in target (or the exec failed); pass HF_TOKEN_FILE=<path>"; exit 1; }
 else
-  # bionemo: the Evo2 checkpoint (arcinstitute) is public; token optional.
+  # a profile that runs no server: the token is optional (bionemo's Evo2 checkpoint is public)
   EX "$HF_TOKEN_CHECK" > /dev/null || echo "    note: no HF token, or the exec failed (fine for public weights)"
 fi
 
@@ -486,16 +501,23 @@ echo "==> [4/6] running in-container setup (profile=$PROFILE)"
 EX "PROFILE=$PROFILE MILES_REPO='${MILES_REPO:-}' MILES_REF='${MILES_REF:-}' bash /tmp/setup_container.sh"
 
 if [ "$RUN_SERVER" = 0 ]; then
-  # bionemo profile: env only — no Ray, no server (no working evo2 server yet).
-  echo "==> DONE: faithful Evo2 env ready (profile=$PROFILE, target=$TARGET, image=$IMAGE)"
-  echo "    code at /app/training; evo2 helpers at /app/scripts/evo2/"
-  echo "    quickstart (inside the target):"
-  echo "      export HF_HOME=/data/.cache/huggingface"
-  echo "      evo2_convert_to_nemo2 --model-path hf://arcinstitute/savanna_evo2_1b_base \\"
-  echo "        --model-size 1b --output-dir /data/evo2_1b_nemo2"
-  echo "      python /app/scripts/evo2/splice_mkdata.py     # splice_sites_all -> fasta+labels"
-  echo "      python /app/scripts/evo2/evo2_extract.py --fasta <fa> --ckpt-dir /data/evo2_1b_nemo2 --output-dir <out>"
-  echo "    see specs/004-bionemo-classification/P5-RESULTS.md"
+  # env only: no Ray, no server
+  case "$PROFILE" in
+    torchtitan)
+      echo "==> DONE: TorchTitan env ready, no server (target=$TARGET, image=$IMAGE)"
+      echo "    code at /app/training; python3 is the image's env, which holds torch and torchtitan" ;;
+    bionemo|megatron_bridge)   # no working evo2 server yet
+      echo "==> DONE: faithful Evo2 env ready (profile=$PROFILE, target=$TARGET, image=$IMAGE)"
+      echo "    code at /app/training; evo2 helpers at /app/scripts/evo2/"
+      echo "    quickstart (inside the target):"
+      echo "      export HF_HOME=/data/.cache/huggingface"
+      echo "      evo2_convert_to_nemo2 --model-path hf://arcinstitute/savanna_evo2_1b_base \\"
+      echo "        --model-size 1b --output-dir /data/evo2_1b_nemo2"
+      echo "      python /app/scripts/evo2/splice_mkdata.py     # splice_sites_all -> fasta+labels"
+      echo "      python /app/scripts/evo2/evo2_extract.py --fasta <fa> --ckpt-dir /data/evo2_1b_nemo2 --output-dir <out>"
+      echo "    see specs/004-bionemo-classification/P5-RESULTS.md" ;;
+    *) echo "ERROR: profile $PROFILE runs no server and names no closing message"; exit 1 ;;
+  esac
   exit 0
 fi
 

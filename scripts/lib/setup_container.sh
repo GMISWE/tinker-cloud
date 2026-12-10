@@ -15,6 +15,8 @@
 #            (the vLLM env) stays as the image ships it.
 #   verl     build the verl tree's venv (vllm and fsdp extras) from the image's own
 #            uv cache; the server, SDK, cookbook and deps install into it.
+#   torchtitan  deploy code only; NO SDK/cookbook installs. Checks that the image's
+#            python3 imports torch, torchtitan and the FlashAttention-3 backend.
 set -euo pipefail
 PROFILE="${PROFILE:-nemo_rl}"
 # The automodel image puts /opt/venv/bin/python3 on PATH but its `pip` is the
@@ -61,6 +63,12 @@ if [ "$PROFILE" = bionemo ]; then
   python3 -c 'import bionemo.evo2; print("bionemo.evo2 OK")'
   command -v evo2_convert_to_nemo2 >/dev/null && echo "evo2 entrypoints OK"
   test -f /app/training/backends/megatron_bridge/backend.py && echo "megatron_bridge backend OK"
+  echo SETUP_DONE
+  exit 0
+fi
+
+if [ "$PROFILE" = torchtitan ]; then
+  python3 -c 'import torch, torchtitan, flash_attn_interface; print("torchtitan", torchtitan.__version__, "torch", torch.__version__, "cuda", torch.version.cuda)'
   echo SETUP_DONE
   exit 0
 fi
