@@ -4,18 +4,33 @@ Gradients add across forward_backward calls until one AdamW step. The step's
 learning rate, betas, eps, weight decay and clip come from the request.
 MLX's Adam leaves bias correction off and uses eps 1e-8. The wire's AdamW
 uses bias correction and its own eps, so the optimizer is built that way.
+
+The server's MLX calls (load, adapt, pass, step, sample, checkpoint) run on one worker thread, so the engine's
+event loop is not held for a pass; mlx-lm's own server keeps every MLX call on one generation thread in the same
+way. In MLX a lazy array is evaluated on the stream it was built on, and each thread has its own default stream
+(mlx's "Make CommandEncoder thread local", #3348; its test "test access stream in other thread" asserts the
+error "There is no Stream(gpu, 0) in current thread"), so nothing lazy leaves that thread: a function run there
+returns evaluated arrays or Python values.
 """
+import asyncio
 import json
+import math
 import pickle
-from dataclasses import dataclass
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from ...checkpoints.interchange import ADAPTER_CONFIG_FILE, ADAPTER_WEIGHTS_FILE, hf_adapter_dir
 from ...core.loss_registry import clip_metrics, clip_thresholds
-from ...models.requests import Datum, OPTIMIZER_FAMILIES, OptimParams
+from ...models.requests import AdamParams, Datum, OPTIMIZER_FAMILIES, OptimParams
+from ...utils.model_config import model_context_length, read_raw_hf_config
 from ..base import BackendError, BackendHandle, SampleRequestError, TrainingBackend
-from .lora import LoraSpec, adapt, lora_spec
+from ..common.errors import NonFiniteGradNorm
+from ..common.importance_ratio import CLAMPED_POSITIONS, RATIO_LOG_CLAMP
+from ..objectives import classification_spec
+from .lora import LoraSpec, adapt, lora_spec, tied_embedding_owner
 
 _LOSS = frozenset({"cross_entropy", "importance_sampling", "ppo"})
 _CE_KEYS = ("target_tokens", "weights")
@@ -26,9 +41,16 @@ _RL_KEYS = ("target_tokens", "logprobs", "advantages")
 class MlxHandle(BackendHandle):
     spec: Optional[LoraSpec] = None
     model: Any = None
+    tokenizer: Any = None   # mlx-lm's wrapper: the EOS ids and the decode that stop strings need
     opt: Any = None
     accum: Any = None
     passes: int = 0
+    # one event per job of this model that the thread holds or runs; set when its caller is gone
+    jobs: Set[threading.Event] = field(default_factory=set)
+
+
+class _Abandoned(Exception):
+    """Raised on the MLX thread by a job whose caller was cancelled or whose model was deleted."""
 
 
 def _tokens(datum: Datum) -> List[int]:
@@ -67,6 +89,34 @@ class MlxBackend(TrainingBackend[MlxHandle]):
     def __init__(self, overrides: Optional[Dict[str, Any]] = None):
         super().__init__(overrides)
         self._models: Dict[str, MlxHandle] = {}
+        self._mlx = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlx")
+
+    async def _run(self, fn, *args):
+        """`fn(*args)` on the MLX thread."""
+        return await asyncio.get_running_loop().run_in_executor(self._mlx, fn, *args)
+
+    async def _job(self, held: MlxHandle, op: str, fn, *args):
+        """`fn(*args, abandoned)` on the MLX thread, for one model. The thread cannot be interrupted, so
+        `abandoned` is set when the caller is cancelled or the model is deleted. A job that finds it set
+        before it starts does not run; `fn` reads it again before it changes the model or goes on (a pass
+        before it keeps its gradients, a sample before each token)."""
+        abandoned = threading.Event()
+
+        def run():
+            if abandoned.is_set():
+                raise _Abandoned()
+            return fn(*args, abandoned)
+
+        held.jobs.add(abandoned)
+        try:
+            return await self._run(run)
+        except asyncio.CancelledError:
+            abandoned.set()
+            raise
+        except _Abandoned as exc:
+            raise BackendError(f"Model {held.model_id} was deleted during {op}", backend="mlx", operation=op) from exc
+        finally:
+            held.jobs.discard(abandoned)
 
     def _handle(self, handle: MlxHandle, op: str) -> MlxHandle:
         found = self._models.get(handle.model_id)
@@ -74,18 +124,14 @@ class MlxBackend(TrainingBackend[MlxHandle]):
             raise BackendError(f"Model {handle.model_id} not found", backend="mlx", operation=op)
         return found
 
-    def open_model(self, model_id: str, model, spec: LoraSpec, base_model: str, context_length: int) -> MlxHandle:
-        """Adapt `model` and keep it. create_model loads from a checkpoint first, then calls this."""
-        import mlx.optimizers as optim
+    async def close(self) -> None:
+        # a job that runs is not interrupted; the queued ones are dropped
+        self._mlx.shutdown(wait=False, cancel_futures=True)
 
-        adapt(model, spec)
-        opt = optim.AdamW(
-            learning_rate=1e-4, betas=[0.9, 0.95], eps=1e-12, weight_decay=0.0, bias_correction=True,
-        )
-        handle = MlxHandle(
-            model_id=model_id, backend_type="mlx", spec=spec, model=model, opt=opt,
-            hf_path=base_model, context_length=context_length, max_topk_logprobs=0,
-        )
+    def open_model(self, model_id: str, model, tokenizer, spec: LoraSpec, base_model: str,
+                   context_length: int) -> MlxHandle:
+        """Adapt `model` and keep it. create_model loads the base model first."""
+        handle = _adapted(model_id, model, tokenizer, spec, base_model, context_length)
         self._models[model_id] = handle
         return handle
 
@@ -104,10 +150,25 @@ class MlxBackend(TrainingBackend[MlxHandle]):
             raise BackendError("mlx trains on one Mac", backend="mlx", operation="create_model")
         spec = lora_spec(lora_config)
         try:
+            raw = await asyncio.to_thread(read_raw_hf_config, base_model)
+            classification = classification_spec(raw)
+        except Exception as exc:
+            raise BackendError(
+                f"could not read the config of {base_model}: {exc}", backend="mlx", operation="create_model",
+                original_error=exc,
+            ) from exc
+        if classification is not None:
+            raise BackendError(
+                f"the mlx backend is language-modeling only; {base_model!r} declares a "
+                f"{classification.objective.value} head",
+                backend="mlx", operation="create_model")
+        try:
+            context_length = model_context_length(raw)
+        except ValueError as exc:
+            raise BackendError(str(exc), backend="mlx", operation="create_model") from exc
+        try:
             from mlx_lm import load
-            model, _tokenizer = load(base_model)
-        except BackendError:
-            raise
+            model, tokenizer = await self._run(load, base_model)
         except Exception as exc:
             if _memory(exc):
                 raise BackendError(
@@ -116,68 +177,75 @@ class MlxBackend(TrainingBackend[MlxHandle]):
             raise BackendError(
                 f"could not load {base_model}", backend="mlx", operation="create_model", original_error=exc,
             ) from exc
-        return self.open_model(model_id, model, spec, base_model, context_length=2048)
+        # The model is kept only here, on the loop: a create cancelled while the thread still adapts
+        # leaves nothing registered, and the thread's result is dropped with its model.
+        try:
+            handle = await self._run(_adapted, model_id, model, tokenizer, spec, base_model, context_length)
+        except BackendError:
+            raise
+        except Exception as exc:
+            reason = "out of memory adapting" if _memory(exc) else "could not adapt"
+            raise BackendError(
+                f"{reason} {base_model}: {exc}", backend="mlx", operation="create_model", original_error=exc,
+            ) from exc
+        self._models[model_id] = handle
+        return handle
 
     async def delete_model(self, handle: MlxHandle) -> None:
         self._models.pop(handle.model_id, None)
-        handle.model = None
-        handle.accum = None
+        for abandoned in handle.jobs:   # a long sample of this model stops at its next token
+            abandoned.set()
+
+        def release():
+            handle.model = None
+            handle.accum = None
+
+        await self._run(release)   # behind the model's jobs that the thread already holds
 
     async def forward(self, handle: MlxHandle, data: List[Datum], loss_fn: str,
                       loss_fn_config: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
         held = self._handle(handle, "forward")
-        loss, outputs, metrics = self._pass(held, data, loss_fn, loss_fn_config, accumulate=False)
+        loss, outputs, metrics = await self._job(held, "forward", _pass, held, data, loss_fn, loss_fn_config, False)
         return {"type": "forward", "loss_fn_output_type": loss_fn, "loss_fn_outputs": outputs, "metrics": metrics,
                 "loss": loss}
 
     async def forward_backward(self, handle: MlxHandle, data: List[Datum], loss_fn: str,
                                loss_fn_config: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
         held = self._handle(handle, "forward_backward")
-        loss, outputs, metrics = self._pass(held, data, loss_fn, loss_fn_config, accumulate=True)
+        loss, outputs, metrics = await self._job(
+            held, "forward_backward", _pass, held, data, loss_fn, loss_fn_config, True)
         return {"loss_fn_output_type": loss_fn, "loss": loss, "metrics": {"loss:sum": loss, **metrics},
                 "loss_fn_outputs": outputs, "deferred": False}
 
     async def apply_optimizer_step(self, handle: MlxHandle, optim_params: OptimParams) -> Dict[str, Any]:
-        import mlx.core as mx
-        from mlx.utils import tree_flatten, tree_map
-
         held = self._handle(handle, "apply_optimizer_step")
         if held.accum is None or held.passes == 0:
             raise BackendError("no gradients to step", backend="mlx", operation="apply_optimizer_step")
-        if getattr(optim_params, "type", None) != "adamw":
+        if not isinstance(optim_params, AdamParams):
             raise BackendError("mlx steps AdamW only", backend="mlx", operation="apply_optimizer_step")
-        grads = held.accum
-        norm = _grad_norm(grads)
-        clip = float(optim_params.grad_clip_norm)
-        if clip > 0:
-            scale = min(1.0, clip / (norm + 1e-12))
-            grads = tree_map(lambda g: g * scale, grads)
-            norm = min(norm, clip)
-        held.opt.learning_rate = float(optim_params.learning_rate)
-        held.opt.betas = [float(optim_params.beta1), float(optim_params.beta2)]
-        held.opt.eps = float(optim_params.eps)
-        held.opt.weight_decay = float(optim_params.weight_decay)
-        held.opt.update(held.model, grads)
-        mx.eval(tree_flatten(held.model.trainable_parameters()))
-        held.accum = None
-        held.passes = 0
-        held.weight_version += 1
-        return {"success": True, "grad_norm": norm, "metrics": {"grad_norm": norm}, "weight_version": held.weight_version}
+        try:
+            return await self._job(held, "apply_optimizer_step", lambda _abandoned: _step(held, optim_params))
+        except NonFiniteGradNorm as exc:
+            raise BackendError(str(exc), backend="mlx", operation="apply_optimizer_step") from exc
 
     async def get_logprobs(self, handle: MlxHandle, data: List[Datum]) -> List[Any]:
         held = self._handle(handle, "get_logprobs")
         rows = []
         for datum in data:
             tokens = _tokens(datum)
-            targets = datum.loss_fn_inputs.get("target_tokens")
-            chosen = [int(v) for v in targets.values] if targets is not None else tokens
+            # Entry i scores target i under the input up to and including token i, as the loss does.
+            # Without targets there is no such row: the input's own tokens would be scored one position late.
+            chosen = [int(v) for v in _column(datum, "target_tokens", "get_logprobs")]
             if len(chosen) != len(tokens):
                 raise BackendError(
                     f"target_tokens has length {len(chosen)} and the input has length {len(tokens)}",
                     backend="mlx", operation="get_logprobs",
                 )
-            rows.append(_token_logprobs(held.model, tokens, chosen))
-        return rows
+            rows.append((tokens, chosen))
+        # one job for the batch: a delete between two datums would leave the later ones no model
+        return await self._job(
+            held, "get_logprobs",
+            lambda _abandoned: [_token_logprobs(held.model, tokens, chosen) for tokens, chosen in rows])
 
     async def update_inference_weights(self, handle: MlxHandle) -> None:
         self._handle(handle, "update_inference_weights")
@@ -190,8 +258,6 @@ class MlxBackend(TrainingBackend[MlxHandle]):
         sampling_params: Optional[Dict[str, Any]] = None, prompt_logprobs: bool = False,
         pinned_version: Optional[int] = None, topk_sample_logprobs: int = 0, topk_prompt_logprobs: int = 0,
     ) -> Dict[str, Any]:
-        import mlx.core as mx
-
         held = self._handle(handle, "sample")
         if topk_sample_logprobs or topk_prompt_logprobs:
             raise SampleRequestError("mlx does not serve top-k logprobs", backend="mlx")
@@ -204,89 +270,122 @@ class MlxBackend(TrainingBackend[MlxHandle]):
                 f"prompt ({len(prompt_tokens)}) + max_tokens ({max_tokens}) exceeds context {held.context_length}",
                 backend="mlx",
             )
-        raw_temperature = params.get("temperature")
-        temperature = 1.0 if raw_temperature is None else float(raw_temperature)
-        if params.get("seed") is not None:
-            mx.random.seed(int(params["seed"]))
+        stop_strings = list(params.get("stop") or [])
+        if "" in stop_strings:
+            raise SampleRequestError("an empty stop string matches every text", backend="mlx")
         stop_ids = set(params.get("stop_token_ids") or [])
-        sequences = []
-        for _ in range(num_samples):
-            tokens, logprobs, reason = _generate(held.model, prompt_tokens, max_tokens, temperature, stop_ids)
-            sequences.append({"tokens": tokens, "logprobs": logprobs, "stop_reason": reason})
-        prompt_lp = None
-        if prompt_logprobs and prompt_tokens:
-            prompt_lp = [None] + _token_logprobs(held.model, prompt_tokens, prompt_tokens)[1:]
-        return {"sequences": sequences, "prompt_logprobs": prompt_lp, "weight_version": held.weight_version,
-                "latest_weight_version": held.weight_version}
+        if params.get("stop") != []:   # only the SDK's empty list turns EOS off
+            stop_ids |= set(held.tokenizer.eos_token_ids)
+        return await self._job(held, "sample", _sample, held, prompt_tokens, num_samples, params, max_tokens,
+                               stop_ids, stop_strings, prompt_logprobs)
 
     async def save_checkpoint(self, handle: MlxHandle, root: Path, step: Optional[int] = None,
                               persist: bool = True) -> None:
         if not persist:
             return
         held = self._handle(handle, "save_checkpoint")
-        _write_adapter(held, root)
-        with open(root / "mlx_optim.pkl", "wb") as handle_file:
-            pickle.dump(held.opt.state, handle_file)
+        await self._job(held, "save_checkpoint", lambda _abandoned: _save(held, root))
 
     async def load_checkpoint(self, handle: MlxHandle, root: Path, optimizer: bool = False) -> None:
-        import mlx.core as mx
-        import numpy as np
-        from safetensors.numpy import load_file
-
         held = self._handle(handle, "load_checkpoint")
-        weights = root / "hf_adapter" / ADAPTER_WEIGHTS_FILE
-        if not weights.is_file():
-            raise BackendError(f"no adapter at {weights}", backend="mlx", operation="load_checkpoint")
-        state = load_file(str(weights))
-        _read_adapter(held, state, np, mx)
-        if not optimizer:
-            return
-        blob = root / "mlx_optim.pkl"
-        if not blob.is_file():
-            raise BackendError(f"no optimizer state at {blob}", backend="mlx", operation="load_checkpoint")
-        with open(blob, "rb") as handle_file:
-            held.opt.state = pickle.load(handle_file)
+        await self._job(held, "load_checkpoint", lambda _abandoned: _load(held, root, optimizer))
 
-    def _pass(self, handle: MlxHandle, data: List[Datum], loss_fn: str,
-              loss_fn_config: Optional[Dict[str, float]], accumulate: bool):
-        import mlx.core as mx
-        import mlx.nn as nn
-        from mlx.utils import tree_map
 
-        if loss_fn not in _LOSS:
-            raise BackendError(f"loss {loss_fn!r} is not served", backend="mlx", operation="forward_backward")
-        try:
-            if not accumulate:
-                loss, rows = _batch_loss(handle.model, data, loss_fn, loss_fn_config)
-                mx.eval(loss, rows)
-                return float(loss), _wire(rows), _metrics(loss_fn, loss_fn_config)
-            captured: Dict[str, Any] = {}
+def _pass(handle: MlxHandle, data: List[Datum], loss_fn: str, loss_fn_config: Optional[Dict[str, float]],
+          accumulate: bool, abandoned: threading.Event):
+    import mlx.core as mx
+    import mlx.nn as nn
+    from mlx.utils import tree_map
 
-            def loss_of(model):
-                loss, rows = _batch_loss(model, data, loss_fn, loss_fn_config)
-                captured["rows"] = rows
-                return loss
+    if loss_fn not in _LOSS:
+        raise BackendError(f"loss {loss_fn!r} is not served", backend="mlx", operation="forward_backward")
+    # LoRA dropout is on only where gradients are taken: the LoRA modules `adapt` builds start in
+    # training mode, whatever mode mlx-lm left the base model in.
+    handle.model.train(accumulate)
+    try:
+        if not accumulate:
+            loss, rows, clamped = _batch_loss(handle.model, data, loss_fn, loss_fn_config)
+            mx.eval(loss, rows, clamped)
+            return float(loss), _wire(rows), _metrics(loss_fn, loss_fn_config, clamped)
+        captured: Dict[str, Any] = {}
 
-            loss, grads = nn.value_and_grad(handle.model, loss_of)(handle.model)
-            mx.eval(loss, captured["rows"], grads)
-        except BackendError:
-            raise
-        except Exception as exc:
-            if _memory(exc):
-                raise BackendError("out of memory", backend="mlx", operation="forward_backward", original_error=exc) from exc
-            raise
+        def loss_of(model):
+            loss, rows, clamped = _batch_loss(model, data, loss_fn, loss_fn_config)
+            captured["rows"], captured["clamped"] = rows, clamped
+            return loss
+
+        loss, grads = nn.value_and_grad(handle.model, loss_of)(handle.model)
+        mx.eval(loss, captured["rows"], captured["clamped"], grads)
+    except BackendError:
+        raise
+    except Exception as exc:
+        if _memory(exc):
+            raise BackendError("out of memory", backend="mlx", operation="forward_backward", original_error=exc) from exc
+        raise
+    loss = float(loss)
+    if abandoned.is_set():
+        raise _Abandoned()   # nobody takes this pass's result: its gradients must not reach a step
+    # A pass whose loss is not finite is refused where its result enters the server. Its gradients
+    # are not kept, so the step that follows it works on the finite passes only.
+    if math.isfinite(loss):
         if handle.accum is None:
             handle.accum = grads
         else:
             handle.accum = tree_map(lambda left, right: left + right, handle.accum, grads)
         handle.passes += 1
-        return float(loss), _wire(captured["rows"]), _metrics(loss_fn, loss_fn_config)
+    return loss, _wire(captured["rows"]), _metrics(loss_fn, loss_fn_config, captured["clamped"])
 
 
-def _metrics(loss_fn: str, loss_fn_config: Optional[Dict[str, float]]) -> Dict[str, float]:
-    if loss_fn != "ppo":
+def _adapted(model_id: str, model, tokenizer, spec: LoraSpec, base_model: str, context_length: int) -> MlxHandle:
+    import mlx.core as mx
+    import mlx.optimizers as optim
+
+    adapt(model, spec)
+    mx.eval(model.parameters())   # the new LoRA factors are lazy until here; see the module docstring
+    opt = optim.AdamW(
+        learning_rate=1e-4, betas=[0.9, 0.95], eps=1e-12, weight_decay=0.0, bias_correction=True,
+    )
+    return MlxHandle(
+        model_id=model_id, backend_type="mlx", spec=spec, model=model, tokenizer=tokenizer, opt=opt,
+        hf_path=base_model, context_length=context_length, max_topk_logprobs=0,
+    )
+
+
+def _step(held: MlxHandle, optim_params: AdamParams) -> Dict[str, Any]:
+    import mlx.core as mx
+    from mlx.utils import tree_flatten, tree_map
+
+    grads = held.accum
+    norm = _grad_norm(grads)
+    if not math.isfinite(norm):
+        # no update: a NaN norm would scale the clip by 1 and write NaN into the adapter for good
+        held.accum = None
+        held.passes = 0
+        raise NonFiniteGradNorm(norm)
+    clip = float(optim_params.grad_clip_norm)
+    if clip > 0:
+        scale = min(1.0, clip / (norm + 1e-12))
+        grads = tree_map(lambda g: g * scale, grads)
+    held.opt.learning_rate = float(optim_params.learning_rate)
+    held.opt.betas = [float(optim_params.beta1), float(optim_params.beta2)]
+    held.opt.eps = float(optim_params.eps)
+    held.opt.weight_decay = float(optim_params.weight_decay)
+    held.opt.update(held.model, grads)
+    mx.eval(tree_flatten(held.model.trainable_parameters()))
+    held.accum = None
+    held.passes = 0
+    held.weight_version += 1
+    # the norm before the clip, as every backend reports it
+    return {"success": True, "grad_norm": norm, "metrics": {"grad_norm": norm}, "weight_version": held.weight_version}
+
+
+def _metrics(loss_fn: str, loss_fn_config: Optional[Dict[str, float]], clamped) -> Dict[str, float]:
+    if loss_fn == "cross_entropy":
         return {}
-    return clip_metrics(clip_thresholds(loss_fn, loss_fn_config))
+    metrics: Dict[str, float] = {f"{CLAMPED_POSITIONS}:sum": int(clamped.item())}
+    if loss_fn == "ppo":
+        metrics.update(clip_metrics(clip_thresholds(loss_fn, loss_fn_config)))
+    return metrics
 
 
 def _grad_norm(grads) -> float:
@@ -303,6 +402,7 @@ def _batch_loss(model, data: List[Datum], loss_fn: str, loss_fn_config: Optional
     import mlx.core as mx
 
     total = mx.array(0.0)
+    clamped = mx.array(0)
     outputs = []
     keys = _CE_KEYS if loss_fn == "cross_entropy" else _RL_KEYS
     for datum in data:
@@ -321,10 +421,16 @@ def _batch_loss(model, data: List[Datum], loss_fn: str, loss_fn_config: Optional
         chosen = logprobs[0, mx.arange(width), targets]
         if loss_fn == "cross_entropy":
             weights = mx.array(columns["weights"])
-            loss = mx.sum(-chosen * weights)
+            # a weight of 0 selects the position out: 0 * a logprob of -inf would be NaN
+            loss = mx.sum(mx.where(weights != 0, -chosen * weights, 0.0))
         else:
-            ratio = mx.exp(chosen - mx.array(columns["logprobs"]))
             advantage = mx.array(columns["advantages"])
+            # The guard of common/importance_ratio.importance_ratio, in MLX: where A = 0 the term is 0 by
+            # the formula, so the position is selected out before exp (an extreme q there cannot give
+            # inf * 0); elsewhere the log-ratio is clamped, and the clamped positions are counted.
+            log_ratio = mx.where(advantage != 0, chosen - mx.array(columns["logprobs"]), 0.0)
+            ratio = mx.exp(mx.clip(log_ratio, -RATIO_LOG_CLAMP, RATIO_LOG_CLAMP))
+            clamped = clamped + mx.sum(mx.abs(log_ratio) > RATIO_LOG_CLAMP)
             if loss_fn == "importance_sampling":
                 loss = -mx.sum(ratio * advantage)
             else:
@@ -333,7 +439,7 @@ def _batch_loss(model, data: List[Datum], loss_fn: str, loss_fn_config: Optional
                 loss = -mx.sum(mx.minimum(ratio * advantage, clipped))
         total = total + loss
         outputs.append(chosen)
-    return total, outputs
+    return total, outputs, clamped
 
 
 def _wire(rows) -> List[Dict[str, Any]]:
@@ -342,8 +448,10 @@ def _wire(rows) -> List[Dict[str, Any]]:
 
 
 def _token_logprobs(model, tokens: List[int], targets: List[int]) -> List[float]:
+    """log p(targets[i] | tokens[:i + 1]) for each i, dropout off."""
     import mlx.core as mx
 
+    model.eval()
     logits = model(mx.array(tokens)[None])
     logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
     chosen = logprobs[0, mx.arange(len(tokens)), mx.array(targets, dtype=mx.int32)]
@@ -351,32 +459,111 @@ def _token_logprobs(model, tokens: List[int], targets: List[int]) -> List[float]
     return [float(v) for v in chosen.tolist()]
 
 
-def _generate(model, prompt: List[int], max_tokens: int, temperature: float, stop_ids: set):
+def _sample(held: MlxHandle, prompt: List[int], num_samples: int, params: Dict[str, Any], max_tokens: int,
+            stop_ids: set, stop_strings: List[str], prompt_logprobs: bool,
+            abandoned: threading.Event) -> Dict[str, Any]:
+    import mlx.core as mx
+
+    held.model.eval()
+    if params.get("seed") is not None:
+        mx.random.seed(int(params["seed"]))
+    sequences = []
+    for _ in range(num_samples):
+        tokens, logprobs, reason = _generate(held, prompt, max_tokens, params, stop_ids, stop_strings, abandoned)
+        sequences.append({"tokens": tokens, "logprobs": logprobs, "stop_reason": reason})
+    prompt_lp = None
+    if prompt_logprobs and prompt:
+        # entry i is log p(prompt[i] | prompt[:i]); the first token has no context
+        prompt_lp = [None] + _token_logprobs(held.model, prompt[:-1], prompt[1:]) if len(prompt) > 1 else [None]
+    return {"sequences": sequences, "prompt_logprobs": prompt_lp, "weight_version": held.weight_version,
+            "latest_weight_version": held.weight_version}
+
+
+def _draw(token_logprobs, params: Dict[str, Any]) -> int:
+    """A token id from the temperature-1 log-probabilities, in vLLM's order (its apply_top_k_top_p):
+    temperature scales, top-k keeps the k most likely, top-p takes its nucleus of what top-k kept.
+    Top-p 1, and a top-k that is not inside the vocabulary (the wire's -1 and 0, or one at least as
+    large), filter nothing."""
+    import mlx.core as mx
+    from mlx_lm.sample_utils import apply_top_k, apply_top_p
+
+    raw_temperature = params.get("temperature")
+    temperature = 1.0 if raw_temperature is None else float(raw_temperature)
+    if temperature == 0:
+        return int(mx.argmax(token_logprobs).item())
+    scaled = token_logprobs / temperature
+    scaled = (scaled - mx.logsumexp(scaled))[None]
+    top_p, top_k = params.get("top_p"), params.get("top_k")
+    if top_k is not None and 0 < int(top_k) < token_logprobs.shape[-1]:
+        scaled = apply_top_k(scaled, int(top_k))
+        scaled = scaled - mx.logsumexp(scaled, axis=-1, keepdims=True)   # apply_top_p reads probabilities
+    if top_p is not None and float(top_p) < 1.0:
+        scaled = apply_top_p(scaled, float(top_p))
+    return int(mx.random.categorical(scaled).item())
+
+
+def _generate(held: MlxHandle, prompt: List[int], max_tokens: int, params: Dict[str, Any], stop_ids: set,
+              stop_strings: List[str], abandoned: threading.Event):
+    """One sequence. A logprob is the token's under the model at temperature 1, before top-p and top-k.
+    The sequence ends with the stop id, or with the token that completes a stop string."""
     import mlx.core as mx
 
     tokens = list(prompt)
     logprobs = []
     reason = "length"
     for _ in range(max_tokens):
-        logits = model(mx.array(tokens)[None])[0, -1]
-        if temperature == 0:
-            nxt = int(mx.argmax(logits).item())
-        else:
-            nxt = int(mx.random.categorical(logits / temperature).item())
-        chosen = logits[nxt] - mx.logsumexp(logits)
-        mx.eval(chosen)
-        logprobs.append(float(chosen.item()))
+        if abandoned.is_set():
+            raise _Abandoned()
+        logits = held.model(mx.array(tokens)[None])[0, -1]
+        token_logprobs = logits - mx.logsumexp(logits)
+        nxt = _draw(token_logprobs, params)
+        logprobs.append(float(token_logprobs[nxt].item()))
         tokens.append(nxt)
-        if nxt in stop_ids:
+        if nxt in stop_ids or (
+                stop_strings and any(s in held.tokenizer.decode(tokens[len(prompt):]) for s in stop_strings)):
             reason = "stop"
             break
     return tokens[len(prompt):], logprobs, reason
 
 
-def _write_adapter(handle: MlxHandle, root: Path) -> None:
+def _save(held: MlxHandle, root: Path) -> None:
+    _write_adapter(held, root)
+    with open(root / "mlx_optim.pkl", "wb") as handle_file:
+        pickle.dump(held.opt.state, handle_file)
+
+
+def _load(held: MlxHandle, root: Path, optimizer: bool) -> None:
     import mlx.core as mx
     import numpy as np
-    from mlx_lm.tuner.lora import LoRAEmbedding, LoRALinear, LoRASwitchLinear
+    from safetensors.numpy import load_file
+
+    weights = Path(hf_adapter_dir(str(root))) / ADAPTER_WEIGHTS_FILE
+    if not weights.is_file():
+        raise BackendError(f"no adapter at {weights}", backend="mlx", operation="load_checkpoint")
+    _read_adapter(held, load_file(str(weights)), np, mx)
+    if not optimizer:
+        return
+    blob = root / "mlx_optim.pkl"
+    if not blob.is_file():
+        raise BackendError(f"no optimizer state at {blob}", backend="mlx", operation="load_checkpoint")
+    with open(blob, "rb") as handle_file:
+        held.opt.state = pickle.load(handle_file)
+
+
+def _adapter_keys(path: str, module) -> tuple:
+    """The two PEFT keys of the LoRA module at `path`. PEFT names an embedding's factors
+    lora_embedding_A / lora_embedding_B, parameters with no `.weight`."""
+    from mlx_lm.tuner.lora import LoRAEmbedding
+
+    stem = f"base_model.model.{path}"
+    if isinstance(module, LoRAEmbedding):
+        return f"{stem}.lora_embedding_A", f"{stem}.lora_embedding_B"
+    return f"{stem}.lora_A.weight", f"{stem}.lora_B.weight"
+
+
+def _write_adapter(handle: MlxHandle, root: Path) -> None:
+    import numpy as np
+    from mlx_lm.tuner.lora import LoRAEmbedding, LoRALinear
     from safetensors.numpy import save_file
 
     spec = handle.spec
@@ -385,15 +572,14 @@ def _write_adapter(handle: MlxHandle, root: Path) -> None:
     tensors = {}
     modules = []
     for path, module in handle.model.named_modules():
-        if not isinstance(module, (LoRALinear, LoRAEmbedding, LoRASwitchLinear)):
+        if not isinstance(module, (LoRALinear, LoRAEmbedding)):   # adapt builds no other LoRA type
             continue
-        stem = f"base_model.model.{path}"
+        key_a, key_b = _adapter_keys(path, module)
         # mlx stores A as (in, rank) and B as (rank, out). PEFT stores A as (rank, in) and B as (out, rank).
         # safetensors writes a non-contiguous view as the base buffer, so the transpose has to be packed.
-        tensors[f"{stem}.lora_A.weight"] = np.ascontiguousarray(np.array(module.lora_a).T)
-        tensors[f"{stem}.lora_B.weight"] = np.ascontiguousarray(np.array(module.lora_b).T)
+        tensors[key_a] = np.ascontiguousarray(np.array(module.lora_a).T)
+        tensors[key_b] = np.ascontiguousarray(np.array(module.lora_b).T)
         modules.append(path.rsplit(".", 1)[-1])
-    mx.eval(handle.model.parameters())
     adapter = Path(hf_adapter_dir(str(root)))
     adapter.mkdir(parents=True, exist_ok=True)
     save_file(tensors, str(adapter / ADAPTER_WEIGHTS_FILE))
@@ -404,20 +590,25 @@ def _write_adapter(handle: MlxHandle, root: Path) -> None:
         "lora_dropout": spec.dropout,
         "target_modules": sorted(set(modules)),
     }
+    owner = tied_embedding_owner(handle.model)
+    if owner is not None and isinstance(owner.embed_tokens, LoRAEmbedding):
+        # MLX applies a tied embedding's factors on the output side too (LoRAEmbedding.as_linear). PEFT does
+        # so only with this switch; without it the logits differ (tests/mlx/test_peft_parity.py).
+        config["ensure_weight_tying"] = True
     (adapter / ADAPTER_CONFIG_FILE).write_text(json.dumps(config))
 
 
 def _read_adapter(handle: MlxHandle, state: Dict[str, Any], np, mx) -> None:
-    from mlx_lm.tuner.lora import LoRAEmbedding, LoRALinear, LoRASwitchLinear
+    from mlx_lm.tuner.lora import LoRAEmbedding, LoRALinear
 
     for path, module in handle.model.named_modules():
-        if not isinstance(module, (LoRALinear, LoRAEmbedding, LoRASwitchLinear)):
+        if not isinstance(module, (LoRALinear, LoRAEmbedding)):
             continue
-        stem = f"base_model.model.{path}"
-        a = state.get(f"{stem}.lora_A.weight")
-        b = state.get(f"{stem}.lora_B.weight")
+        key_a, key_b = _adapter_keys(path, module)
+        a = state.get(key_a)
+        b = state.get(key_b)
         if a is None or b is None:
-            raise BackendError(f"adapter is missing {stem}", backend="mlx", operation="load_checkpoint")
+            raise BackendError(f"adapter is missing {key_a} or {key_b}", backend="mlx", operation="load_checkpoint")
         module.lora_a = mx.array(np.array(a).T)
         module.lora_b = mx.array(np.array(b).T)
     mx.eval(handle.model.parameters())
