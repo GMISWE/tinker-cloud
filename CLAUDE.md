@@ -28,7 +28,8 @@ backends. Context for contributors, human or AI, and the things reviews most oft
 ## Deploy and environment
 
 - **A pod is deployed by `scripts/deploy_tinkercloud.sh`,** and a package missing on a pod is fixed in
-  `scripts/lib/setup_container.sh`. No other script installs packages or moves a checkout.
+  `scripts/lib/setup_container.sh`. No other script installs packages or moves a checkout, except
+  `scripts/lib/setup_mac.sh` for the mac target, which has no container.
 
 ## Lint
 

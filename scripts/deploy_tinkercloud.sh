@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# One-key deploy of a TinkerCloud dev environment (k8s pod, docker container or Slurm job).
+# One-key deploy of a TinkerCloud dev environment (k8s pod, docker container, Slurm job or a Mac).
 #
-#   deploy_tinkercloud.sh [--profile nemo_rl|bionemo|megatron_bridge|miles|automodel|verl|torchtitan] \
-#                         [--source dev|git] [--target k8s|docker|slurm] [--code-only]
+#   deploy_tinkercloud.sh [--profile nemo_rl|bionemo|megatron_bridge|miles|automodel|verl|torchtitan|mlx] \
+#                         [--source dev|git] [--target k8s|docker|slurm|mac] [--code-only]
 #
 # Profiles (cased by BASE IMAGE — the images ship incompatible stacks)
 #   nemo_rl  (default) NeMo RL server backend. Image nvcr.io/nvidia/nemo-rl:*.
@@ -39,6 +39,9 @@
 #            with the torch build, the torchtitan wheel and the attention backend its release is validated
 #            with. No registry holds it: build it on the node (that directory's README). Env only (code,
 #            no server): no backend runs on TorchTitan yet. GPUS=2. Targets k8s and docker.
+#   mlx      MLX backend on an Apple Silicon Mac, target mac only. No image and no Ray: lib/setup_mac.sh
+#            builds a uv venv from .github/server-requirements-macos.txt, the SDK and the cookbook. Starts
+#            `python -m training` (TINKERCLOUD_BACKEND=mlx) bound to 127.0.0.1 (lib/mac.sh) and health-checks it.
 #   Per-profile defaults (IMAGE, GPUS, NODE, BACKEND) are overridable by env vars;
 #   KUBECONFIG, NS and the node come from scripts/lib/cluster.sh.
 #   See specs/004-bionemo-classification/P5-TINKER-BACKEND.md.
@@ -61,6 +64,11 @@
 #           account, hf_cache_dir, registry_credentials; slurm_cluster_load says what each is), GPUS,
 #           POD (the job name). A deployment whose job runs takes --code-only; a new one is refused
 #           until its job is cancelled (`scancel`).
+#   mac     An Apple Silicon Mac reached over ssh, profile mlx only. No container. Env: MAC_HOST (the ssh
+#           host), MAC_DIR (the directory on the Mac that holds the code, the venv and the data; default
+#           tinkercloud, under the ssh user's home). The Mac needs uv and python3. Every deploy replaces the code,
+#           brings the venv up to date and restarts the server, with or without --code-only. The server
+#           listens on 127.0.0.1 only: nothing on a Mac stands between its port and the network.
 #
 # --code-only  Skip pod/container creation; redeploy code + restart server.
 #
@@ -174,6 +182,15 @@ case "$PROFILE" in
     CONTAINER="${CONTAINER:-tinkercloud-torchtitan}"
     CONTAINER_USER=0   # the image's default user is not root and cannot create /app (setup_container.sh)
     RUN_SERVER=0 ;;   # env only: no backend runs on TorchTitan yet
+  mlx)
+    [ "$TARGET" = mac ] || { echo "ERROR: --profile mlx runs on a Mac: add --target mac"; exit 1; }
+    IMAGE=   # no container
+    BACKEND="${BACKEND:-mlx}"
+    GPUS=0   # no Ray and no GPU count: MLX takes the Mac's one GPU
+    [ -z "${API_KEY_FILE:-}" ] || { echo "ERROR: API_KEY_FILE is set, and the mac target's server takes the dev key only"; exit 1; }
+    # 0 means "the container steps start no server" (the token and key files, the Ray head, server_boot).
+    # This profile does run one: the mac target boots `python -m training` by lib/mac.sh's mac_server_boot
+    RUN_SERVER=0 ;;
   *) echo "unknown --profile $PROFILE (the header of $0 lists the profiles)"; exit 1 ;;
 esac
 
@@ -253,6 +270,15 @@ elif [ "$TARGET" = docker ]; then
   EX_TIMEOUT() { timeout "$1" $DOCKER exec "$CONTAINER" bash -c "$(pod_cmd "$2")" || true; }
   # shellcheck disable=SC2086
   EX_STDIN() { $DOCKER exec -i "$CONTAINER" bash -c "$(pod_cmd "$1")"; }
+elif [ "$TARGET" = mac ]; then
+  [ "$PROFILE" = mlx ] || { echo "ERROR: --target mac takes --profile mlx only: the other profiles are container images"; exit 1; }
+  [ -n "${MAC_HOST:-}" ] || { echo "ERROR: --target mac needs MAC_HOST, the Mac's ssh host"; exit 1; }
+  MAC_DIR="${MAC_DIR:-tinkercloud}"
+  # the Mac's commands name the directory bare, and a `~` would be this machine's home or a directory named `~`
+  [[ "$MAC_DIR" =~ ^[A-Za-z0-9_./-]+$ ]] || { echo "ERROR: MAC_DIR '$MAC_DIR' is not a plain [A-Za-z0-9_./-] path (relative to the Mac's home, or absolute)"; exit 1; }
+  # shellcheck source=scripts/lib/mac.sh
+  # shellcheck disable=SC1091
+  . "$SCRIPT_DIR/lib/mac.sh"   # CP, EX, EX_TIMEOUT, mac_setup, mac_server_boot
 elif [ "$TARGET" = slurm ]; then
   [ -n "${SLURM_CLUSTER:-}" ] || { echo "ERROR: --target slurm needs SLURM_CLUSTER, the cluster file (lib/slurm.sh)"; exit 1; }
   # shellcheck source=scripts/lib/slurm.sh
@@ -300,7 +326,9 @@ fi
 if [ "$RUN_SERVER" = 1 ]; then BOOT_CMD=$(server_boot "$GPUS" "$BACKEND" "$SERVER_LOG" "${BACKEND_ENV[@]}"); fi
 
 # --- 1. create the pod / container -----------------------------------------
-if [ "$CODE_ONLY" = 0 ]; then
+if [ "$TARGET" = mac ]; then
+  echo "==> [1/6] no container on a Mac: the environment is a uv venv under $MAC_DIR on $MAC_HOST"
+elif [ "$CODE_ONLY" = 0 ]; then
   if [ "$TARGET" = slurm ]; then
     echo "==> [1/6] submitting Slurm job $POD ($GPUS GPUs, data: $SLURM_DATA_DIR)"
     slurm_submit
@@ -439,6 +467,9 @@ EXTRA_TAR_PATHS=""
 # carries); setup_container overlays it on the image's. A git deploy carries none.
 [ "$PROFILE" = nemo_rl ] && [ "$SOURCE" = dev ] && \
   EXTRA_TAR_PATHS="RL/3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/src/megatron/bridge"
+# The Mac has no image to bring the server's packages: setup_mac.sh installs the Mac list, so the bundle carries it.
+MAC_TAR_PATHS=""
+[ "$TARGET" = mac ] && MAC_TAR_PATHS="tinker-cloud/.github/server-requirements-macos.txt"
 
 # --- 2. gather code ---------------------------------------------------------
 echo "==> [2/6] gathering code (source=$SOURCE)"
@@ -471,12 +502,46 @@ tar -C "$SRC" -czf "$TMP/code.tar.gz" \
   RL/nemo_rl \
   tinker_gmi/src tinker_gmi/pyproject.toml tinker_gmi/README.md \
   tinker-cookbook/tinker_cookbook tinker-cookbook/pyproject.toml tinker-cookbook/README.md \
-  $EXTRA_TAR_PATHS
+  $EXTRA_TAR_PATHS $MAC_TAR_PATHS
 echo "    bundle: $(du -h "$TMP/code.tar.gz" | cut -f1)"
 
+# --- step 6 of every target, defined before the mac target's early exit --------
+# start_server: runs BOOT_CMD in the target and judges the launch by the health probe; exits 1 when the
+# server is not ready in time.
+start_server() {
+  echo "==> [6/6] starting API server (log: $SERVER_LOG)"
+  # the exec's exit is no verdict (server_boot); the health probe below is
+  EX_TIMEOUT "$SERVER_BOOT_TIMEOUT" "$BOOT_CMD"
+
+  CODE=000
+  for _ in $(seq 1 20); do
+    CODE=$(EX "$SERVER_HEALTH") || true
+    [ "$CODE" = 200 ] && break
+    sleep 5
+  done
+  if [ "$CODE" = 200 ]; then
+    echo "==> DONE: TinkerCloud healthy (target=$TARGET, source=$SOURCE, log=$SERVER_LOG)"
+    [ "$TARGET" != slurm ] || echo "    job $JOB on node $(SL "squeue -h -j $JOB -o %N" < /dev/null), API port $API_PORT"
+  else
+    echo "==> FAILED health check; last server log lines:"
+    EX "tail -20 $SERVER_LOG"
+    exit 1
+  fi
+}
+
 # --- 3. copy in --------------------------------------------------------------
-echo "==> [3/6] copying code + token into target"
+if [ "$TARGET" = mac ]; then echo "==> [3/6] copying code into target"; else echo "==> [3/6] copying code + token into target"; fi
 CP "$TMP/code.tar.gz" /tmp/code.tar.gz
+if [ "$TARGET" = mac ]; then
+  # no token is copied: a Mac user's own Hugging Face login serves the downloads
+  echo "==> [4/6] running the Mac setup"
+  mac_setup "$SCRIPT_DIR/lib/setup_mac.sh"
+  echo "==> [5/6] no Ray head: the $BACKEND backend runs in the server's process"
+  SERVER_LOG=$MAC_DIR/server.log   # on the Mac, relative to the ssh user's home as MAC_DIR is
+  BOOT_CMD=$(mac_server_boot "$BACKEND")
+  start_server
+  exit 0
+fi
 CP "$SCRIPT_DIR/lib/setup_container.sh" /tmp/setup_container.sh
 if [ -n "$HF_TOKEN_FILE" ]; then
   secret_write "$HF_TOKEN_FILE" "$HF_TOKEN_POD_FILE"
@@ -526,22 +591,4 @@ echo "==> [5/6] ensuring Ray head is up"
 EX "$(ray_head ensure "$GPUS")"
 EX "ray status 2>/dev/null | grep GPU || true"
 
-# --- 6. server ---------------------------------------------------------------
-echo "==> [6/6] starting API server (log: $SERVER_LOG)"
-# the exec's exit is no verdict (server_boot); the health probe below is
-EX_TIMEOUT "$SERVER_BOOT_TIMEOUT" "$BOOT_CMD"
-
-CODE=000
-for _ in $(seq 1 20); do
-  CODE=$(EX "$SERVER_HEALTH") || true
-  [ "$CODE" = 200 ] && break
-  sleep 5
-done
-if [ "$CODE" = 200 ]; then
-  echo "==> DONE: TinkerCloud healthy (target=$TARGET, source=$SOURCE, log=$SERVER_LOG)"
-  [ "$TARGET" != slurm ] || echo "    job $JOB on node $(SL "squeue -h -j $JOB -o %N" < /dev/null), API port $API_PORT"
-else
-  echo "==> FAILED health check; last server log lines:"
-  EX "tail -20 $SERVER_LOG"
-  exit 1
-fi
+start_server
