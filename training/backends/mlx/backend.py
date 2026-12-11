@@ -599,8 +599,13 @@ def _write_adapter(handle: MlxHandle, root: Path) -> None:
 
 
 def _read_adapter(handle: MlxHandle, state: Dict[str, Any], np, mx) -> None:
+    """Set every LoRA factor from `state`. An adapter of another rank or of other layers is refused before any
+    factor is set: MLX takes a factor of any shape, so the model would run on another rank than its spec, and the
+    factors of a layer this model does not adapt would be dropped."""
     from mlx_lm.tuner.lora import LoRAEmbedding, LoRALinear
 
+    factors = []
+    read = set()
     for path, module in handle.model.named_modules():
         if not isinstance(module, (LoRALinear, LoRAEmbedding)):
             continue
@@ -609,6 +614,19 @@ def _read_adapter(handle: MlxHandle, state: Dict[str, Any], np, mx) -> None:
         b = state.get(key_b)
         if a is None or b is None:
             raise BackendError(f"adapter is missing {key_a} or {key_b}", backend="mlx", operation="load_checkpoint")
+        for key, stored, current in ((key_a, a, module.lora_a), (key_b, b, module.lora_b)):
+            if tuple(stored.shape) != tuple(current.shape)[::-1]:
+                raise BackendError(
+                    f"{key} has shape {list(stored.shape)} in the adapter and {list(current.shape)[::-1]} in this "
+                    f"model", backend="mlx", operation="load_checkpoint")
+        factors.append((module, a, b))
+        read.update((key_a, key_b))
+    unread = sorted(set(state) - read)
+    if unread:
+        raise BackendError(
+            f"the adapter holds {len(unread)} factors of layers this model does not adapt; the first is {unread[0]}",
+            backend="mlx", operation="load_checkpoint")
+    for module, a, b in factors:
         module.lora_a = mx.array(np.array(a).T)
         module.lora_b = mx.array(np.array(b).T)
     mx.eval(handle.model.parameters())
