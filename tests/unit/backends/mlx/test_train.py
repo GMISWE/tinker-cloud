@@ -198,3 +198,36 @@ def test_ppo_reports_its_clip_range_and_sample_draws_the_requested_tokens():
     assert result["metrics"]["clip_low_threshold:unique"] == 0.8
     assert len(sampled["sequences"]) == 2
     assert 1 <= len(sampled["sequences"][0]["tokens"]) <= 3
+
+
+def _saved(tmp_path, spec):
+    backend = MlxBackend()
+    handle = backend.open_model("m", _Tiny(), _Tok(), lora_spec(spec), "tiny", 32)
+    asyncio.run(backend.save_checkpoint(handle, tmp_path, step=1))
+    return backend
+
+
+def test_an_adapter_of_another_rank_is_refused(tmp_path):
+    # the defect: the rank-8 model takes the rank-4 factors, trains at rank 4, and exports them under r=8
+    backend = _saved(tmp_path, {"rank": 4, "alpha": 8, "train_unembed": False})
+    fresh = backend.open_model("n", _Tiny(), _Tok(), lora_spec({"rank": 8, "alpha": 8, "train_unembed": False}), "tiny", 32)
+    with pytest.raises(BackendError) as refused:
+        asyncio.run(backend.load_checkpoint(fresh, tmp_path))
+    assert str(refused.value) == (
+        "[mlx] load_checkpoint: base_model.model.layers.1.mlp.up_proj.lora_A.weight has shape [4, 8] in the "
+        "adapter and [8, 8] in this model")
+
+
+def test_an_adapter_of_layers_the_model_does_not_adapt_is_refused_and_sets_nothing(tmp_path):
+    # the defect: the attention-only model takes the attention factors and drops the MLP ones without an error;
+    # a check after the factors are set leaves the refused adapter's attention factors in the model
+    backend = _saved(tmp_path, {"rank": 4, "alpha": 8, "train_unembed": False})
+    fresh = backend.open_model(
+        "n", _Tiny(), _Tok(), lora_spec({"rank": 4, "alpha": 8, "train_mlp": False, "train_unembed": False}), "tiny", 32)
+    before = np.array(fresh.model.layers[0].self_attn.q_proj.lora_a)
+    with pytest.raises(BackendError) as refused:
+        asyncio.run(backend.load_checkpoint(fresh, tmp_path))
+    assert str(refused.value) == (
+        "[mlx] load_checkpoint: the adapter holds 4 factors of layers this model does not adapt; the first is "
+        "base_model.model.layers.0.mlp.up_proj.lora_A.weight")
+    assert np.array_equal(np.array(fresh.model.layers[0].self_attn.q_proj.lora_a), before)
