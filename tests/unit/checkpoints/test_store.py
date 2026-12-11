@@ -147,6 +147,20 @@ class TestSaveLifecycle:
         assert s.step == 5                      # one counter per model, both kinds
         assert store.next_step("other") == 1    # per model
 
+    def test_counter_is_not_reused_after_the_newest_save_is_deleted(self, store):
+        a = store.begin_save("m", W, "a", options=SAVE_OPTIONS, optimizer_config=ADAMW); store.complete(a.ref)
+        b = store.begin_save("m", W, "b", options=SAVE_OPTIONS, optimizer_config=ADAMW); store.complete(b.ref)
+        assert store.delete(b.ref)
+        c = store.begin_save("m", W, "c", options=SAVE_OPTIONS, optimizer_config=ADAMW)
+        assert c.step == 3                      # b's 2 named b's native artifact; a later save must not take it
+
+    def test_counter_is_not_reused_after_every_checkpoint_expired(self, store):
+        x = store.begin_save("m", W, "x", options=TTL_OPTIONS, optimizer_config=ADAMW); store.complete(x.ref)
+        assert store.sweep_expired() == 1       # the model now has no record at all
+        y = store.begin_save("m", W, "y", options=SAVE_OPTIONS, optimizer_config=ADAMW)
+        assert y.step == 2
+        assert store.records("m") == [store.get(y.ref)]   # the counter is not listed as a checkpoint
+
     def test_begin_replaces_stale_bytes_under_the_same_name(self, store):
         t = store.begin_save("m", W, "c1", options=SAVE_OPTIONS, optimizer_config=ADAMW)
         (t.root / "old").write_text("x")
