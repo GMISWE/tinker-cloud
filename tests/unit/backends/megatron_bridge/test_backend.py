@@ -16,8 +16,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tinkercloud.training.backends.base import BackendError
-from tinkercloud.training.models.requests import Datum
+from tinkercloud.training.backends.base import BackendError, UnsupportedFeatureError
+from tinkercloud.training.models.requests import Datum, LoraConfig, ParallelismConfig
 from tinkercloud.training.backends.factory import BackendFactory
 from tinkercloud.training.backends.megatron_bridge.backend import (
     MegatronBridgeBackend,
@@ -225,17 +225,86 @@ def test_token_classification_is_refused_before_worker_starts():
             ))
 
 
+# the lora_config the create route hands the backend: every LoraConfig field, alpha None unless the client set it
+LORA = LoraConfig(rank=8).model_dump()
+
+
+class _Started:
+    """create_model of a sequence classifier under a fake ray and worker module, keeping both for the test.
+    `ready` is what awaiting the actor's setup raises (None: the setup succeeds)."""
+
+    def __init__(self, ready=None):
+        self.ray = MagicMock()
+        self.ray.is_initialized.return_value = True
+        self.worker_module = _fake_worker_module()
+        self.ready = ready
+
+    @property
+    def worker_class(self):
+        return self.worker_module.MegatronBridgeWorker
+
+    @property
+    def cfg_kwargs(self):
+        """The recipe settings the latest worker was started with."""
+        return self.worker_class.remote.call_args.args[0]
+
+    def create(self, **kwargs):
+        config = {"architectures": ["RobertaForSequenceClassification"], "num_labels": 3}
+        with patch.dict("sys.modules", {"ray": self.ray,
+                                        "tinkercloud.training.backends.megatron_bridge.worker": self.worker_module}):
+            with patch("tinkercloud.training.backends.megatron_bridge.backend.read_raw_hf_config", return_value=config):
+                with patch("tinkercloud.training.backends.megatron_bridge.backend._get", side_effect=self.ready):
+                    return asyncio.run(MegatronBridgeBackend().create_model(
+                        model_id="m", request_id="r", base_model="tm", num_gpus=1, optimizer="adamw", **kwargs))
+
+
 def test_sequence_classification_is_accepted():
-    backend = MegatronBridgeBackend()
-    config = {"architectures": ["RobertaForSequenceClassification"], "num_labels": 3}
-    ray_mod = MagicMock()
-    ray_mod.is_initialized.return_value = True
-    with patch.dict("sys.modules", {"ray": ray_mod, "tinkercloud.training.backends.megatron_bridge.worker": _fake_worker_module()}):
-        with patch("tinkercloud.training.backends.megatron_bridge.backend.read_raw_hf_config", return_value=config):
-            with patch("tinkercloud.training.backends.megatron_bridge.backend._get", return_value=None):
-                handle = asyncio.run(backend.create_model(
-                    model_id="m", request_id="r", base_model="tm", num_gpus=1,
-                    optimizer="adamw",
-                ))
+    handle = _Started().create(lora_config=LORA)
     assert isinstance(handle, MegatronBridgeHandle)
     assert handle.objective == Objective.SEQUENCE_CLASSIFICATION.value
+
+
+@pytest.mark.parametrize("alpha, recipe_alpha", [(None, 8), (32, 32)])
+def test_an_unset_alpha_is_the_rank(alpha, recipe_alpha):
+    """The route's lora_config always carries alpha, None when the client sets none (the SDK never sends one),
+    so lora_config.get("alpha", 32) started the recipe with lora_alpha=None."""
+    started = _Started()
+    started.create(lora_config=LoraConfig(rank=8, alpha=alpha).model_dump())
+    assert (started.cfg_kwargs["lora_dim"], started.cfg_kwargs["lora_alpha"]) == (8, recipe_alpha)
+
+
+@pytest.mark.parametrize("lora_config", [None, LoraConfig(rank=0).model_dump()], ids=["no-lora-config", "rank-0"])
+def test_a_create_without_lora_is_refused_before_a_worker_starts(lora_config):
+    """With no lora_config, or rank 0 (LoraConfig's "no LoRA"), the backend still trained a LoRA (rank 16, or
+    rank 0), while the model's record said it was not a LoRA model."""
+    started = _Started()
+    with pytest.raises(BackendError, match="full fine-tuning is not served"):
+        started.create(lora_config=lora_config)
+    started.worker_class.remote.assert_not_called()
+
+
+@pytest.mark.parametrize("parallelism", [{"tensor_parallel_size": 2}, {"pipeline_parallel_size": 2}])
+def test_parallelism_the_single_gpu_worker_cannot_serve_is_refused(parallelism):
+    """The tensor-parallel size was read from "tp", a key ParallelismConfig does not have, so a create asking
+    for 2 trained at 1 without a word; the pipeline-parallel size was never read."""
+    started = _Started()
+    with pytest.raises(UnsupportedFeatureError, match="parallelism_config"):
+        started.create(lora_config=LORA, parallelism=ParallelismConfig(**parallelism).model_dump())
+    started.worker_class.remote.assert_not_called()
+
+
+def test_the_default_parallelism_starts_one_gpu_worker():
+    """A refusal of every parallelism_config passes the refusal test above; the defaults are what the worker is."""
+    started = _Started()
+    started.create(lora_config=LORA, parallelism=ParallelismConfig().model_dump())
+    assert started.cfg_kwargs["tensor_model_parallel_size"] == 1
+
+
+@pytest.mark.parametrize("error", [RuntimeError("setup failed"), asyncio.CancelledError()], ids=["fails", "cancelled"])
+def test_a_worker_whose_start_fails_or_is_cancelled_is_killed(error):
+    """create_model never killed the actor when its setup raised or the create was cancelled while it waited,
+    so the actor kept the GPU Ray reserved for it for as long as anything held its handle."""
+    started = _Started(ready=error)
+    with pytest.raises(type(error)):
+        started.create(lora_config=LORA)
+    started.ray.kill.assert_called_once_with(started.worker_class.remote.return_value)
