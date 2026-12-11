@@ -3,6 +3,7 @@
 Holds distributed context in a per-model Ray actor
 (isolated parallel_state), so the server stays a plain process. 
 """
+import contextlib
 import os
 
 import ray
@@ -51,6 +52,20 @@ def _pick_free_port() -> int:
     port = s.getsockname()[1]
     s.close()
     return port
+
+
+@contextlib.contextmanager
+def _checkpoint_dir(checkpoint_cfg, field: str, directory: str):
+    """cfg.checkpoint.<field> ("save" or "load") set to `directory` for one call. Megatron-Bridge 0.4.1's
+    save_checkpoint and load_checkpoint take no directory: they read these fields
+    (megatron/bridge/training/checkpointing.py:777, :1615). The recipe's own value comes back after, on
+    every path."""
+    recipe_value = getattr(checkpoint_cfg, field)
+    setattr(checkpoint_cfg, field, directory)
+    try:
+        yield
+    finally:
+        setattr(checkpoint_cfg, field, recipe_value)
 
 
 @ray.remote(num_gpus=1)
@@ -134,6 +149,10 @@ class MegatronBridgeWorker:
         step_out = self.optimizer.step()
         grad_norm = step_out[1] if isinstance(step_out, (tuple, list)) and len(step_out) >= 2 else None
         self.scheduler.step(increment=1)
+        # one iteration per step, as Megatron-Bridge's own loop counts them
+        # (megatron/bridge/training/train.py:453); a save names its iter_<step> directory and its tracker
+        # after this count (megatron/bridge/training/checkpointing.py:819, :1032)
+        self.state.train_state.step += 1
         self.needs_zero = True
         lr = self.optimizer.param_groups[0]["lr"] if getattr(self.optimizer, "param_groups", None) else None
         metrics = {}
@@ -144,15 +163,26 @@ class MegatronBridgeWorker:
             metrics["learning_rate:mean"] = float(applied_lr)
         return {"metrics": metrics}
 
-    def save_checkpoint(self, checkpoint_path: str) -> str:
-        from megatron.bridge.training.checkpointing import save_checkpoint as _save
-        _save(state=self.state, model=self.model, optimizer=self.optimizer,
-              opt_param_scheduler=self.scheduler, num_floating_point_operations_so_far=0)
-        return checkpoint_path
+    def save_checkpoint(self, checkpoint_path: str) -> None:
+        """Write the checkpoint under `checkpoint_path`, the store's directory for it. The store completes the
+        checkpoint when this returns, so a save that leaves no checkpoint there (one that went elsewhere, or
+        an async save still in flight) raises."""
+        from megatron.bridge.training.checkpointing import checkpoint_exists, save_checkpoint as _save
+        with _checkpoint_dir(self.state.cfg.checkpoint, "save", checkpoint_path):
+            _save(state=self.state, model=self.model, optimizer=self.optimizer,
+                  opt_param_scheduler=self.scheduler, num_floating_point_operations_so_far=0)
+        if not checkpoint_exists(checkpoint_path):
+            raise RuntimeError(f"Megatron-Bridge's save left no checkpoint under {checkpoint_path}")
 
     def load_checkpoint(self, checkpoint_path: str, optimizer: bool = False) -> None:
-        from megatron.bridge.training.checkpointing import load_checkpoint as _load
-        _load(state=self.state, model=self.model,
-              optimizer=self.optimizer if optimizer else None,
-              opt_param_scheduler=self.scheduler if optimizer else None,
-              checkpoint_path=checkpoint_path)
+        """Load the checkpoint the store keeps under `checkpoint_path`. Megatron-Bridge loads nothing from a
+        directory without one, or falls back to cfg.checkpoint.pretrained_checkpoint
+        (megatron/bridge/training/checkpointing.py:1615-1626, :1708, :1943), so such a directory is refused
+        first."""
+        from megatron.bridge.training.checkpointing import checkpoint_exists, load_checkpoint as _load
+        if not checkpoint_exists(checkpoint_path):
+            raise FileNotFoundError(f"no Megatron-Bridge checkpoint under {checkpoint_path}")
+        with _checkpoint_dir(self.state.cfg.checkpoint, "load", checkpoint_path):
+            _load(state=self.state, model=self.model,
+                  optimizer=self.optimizer if optimizer else None,
+                  opt_param_scheduler=self.scheduler if optimizer else None)
