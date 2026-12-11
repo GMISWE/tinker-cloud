@@ -37,8 +37,10 @@
 #            head + `python3 -m training` (TINKERCLOUD_BACKEND=verl), health-checks API_PORT. GPUS=4.
 #   torchtitan  TorchTitan env. Image built from training/backends/torchtitan/docker: TorchTitan's CI image
 #            with the torch build, the torchtitan wheel and the attention backend its release is validated
-#            with. No registry holds it: build it on the node (that directory's README). Env only (code,
-#            no server): no backend runs on TorchTitan yet. GPUS=2. Targets k8s and docker.
+#            with, and the packages the server runs on. No registry holds it: build it on the node (that
+#            directory's README). Starts Ray head + `python3 -m training` (TINKERCLOUD_BACKEND=torchtitan),
+#            health-checks API_PORT. GPUS=2. The backend's required knobs default here and are overridable:
+#            TORCHTITAN_TRAIN_GPUS=2 TORCHTITAN_PASS_TOKENS=4096. Targets k8s and docker.
 #   mlx      MLX backend on an Apple Silicon Mac, target mac only. No image and no Ray: lib/setup_mac.sh
 #            builds a uv venv from .github/server-requirements-macos.txt, the SDK and the cookbook. Starts
 #            `python -m training` (TINKERCLOUD_BACKEND=mlx) bound to 127.0.0.1 (lib/mac.sh) and health-checks it.
@@ -177,13 +179,17 @@ case "$PROFILE" in
     RUN_SERVER=1 ;;   # Ray head + `python3 -m training` (TINKERCLOUD_BACKEND=verl)
   torchtitan)
     IMAGE="${IMAGE:-torchtitan:v0.4.0}"
-    BACKEND="${BACKEND:-torchtitan}"   # the name its backend will register under; none does yet
+    BACKEND="${BACKEND:-torchtitan}"
     GPUS="${GPUS:-2}"
     NODE="${NODE:-$DEFAULT_NODE}"
     POD="${POD:-tinkercloud-torchtitan}"
     CONTAINER="${CONTAINER:-tinkercloud-torchtitan}"
     CONTAINER_USER=0   # the image's default user is not root and cannot create /app (setup_container.sh)
-    RUN_SERVER=0 ;;   # env only: no backend runs on TorchTitan yet
+    # TorchtitanConfig has no defaults; these are the deploy's. TRAIN_GPUS: the ranks every model
+    # holds, so GPUS / TRAIN_GPUS models train at once. PASS_TOKENS: the most tokens a rank takes in
+    # one pass; a larger request is refused.
+    BACKEND_ENV=("TORCHTITAN_TRAIN_GPUS=${TORCHTITAN_TRAIN_GPUS:-2}" "TORCHTITAN_PASS_TOKENS=${TORCHTITAN_PASS_TOKENS:-4096}")
+    RUN_SERVER=1 ;;   # Ray head + `python3 -m training` (TINKERCLOUD_BACKEND=torchtitan)
   mlx)
     [ "$TARGET" = mac ] || { echo "ERROR: --profile mlx runs on a Mac: add --target mac"; exit 1; }
     IMAGE=   # no container
@@ -570,9 +576,6 @@ EX "PROFILE=$PROFILE MILES_REPO='${MILES_REPO:-}' MILES_REF='${MILES_REF:-}' bas
 if [ "$RUN_SERVER" = 0 ]; then
   # env only: no Ray, no server
   case "$PROFILE" in
-    torchtitan)
-      echo "==> DONE: TorchTitan env ready, no server (target=$TARGET, image=$IMAGE)"
-      echo "    code at /app/training; python3 is the image's env, which holds torch and torchtitan" ;;
     bionemo|megatron_bridge)   # no working evo2 server yet
       echo "==> DONE: faithful Evo2 env ready (profile=$PROFILE, target=$TARGET, image=$IMAGE)"
       echo "    code at /app/training; evo2 helpers at /app/scripts/evo2/"

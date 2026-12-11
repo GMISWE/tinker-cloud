@@ -24,6 +24,17 @@ as `TensorData`. The per-token fields and their native names:
 The unit tests under `tests/unit/backends/<name>/test_converter.py` are the
 executable form of this table.
 
+TorchTitan (`torchtitan/converter.py`) serves `cross_entropy` on full weights and reads `tokens`,
+`target_tokens` and `weights` only; any other loss input is refused. A pass is one microbatch per
+rank, a single row:
+
+| Wire (SDK)      | TorchTitan microbatch ([S] per rank)                                   |
+|-----------------|------------------------------------------------------------------------|
+| `tokens`        | `input`: the rank's data back to back, then padding                    |
+| `target_tokens` | `labels`, same layout; the logits at position t score `labels[t]`      |
+| `weights`       | `weights`, 0 on padding; the loss is `sum(weights * -logprob)`          |
+| (computed)      | `positions` restart at 0 at each datum; `padding_mask`; `used` tokens  |
+
 ## Optimizer state files (automodel)
 
 A training checkpoint root holds the interchange adapter (`hf_adapter/`) and the

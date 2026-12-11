@@ -7,7 +7,7 @@ Every test directory is a package, so same-named files can live in two suites.
 |---|---|---|
 | `unit/` | nothing beyond the server's own imports (CPU torch for a few) | CI and the pod; bare `pytest` |
 | `conformance/` | the `tinker` SDK (from PyPI); spawns a real server on the `fake` backend | CI, on the lower bound and the newest release of the declared range (below), and the pod; bare `pytest` |
-| `gpu/` | 3+ GPUs, the backend's training env; starts its own Ray | the pod, by path; every test carries the `gpu` marker |
+| `gpu/` | 3+ GPUs (2 for the `test_torchtitan_*` files), the backend's training env; starts its own Ray | the pod, by path; every test carries the `gpu` marker |
 
 `unit/` mirrors `training/`: `core/`, `models/`, `services/`, `storage/`,
 `checkpoints/`, `proto/`, `backends/<name>/`, plus `gates/` for the gate suite's
@@ -29,6 +29,7 @@ directory, with its parent on `PYTHONPATH`). On the cluster:
 scripts/pod_pytest.sh                                   # unit + conformance on the default pod
 scripts/pod_pytest.sh tinkercloud-automodel tests/unit/backends/automodel -q
 KX_TIMEOUT=1700 scripts/pod_pytest.sh tinkercloud-automodel tests/gpu -v   # server and Ray head stopped first
+KX_TIMEOUT=1700 scripts/pod_pytest.sh <torchtitan pod> tests/gpu/test_torchtitan_worker.py tests/gpu/test_torchtitan_live.py -s -v   # 2 GPUs; server and Ray head stopped first
 ```
 
 The script pushes the local working tree (sha-verified) to a scratch dir on

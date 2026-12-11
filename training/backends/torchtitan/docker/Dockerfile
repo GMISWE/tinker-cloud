@@ -21,3 +21,12 @@ RUN python -m pip uninstall -y torch torchvision \
  && python -m pip install --no-cache-dir "torchtitan==${TORCHTITAN_VERSION}" \
  && python -m pip install --no-cache-dir flash-attn-3 --extra-index-url "${PYTORCH_INDEX_URL}" \
  && python -c "import torch, torchtitan, flash_attn_interface; print(torch.__version__, torch.version.cuda, torchtitan.__version__); assert torch.__version__.endswith('+' + '${PYTORCH_INDEX_URL}'.rsplit('/', 1)[1]), torch.__version__"
+# What the server runs on and the CI image lacks, but for the packages the deploy's setup installs
+# at pinned versions (scripts/lib/setup_container.sh): Ray (the ranks are its actors) and the
+# metadata store's packages.
+# kernels: the CI image holds 0.19.1 (no requirement pins it), and its transformers 5.10.1 calls the
+# interface of kernels < 0.13, so importing a model's code raises ("Either a revision or a version
+# must be specified"); with 0.12.3 it imports. The last command fails the build if it does not.
+RUN python -m pip install --no-cache-dir "ray==2.55.1" aiosqlite sqlalchemy \
+      "kernels<0.13" \
+ && python -c "import ray, aiosqlite, sqlalchemy; import transformers.models.qwen3.modeling_qwen3; import torch; assert torch.__version__.endswith('+' + '${PYTORCH_INDEX_URL}'.rsplit('/', 1)[1]), torch.__version__"
