@@ -399,10 +399,13 @@ class CheckpointStore:
 
     def list(self, model_id: str, with_size: bool = True) -> List[Dict[str, Any]]:
         """Persistent records of a model, newest first, each with its uri and
-        (optionally) the bytes under its root."""
+        (optionally) the bytes under its root. Expired completed records are
+        not listed."""
         out = []
         for rec in self.records(model_id):
             if rec["ephemeral"]:
+                continue
+            if rec["status"] == CheckpointStatus.COMPLETED.value and is_expired(rec):
                 continue
             ref = CheckpointRef.make(rec["model_id"], rec["kind"], rec["name"])
             item = dict(rec, uri=ref.uri)

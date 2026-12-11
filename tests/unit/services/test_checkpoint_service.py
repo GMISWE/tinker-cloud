@@ -61,6 +61,19 @@ class TestListAll:
         page, total = service.list_all_checkpoints(limit=2, offset=1)
         assert total == 5 and walked == ["c3", "c2"] and [c.size_bytes for c in page] == [1, 1]
 
+    def test_expired_checkpoints_are_absent_from_run_listings_pages_and_totals(self, store, service):
+        a = _save(store, "run_a", W, "a1", "2026-01-01T00:00:01")
+        b = _save(store, "run_b", S, "b1", "2026-01-01T00:00:02")
+        expired = _save(store, "run_a", W, "expired", "2026-01-01T00:00:03")
+        assert store.set_ttl(expired, 0)
+        assert [c.tinker_path for c in service.list_checkpoints("run_a")] == [a.uri]
+        page, total = service.list_all_checkpoints(limit=1, offset=0)
+        assert total == 2 and [c.tinker_path for c in page] == [b.uri]
+        page, total = service.list_all_checkpoints(limit=1, offset=1)
+        assert total == 2 and [c.tinker_path for c in page] == [a.uri]
+        assert service.list_all_checkpoints(limit=1, offset=2) == ([], 2)
+        assert store.get(expired) is not None
+
 
 class TestLatest:
     def test_newest_loadable_of_each_kind(self, store, service):
