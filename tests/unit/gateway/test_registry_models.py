@@ -4,6 +4,7 @@ import asyncio
 import re
 
 import orjson
+import pytest
 
 from .support import MODEL, Harness, run, serve_uds
 
@@ -23,6 +24,26 @@ def test_unknown_session_is_404_before_the_engine_sees_anything(tmp_path):
                 r = await h.post_json("/api/v1/create_model", _create("nope"))
                 assert r.status_code == 404 and r.json()["error"] == "Session not found: nope", r.text
                 assert h.engine.requests == []
+        finally:
+            await h.close()
+    run(main())
+
+
+@pytest.mark.parametrize("reason", ["success", "errored", "interrupted"])
+def test_finished_session_is_410_before_create_reaches_the_engine(tmp_path, reason):
+    async def main():
+        h = Harness(str(tmp_path))
+        try:
+            async with serve_uds(h.engine, h.engine_socket):
+                await h.register()
+                sid = await h.create_session()
+                finished = await h.post_json(f"/api/v1/sessions/{sid}/finish", {"reason": {"type": reason}, "detail": "done"})
+                assert finished.status_code == 200, finished.text
+                created = await h.post_json("/api/v1/create_model", _create(sid))
+                assert created.status_code == 410, created.text
+                assert created.json()["error"] == f"Session finished ({reason}): {sid}"
+                assert h.engine.requests == []
+                assert (await h.get(f"/api/v1/sessions/{sid}")).json()["training_run_ids"] == []
         finally:
             await h.close()
     run(main())
