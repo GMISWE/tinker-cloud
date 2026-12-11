@@ -15,14 +15,17 @@
 #            (the vLLM env) stays as the image ships it.
 #   verl     build the verl tree's venv (vllm and fsdp extras) from the image's own
 #            uv cache; the server, SDK, cookbook and deps install into it.
-#   torchtitan  deploy code only; NO SDK/cookbook installs. Checks that the image's
-#            python3 imports torch, torchtitan and the FlashAttention-3 backend.
+#   torchtitan  check that the image's python3 imports torch, torchtitan, the
+#            FlashAttention-3 backend, Ray and transformers' model code; editable-install
+#            server+SDK+cookbook and the pure-Python deps into that env.
 set -euo pipefail
 PROFILE="${PROFILE:-nemo_rl}"
 # The automodel image puts /opt/venv/bin/python3 on PATH but its `pip` is the
 # system interpreter's, so installs go through the interpreter.
 PIP=pip
 [ "$PROFILE" = automodel ] && PIP="python3 -m pip"
+# The torchtitan image's env is a conda env: its python3 is first on PATH, and installs go through it.
+[ "$PROFILE" = torchtitan ] && PIP="python3 -m pip"
 # The verl image sets VIRTUAL_ENV to its venv, first on PATH; uv installs into it
 [ "$PROFILE" = verl ] && PIP="uv pip"
 
@@ -68,9 +71,11 @@ if [ "$PROFILE" = bionemo ]; then
 fi
 
 if [ "$PROFILE" = torchtitan ]; then
-  python3 -c 'import torch, torchtitan, flash_attn_interface; print("torchtitan", torchtitan.__version__, "torch", torch.__version__, "cuda", torch.version.cuda)'
-  echo SETUP_DONE
-  exit 0
+  python3 -c 'import torch, torchtitan, flash_attn_interface, ray; print("torchtitan", torchtitan.__version__, "torch", torch.__version__, "cuda", torch.version.cuda, "ray", ray.__version__)'
+  # the tests' reference model: an image whose `kernels` package transformers cannot call fails here
+  python3 -c 'import transformers.models.qwen3.modeling_qwen3'
+  # the API process's packages, which the image lacks, at the versions CI tests (setup_pins_test.sh)
+  $PIP install -q 'uvicorn==0.38.0' 'fastapi==0.141.1'
 fi
 
 if [ "$PROFILE" = megatron_bridge ]; then
@@ -214,7 +219,7 @@ if [ "$PROFILE" = nemo_rl ]; then
   done
 fi
 
-case "$PROFILE" in miles) RUNTIME=miles ;; automodel) RUNTIME=nemo_automodel ;; verl) RUNTIME=verl ;; *) RUNTIME=nemo_rl ;; esac
+case "$PROFILE" in miles) RUNTIME=miles ;; automodel) RUNTIME=nemo_automodel ;; verl) RUNTIME=verl ;; torchtitan) RUNTIME=torchtitan ;; *) RUNTIME=nemo_rl ;; esac
 python3 -c "import tinker, tinker_cookbook, $RUNTIME; print('imports OK')"
 PYTHONPATH=/app python3 -c 'import training; print("training OK")'
 echo SETUP_DONE
