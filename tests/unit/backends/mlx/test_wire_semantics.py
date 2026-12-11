@@ -196,6 +196,33 @@ def test_prompt_logprob_i_scores_token_i_given_the_tokens_before_it():
     assert got["prompt_logprobs"][1:] == pytest.approx([float(reference[i - 1][prompt[i]]) for i in (1, 2, 3)], abs=1e-5)
 
 
+@pytest.mark.parametrize("tokens, targets, error", [
+    # the defect for each: MLX reads an embedding row past the end as zeros, and the pass returns a loss
+    ([1, 2, 16], [1, 2, 3], "model_input holds token id 16, outside the model's vocabulary of 16"),
+    # a logit past the end is read as 0, a log-probability the model never gave
+    ([1, 2, 3], [1, 2, 16], "target_tokens holds token id 16, outside the model's vocabulary of 16"),
+    # a bound on the upper end only: a negative id counts from the end and scores the last token
+    ([1, 2, 3], [1, 2, -1], "target_tokens holds token id -1, outside the model's vocabulary of 16"),
+])
+def test_a_token_id_outside_the_vocabulary_is_refused(tokens, targets, error):
+    backend, handle = _open()
+    datum = _datum(tokens, targets, weights=[1.0] * 3)
+    with pytest.raises(BackendError) as refused:
+        asyncio.run(backend.forward_backward(handle, [datum], "cross_entropy"))
+    assert str(refused.value) == f"[mlx] forward_backward: {error}" and handle.accum is None
+    with pytest.raises(BackendError) as refused:
+        asyncio.run(backend.get_logprobs(handle, [datum]))
+    assert str(refused.value) == f"[mlx] get_logprobs: {error}"
+
+
+def test_a_prompt_token_outside_the_vocabulary_is_refused():
+    # the defect: the prompt's id 16 embeds as zeros and the sample runs on that
+    backend, handle = _open()
+    with pytest.raises(SampleRequestError) as refused:
+        _sample(backend, handle, [1, 16])
+    assert str(refused.value) == "[mlx] sample: the prompt holds token id 16, outside the model's vocabulary of 16"
+
+
 def test_get_logprobs_without_targets_is_refused():
     # the defect: the input's own tokens scored one position late, with no error
     backend, handle = _open()

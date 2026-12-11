@@ -20,7 +20,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Sequence, Set
 
 from ...checkpoints.interchange import ADAPTER_CONFIG_FILE, ADAPTER_WEIGHTS_FILE, hf_adapter_dir
 from ...core.loss_registry import clip_metrics, clip_thresholds
@@ -45,6 +45,7 @@ class MlxHandle(BackendHandle):
     opt: Any = None
     accum: Any = None
     passes: int = 0
+    vocabulary: int = 0   # the rows of the model's logits; _adapted sets it
     # one event per job of this model that the thread holds or runs; set when its caller is gone
     jobs: Set[threading.Event] = field(default_factory=set)
 
@@ -73,6 +74,16 @@ def _column(datum: Datum, key: str, op: str) -> List[float]:
     if hasattr(values, "tolist"):
         values = values.tolist()
     return list(values)
+
+
+def _vocabulary_error(what: str, ids: Sequence[float], vocabulary: int) -> Optional[str]:
+    """Why `ids` cannot be read by a model whose logits have `vocabulary` rows, or None. MLX does not check an
+    index: an id past the rows reads zeros and a negative one counts from the end, and the pass returns a value
+    (the 4-bit Qwen2.5-0.5B scored target 10**7 at -9.98)."""
+    outside = next((token for token in ids if not 0 <= token < vocabulary), None)
+    if outside is None:
+        return None
+    return f"{what} holds token id {outside}, outside the model's vocabulary of {vocabulary}"
 
 
 def _memory(exc: BaseException) -> bool:
@@ -241,6 +252,10 @@ class MlxBackend(TrainingBackend[MlxHandle]):
                     f"target_tokens has length {len(chosen)} and the input has length {len(tokens)}",
                     backend="mlx", operation="get_logprobs",
                 )
+            for what, ids in (("model_input", tokens), ("target_tokens", chosen)):
+                error = _vocabulary_error(what, ids, held.vocabulary)
+                if error is not None:
+                    raise BackendError(error, backend="mlx", operation="get_logprobs")
             rows.append((tokens, chosen))
         # one job for the batch: a delete between two datums would leave the later ones no model
         return await self._job(
@@ -259,6 +274,9 @@ class MlxBackend(TrainingBackend[MlxHandle]):
         pinned_version: Optional[int] = None, topk_sample_logprobs: int = 0, topk_prompt_logprobs: int = 0,
     ) -> Dict[str, Any]:
         held = self._handle(handle, "sample")
+        error = _vocabulary_error("the prompt", prompt_tokens, held.vocabulary)
+        if error is not None:
+            raise SampleRequestError(error, backend="mlx")
         if topk_sample_logprobs or topk_prompt_logprobs:
             raise SampleRequestError("mlx does not serve top-k logprobs", backend="mlx")
         params = dict(sampling_params or {})
@@ -304,13 +322,13 @@ def _pass(handle: MlxHandle, data: List[Datum], loss_fn: str, loss_fn_config: Op
     handle.model.train(accumulate)
     try:
         if not accumulate:
-            loss, rows, clamped = _batch_loss(handle.model, data, loss_fn, loss_fn_config)
+            loss, rows, clamped = _batch_loss(handle.model, handle.vocabulary, data, loss_fn, loss_fn_config)
             mx.eval(loss, rows, clamped)
             return float(loss), _wire(rows), _metrics(loss_fn, loss_fn_config, clamped)
         captured: Dict[str, Any] = {}
 
         def loss_of(model):
-            loss, rows, clamped = _batch_loss(model, data, loss_fn, loss_fn_config)
+            loss, rows, clamped = _batch_loss(model, handle.vocabulary, data, loss_fn, loss_fn_config)
             captured["rows"], captured["clamped"] = rows, clamped
             return loss
 
@@ -342,12 +360,13 @@ def _adapted(model_id: str, model, tokenizer, spec: LoraSpec, base_model: str, c
 
     adapt(model, spec)
     mx.eval(model.parameters())   # the new LoRA factors are lazy until here; see the module docstring
+    vocabulary = int(model(mx.array([[0]])).shape[-1])
     opt = optim.AdamW(
         learning_rate=1e-4, betas=[0.9, 0.95], eps=1e-12, weight_decay=0.0, bias_correction=True,
     )
     return MlxHandle(
         model_id=model_id, backend_type="mlx", spec=spec, model=model, tokenizer=tokenizer, opt=opt,
-        hf_path=base_model, context_length=context_length, max_topk_logprobs=0,
+        hf_path=base_model, context_length=context_length, max_topk_logprobs=0, vocabulary=vocabulary,
     )
 
 
@@ -398,7 +417,7 @@ def _grad_norm(grads) -> float:
     return float(norm)
 
 
-def _batch_loss(model, data: List[Datum], loss_fn: str, loss_fn_config: Optional[Dict[str, float]]):
+def _batch_loss(model, vocabulary: int, data: List[Datum], loss_fn: str, loss_fn_config: Optional[Dict[str, float]]):
     import mlx.core as mx
 
     total = mx.array(0.0)
@@ -415,6 +434,10 @@ def _batch_loss(model, data: List[Datum], loss_fn: str, loss_fn_config: Optional
                     f"{key} has length {len(values)} and the input has length {width}",
                     backend="mlx", operation="forward_backward",
                 )
+        for what, ids in (("model_input", tokens), ("target_tokens", columns["target_tokens"])):
+            error = _vocabulary_error(what, ids, vocabulary)
+            if error is not None:
+                raise BackendError(error, backend="mlx", operation="forward_backward")
         logits = model(mx.array(tokens)[None])
         logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
         targets = mx.array(columns["target_tokens"], dtype=mx.int32)
