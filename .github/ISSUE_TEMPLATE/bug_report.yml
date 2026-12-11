@@ -54,6 +54,7 @@ body:
         - miles
         - nemo_rl
         - verl
+        - torchtitan
         - not specific to a backend
     validations:
       required: true
