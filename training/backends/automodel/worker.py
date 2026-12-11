@@ -52,6 +52,7 @@ from nemo_automodel.components._peft.lora import LinearLoRA
 from nemo_automodel.components.distributed.config import DistributedSetup
 from nemo_automodel.components.distributed.mesh import ParallelismSizes
 from nemo_automodel.components.training.utils import clip_grad_norm
+from safetensors import SafetensorError
 from safetensors.torch import load_file
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor, distribute_tensor
@@ -361,24 +362,29 @@ class AutomodelWorker:
     def load_state(self, tenant: str, adapter_dir: str, optimizer_dir: Optional[str]) -> None:
         """Copy the adapter's weights into the tenant's shards and, given
         optimizer_dir, the optimizer state; without it the optimizer keeps what
-        it has (fresh on a tenant that has not trained). The files' keys must
-        be exactly this model's LoRA parameters and the state file the tenant's
-        family's: StateMismatch before anything is copied.
+        it has (fresh on a tenant that has not trained). A file that does not
+        parse, keys or tensor shapes that are not this model's LoRA parameters',
+        or a state file of another family than the tenant's: StateMismatch
+        before anything is copied, the same on every rank, which all read the
+        same files. An OSError is not refused this way: it may be one rank's
+        alone, and its peers would go on into the copy (distribute_tensor may
+        communicate).
         Collective: call it on all ranks at once."""
         self._require_tenant(tenant)
         family = self.tenant_lora[tenant].optimizer
+        shapes = {n: p.shape for n, p in self.lora_params}   # a DTensor's shape is the full tensor's
         try:
-            weights = from_peft(load_file(str(Path(adapter_dir) / ADAPTER_WEIGHTS_FILE)),
-                                [n for n, _ in self.lora_params], self.tenant_lora[tenant])
-        except ValueError as e:
+            weights = from_peft(load_file(str(Path(adapter_dir) / ADAPTER_WEIGHTS_FILE)), shapes, self.tenant_lora[tenant])
+        except (ValueError, SafetensorError) as e:
             raise StateMismatch(f"adapter: {e}") from e
-        saved = None if optimizer_dir is None else read_optimizer_state(Path(optimizer_dir))
+        try:
+            saved = None if optimizer_dir is None else read_optimizer_state(Path(optimizer_dir), shapes)
+        except (ValueError, SafetensorError) as e:
+            raise StateMismatch(f"optimizer state: {e}") from e
         if saved is not None:
             saved_family, state = saved
             if saved_family != family:
                 raise StateMismatch(f"the checkpoint's optimizer state is {saved_family}'s but this model's optimizer is {family}")
-            if state:
-                self._require_keys(state, "optimizer state")
         self._swap_to(tenant)
         with torch.no_grad():
             for n, p in self.lora_params:
@@ -393,13 +399,6 @@ class AutomodelWorker:
             st = state[peft_key(n)]
             optimizer.state[p] = {**{k: _like(p, st[k]) for k in SHARD_KEYS[family]},
                                   **{k: st[k].clone() for k in _scalar_keys(family)}}
-
-    def _require_keys(self, have: Dict[str, Any], what: str) -> None:
-        want = {peft_key(n) for n, _ in self.lora_params}
-        missing, unknown = sorted(want - set(have)), sorted(set(have) - want)
-        if missing or unknown:
-            raise StateMismatch(f"{what} keys are not this model's LoRA parameters: {len(missing)} missing "
-                                f"(first: {missing[:1]}), {len(unknown)} unknown (first: {unknown[:1]})")
 
     def export_adapter(self, tenant: str, dest: str) -> None:
         """Write the tenant's HF PEFT adapter at `dest` (adapter.py) without

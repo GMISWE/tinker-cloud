@@ -7,5 +7,6 @@ __all__ = ["NonFiniteGradNorm", "StateMismatch"]
 
 
 class StateMismatch(ValueError):
-    """load_state refused: the checkpoint's keys are not this model's LoRA
-    parameters; nothing was copied, the group is intact."""
+    """load_state refused: the checkpoint's files do not parse, its keys or
+    tensor shapes are not this model's LoRA parameters', or its optimizer state
+    is another family's; nothing was copied, the group is intact."""

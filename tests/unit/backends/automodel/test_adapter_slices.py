@@ -1,8 +1,9 @@
 """The PEFT export of a model with a per-slice module: one standard adapter of rank
 k·r and alpha k·α (k = the most slices a module has), the sliced module's A stacked and
 its B block-diagonal, every other module zero-padded; it applies the trainer's own
-deltas, and reads back into the per-slice parameters."""
+deltas, and reads back into the per-slice parameters of their shapes."""
 import json
+import re
 
 import pytest
 import torch
@@ -29,6 +30,11 @@ def _state() -> dict:
         state[f"{QKV}.lora_A.{i}.weight"] = torch.randn(2, IN)
         state[f"{QKV}.lora_B.{i}.weight"] = torch.randn(w, 2)
     return state
+
+
+def _shapes(state: dict) -> dict:
+    """{parameter name: shape}: what from_peft reads an adapter back into."""
+    return {n: t.shape for n, t in state.items()}
 
 
 def _trainer_delta(state: dict, module: str) -> torch.Tensor:
@@ -74,7 +80,7 @@ def test_sliced_export_reads_back_into_the_per_slice_parameters(tmp_path):
     state = _state()
     am.write_peft_adapter(state, LORA, "base/model", tmp_path / "hf_adapter")
     weights = load_file(str(tmp_path / "hf_adapter" / ci.ADAPTER_WEIGHTS_FILE))
-    back = am.from_peft(weights, list(state), LORA)
+    back = am.from_peft(weights, _shapes(state), LORA)
     assert set(back) == {am.peft_key(n) for n in state}
     assert all(torch.equal(back[am.peft_key(n)], t) for n, t in state.items())
 
@@ -88,12 +94,26 @@ def test_an_adapter_the_slices_cannot_hold_is_refused(tmp_path):
     off_block[f"{p}{QKV}.lora_B.weight"] = off_block[f"{p}{QKV}.lora_B.weight"].clone()
     off_block[f"{p}{QKV}.lora_B.weight"][0, 5] = 1.0   # q's row, v's rank columns
     with pytest.raises(ValueError, match="in_proj_qkv"):
-        am.from_peft(off_block, list(state), LORA)
+        am.from_peft(off_block, _shapes(state), LORA)
     padded = dict(weights)
     padded[f"{p}{Z}.lora_A.weight"] = padded[f"{p}{Z}.lora_A.weight"].clone()
     padded[f"{p}{Z}.lora_A.weight"][4] = 1.0   # a padding row
     with pytest.raises(ValueError, match="in_proj_z"):
-        am.from_peft(padded, list(state), LORA)
+        am.from_peft(padded, _shapes(state), LORA)
+
+
+def test_a_sliced_adapter_of_another_hidden_size_is_refused(tmp_path):
+    """An adapter exported for this LoRA by a model of another hidden size has this model's
+    keys, export rank and slice blocks: from_peft cut it into per-slice tensors of the wrong
+    shape, and the worker's copy of them raised mid-load. The cut tensors are held to their
+    parameters' shapes."""
+    state = _state()
+    other = {n: torch.randn(t.shape[0], IN - 2) if ".lora_A." in n else t for n, t in state.items()}
+    am.write_peft_adapter(other, LORA, "base/other", tmp_path / "hf_adapter")
+    weights = load_file(str(tmp_path / "hf_adapter" / ci.ADAPTER_WEIGHTS_FILE))
+    first = am.peft_key(f"{Z}.lora_A.weight")   # the first parameter in the model's order
+    with pytest.raises(ValueError, match=re.escape(f"{first}: shape (2, {IN - 2}) in the checkpoint, (2, {IN}) in this model")):
+        am.from_peft(weights, _shapes(state), LORA)
 
 
 def test_an_adapter_without_slices_exports_rank_r(tmp_path):
@@ -104,4 +124,4 @@ def test_an_adapter_without_slices_exports_rank_r(tmp_path):
     assert (config["r"], config["lora_alpha"]) == (2, 4)
     weights = load_file(str(tmp_path / "hf_adapter" / ci.ADAPTER_WEIGHTS_FILE))
     assert all(torch.equal(weights[am.peft_key(n)], t) for n, t in state.items())
-    assert {am.peft_key(n): t for n, t in state.items()}.keys() == am.from_peft(weights, list(state), plain).keys()
+    assert {am.peft_key(n): t for n, t in state.items()}.keys() == am.from_peft(weights, _shapes(state), plain).keys()
