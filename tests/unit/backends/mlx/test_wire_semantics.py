@@ -170,6 +170,15 @@ def test_top_k_filters_before_top_p():
     assert drawn == {0}
 
 
+def test_a_small_temperature_on_float16_logprobs_draws_the_most_likely_token():
+    # the defect: log(0.35) / 1e-5 is past float16's -65504, every scaled value is -inf, their logsumexp makes
+    # them NaN, and the draw is the last token (the 4-bit Qwen2.5-0.5B drew padding id 151935 at every step)
+    mx.random.seed(0)
+    logprobs = mx.log(mx.array([0.35, 0.3, 0.2, 0.15])).astype(mx.float16)
+    drawn = {mlx_backend._draw(logprobs, {"temperature": 1e-5}) for _ in range(20)}
+    assert drawn == {0}
+
+
 def test_top_k_one_draws_the_most_likely_token_at_any_temperature():
     # the defect: top_k unread, so temperature 2 draws from the full distribution
     backend, handle = _open()

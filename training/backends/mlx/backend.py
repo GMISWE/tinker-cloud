@@ -491,7 +491,9 @@ def _draw(token_logprobs, params: Dict[str, Any]) -> int:
     temperature = 1.0 if raw_temperature is None else float(raw_temperature)
     if temperature == 0:
         return int(mx.argmax(token_logprobs).item())
-    scaled = token_logprobs / temperature
+    # Shifted so the most likely token is 0 before the division: a float16 model's log-probabilities divided by a
+    # small temperature pass float16's -65504 and all become -inf, and logsumexp of them is NaN.
+    scaled = (token_logprobs - mx.max(token_logprobs)) / temperature
     scaled = (scaled - mx.logsumexp(scaled))[None]
     top_p, top_k = params.get("top_p"), params.get("top_k")
     if top_k is not None and 0 < int(top_k) < token_logprobs.shape[-1]:
