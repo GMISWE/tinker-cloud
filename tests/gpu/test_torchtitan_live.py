@@ -45,6 +45,9 @@ def test_supervised_training_and_resume_through_the_sdk(live_sdk):
     def loss_of(client):
         return client.forward(data, "cross_entropy").result().metrics["loss:sum"]
 
+    # The server and its ranks must run on the pod's own packages. pod_pytest.sh's SDK_PYTHONPATH puts
+    # a scratch target in front of them, which would hide a package the image lacks.
+    assert os.environ["PYTHONPATH"].count(os.pathsep) == 0, "run without SDK_PYTHONPATH: " + os.environ["PYTHONPATH"]
     service = live_sdk("torchtitan", NUM_GPUS=str(torch.cuda.device_count()), **SERVER)
     server = live_sdk.servers[-1]
 
