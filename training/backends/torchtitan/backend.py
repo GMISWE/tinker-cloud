@@ -37,7 +37,8 @@ from ..common.scheduler import Admit, GroupScheduler, Op, Pass, PassKey, Run, pa
 from ..objectives import classification_spec
 from .config import BACKEND, TorchtitanConfig
 from .converter import LOSS_FN, RequestRows, convert_request, pack, per_request, rank_tokens
-from .group import RankGroup
+from ..common.rank_group import sweep_named
+from .group import NAME_PREFIX, RankGroup
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +76,7 @@ class TorchtitanBackend(TrainingBackend[TorchtitanHandle]):
         super().__init__(overrides)
         self.config = TorchtitanConfig.from_env(overrides)
         self._tasks: set = set()
+        self._swept = False
 
     # --- lifecycle -------------------------------------------------------
     async def create_model(
@@ -102,6 +104,11 @@ class TorchtitanBackend(TrainingBackend[TorchtitanHandle]):
         context_length = model_context_length(raw)
         vocab_size = raw["vocab_size"]
 
+        if not self._swept:   # before this backend's first actor: an earlier server's leftovers hold GPUs
+            found = sweep_named(NAME_PREFIX)
+            if found:
+                logger.warning("swept %d leftover rank actors and placement groups", found)
+            self._swept = True
         ranks = RankGroup(model_id)
         logger.info("[%s] starting model %s: %s, %d ranks", request_id, model_id, base_model, self.config.train_gpus)
         await ranks.start(base_model, FLAVORS[base_model], context_length, self.config)   # releases its own on failure
@@ -112,8 +119,10 @@ class TorchtitanBackend(TrainingBackend[TorchtitanHandle]):
         return handle
 
     async def delete_model(self, handle: TorchtitanHandle) -> None:
-        await handle.scheduler.close(f"model {handle.model_id} was deleted")
-        await handle.ranks.stop()
+        try:
+            await handle.scheduler.close(f"model {handle.model_id} was deleted")
+        finally:   # a delete cancelled while a pass runs still frees the GPUs
+            await asyncio.shield(handle.ranks.stop())
 
     # --- training --------------------------------------------------------
     async def forward(self, handle: TorchtitanHandle, data: List[Datum], loss_fn: str,
@@ -216,27 +225,44 @@ class TorchtitanBackend(TrainingBackend[TorchtitanHandle]):
         if not persist:
             return
 
+        target = root / CHECKPOINT_DIRNAME
+
+        def not_written(e: OSError) -> BackendError:   # the ranks are sound; this save is not a checkpoint
+            return BackendError(f"could not write {CHECKPOINT_DIRNAME}/ under {root}: {e}",
+                                backend=BACKEND, operation="save_checkpoint", original_error=e)
+
+        def prepare() -> None:
+            """The directory exists and is writable, and holds no MODEL_FILE: that file says a save
+            completed, and an earlier save's would say it of this one."""
+            target.mkdir(parents=True, exist_ok=True)
+            (target / MODEL_FILE).unlink(missing_ok=True)
+            probe = target / ".writable"
+            probe.touch()
+            probe.unlink()
+
         async def save() -> None:
             try:
-                await handle.ranks.save(root / CHECKPOINT_DIRNAME)
+                await asyncio.to_thread(prepare)
+            except OSError as e:
+                raise not_written(e) from e
+            try:
+                await handle.ranks.save(target)
             except Exception as e:
                 raise self._failed(handle, "save_checkpoint", e) from e
             try:
-                await asyncio.to_thread((root / CHECKPOINT_DIRNAME / MODEL_FILE).write_text,
-                                        json.dumps({"base_model": handle.hf_path}))
-            except OSError as e:   # the ranks are sound; this save is not a checkpoint
-                raise BackendError(f"could not write {CHECKPOINT_DIRNAME}/{MODEL_FILE} under {root}",
-                                   backend=BACKEND, operation="save_checkpoint", original_error=e) from e
+                await asyncio.to_thread((target / MODEL_FILE).write_text, json.dumps({"base_model": handle.hf_path}))
+            except OSError as e:
+                raise not_written(e) from e
 
         await handle.scheduler.submit_barrier(save)
 
     async def load_checkpoint(self, handle: TorchtitanHandle, root: Path, optimizer: bool = False) -> None:
         path = root / CHECKPOINT_DIRNAME
-        if not path.is_dir():
+        if not await asyncio.to_thread(path.is_dir):
             raise BackendError(f"checkpoint {root} holds no {CHECKPOINT_DIRNAME}/ directory: it was not written "
                                f"by the {BACKEND} backend", backend=BACKEND, operation="load_checkpoint")
         try:
-            saved_from = json.loads((path / MODEL_FILE).read_text())["base_model"]
+            saved_from = json.loads(await asyncio.to_thread((path / MODEL_FILE).read_text))["base_model"]
         except (OSError, ValueError, KeyError, TypeError) as e:
             raise BackendError(f"checkpoint {root} has no readable {CHECKPOINT_DIRNAME}/{MODEL_FILE}: the save "
                                f"did not complete ({e!r})", backend=BACKEND, operation="load_checkpoint") from e

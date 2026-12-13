@@ -46,6 +46,11 @@ REPEATS = 10
 # 0.26% to 0.39%; a step clipped at a tenth of its norm moved the weights by the clip norm to 5e-7 relative.
 RANK_COUNT_LIMIT = 0.01
 CLIP_LIMIT = 1e-4
+# bfloat16 compute gives a datum one of two values by the token count of its rank's microbatch (read on
+# 1 rank over 143 counts up to 3300: one value at 1 to 64 and 97 to 111 tokens, the other at 65 to 96 and
+# from 112 up), and the rank count sets that count. Read over a request's tokens, 2 ranks against 1:
+# mean 0 where both counts give the same value, 3.1e-2 and 3.6e-2 where they do not (largest token 0.183).
+RANK_LOGPROB_LIMIT = 0.1
 
 
 def probe_worker():
@@ -124,6 +129,15 @@ def transformers_logprobs(data):
     return out
 
 
+def rank_count_requests(data):
+    """Three requests: the text's 8 data, whose microbatches hold over 112 tokens on 1 rank and on 2;
+    data 3 to 5 (106 tokens on 1 rank, 80 on each of 2) and a 50 and a 40 token datum (90, then 50),
+    whose counts fall on the two sides."""
+    tokens = list(data[5].model_input.tokens)
+    short = [ce_datum(tokens[a:b], tokens[a + 1:b + 1]) for a, b in ((0, 50), (60, 100))]
+    return {"the 8 data": data, "data 3 to 5": data[2:5], "50 and 40 tokens": short}
+
+
 def logprobs(result):
     return [torch.tensor(o["logprobs"]["data"]) for o in result["loss_fn_outputs"]]
 
@@ -162,6 +176,8 @@ def one_run(loop, monkeypatch, tmp, num_ranks, data, other_update):
         forward = go(backend.forward(handle, data, "cross_entropy"))
         read["forward"] = logprobs(forward)
         read["forward_loss"] = forward["metrics"]["loss:sum"]
+        read["requests"] = {name: logprobs(go(backend.forward(handle, request, "cross_entropy")))
+                            for name, request in rank_count_requests(data).items()}
         (tmp / "start").mkdir()
         go(backend.save_checkpoint(handle, tmp / "start", step=0))
         start = each("weights")
@@ -222,18 +238,25 @@ def gap(got, want):
 @pytest.mark.parametrize("num_ranks", (1, 2))
 def test_logprobs_match_transformers_and_do_not_depend_on_the_call(runs, num_ranks):
     """Catches weights that did not load, a shifted target, and a pass whose log-probabilities
-    change with gradient tracking or with the rank count."""
+    change with gradient tracking."""
     run = runs[num_ranks]
     assert sum(len(lp) for lp in run["forward"]) >= 2000
     to_reference = gap(run["forward"], runs["reference"])
     to_backward = gap(run["forward"], run["forward_backward"])
-    to_one_rank = gap(run["forward"], runs[1]["forward"])
     print(f"\nREAD ranks={num_ranks} logprobs vs transformers bfloat16: mean {float(to_reference.mean()):.3e} "
           f"p99 {float(to_reference.quantile(0.99)):.3e} max {float(to_reference.max()):.3e}; "
-          f"forward vs forward_backward max {float(to_backward.max()):.3e}; vs 1 rank max {float(to_one_rank.max()):.3e}")
+          f"forward vs forward_backward max {float(to_backward.max()):.3e}")
     assert float(to_reference.mean()) <= 0.02
     assert float(to_backward.max()) <= 1e-6
-    assert float(to_one_rank.max()) <= 1e-6
+
+
+def test_the_rank_count_moves_logprobs_by_no_more_than_bfloat16_compute_does(runs):
+    """Catches a datum that comes back with another datum's values, or beside padding it attends to,
+    on 2 ranks: either moves a request's mean far past what the two bfloat16 values differ by."""
+    for name, one in runs[1]["requests"].items():
+        moved = gap(runs[2]["requests"][name], one)
+        print(f"\nREAD logprobs of {name}, 2 ranks vs 1 rank: mean {float(moved.mean()):.3e} max {float(moved.max()):.3e}")
+        assert float(moved.mean()) <= RANK_LOGPROB_LIMIT, name
 
 
 @pytest.mark.parametrize("num_ranks", (1, 2))

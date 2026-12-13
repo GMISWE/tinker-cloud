@@ -12,7 +12,7 @@ from typing import Any, List, Sequence
 
 import ray
 from ray.exceptions import RayTaskError
-from ray.util.placement_group import placement_group, remove_placement_group
+from ray.util.placement_group import placement_group, placement_group_table, remove_placement_group
 
 from ..base import BackendError
 
@@ -90,3 +90,18 @@ def _unwrap(err: BaseException) -> BaseException:
     # is Unknown there and isinstance cannot narrow to it
     e: Any = err
     return e.cause if isinstance(e, RayTaskError) else err
+
+
+def sweep_named(prefix: str) -> int:
+    """Kill the named actors and remove the placement groups whose name starts with `prefix`: what an
+    earlier server left in this namespace. Returns how many were found."""
+    found = 0
+    for name in ray.util.list_named_actors():
+        if name.startswith(prefix):
+            ray.kill(ray.get_actor(name), no_restart=True)
+            found += 1
+    for info in placement_group_table().values():
+        if info["name"].startswith(prefix) and info["state"] != "REMOVED":
+            remove_placement_group(ray.util.get_placement_group(info["name"]))
+            found += 1
+    return found

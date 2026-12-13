@@ -120,6 +120,8 @@ def test_a_token_outside_the_vocabulary_is_refused():
     refuse([ce_datum([1, 1000])], "datum 0: model_input holds a token outside the model's vocabulary of 1000")
     refuse([ce_datum([1, 2], targets=[3, -1])], "datum 0: target_tokens holds a token outside")
     refuse([ce_datum([1, 2], weights=[1.0, float("inf")])], "datum 0: weights holds a value that is not finite")
+    refuse([ce_datum([1, 2], targets=[3, 4.5])], "datum 0: target_tokens holds a value that is not a whole number")
+    refuse([ce_datum([1, 2], targets=[3, 2 ** 70])], "datum 0: target_tokens holds a value that is not a token id")
     rows(ce_datum([0, 999]))
 
 

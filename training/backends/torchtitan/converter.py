@@ -74,7 +74,7 @@ def convert_request(data: Sequence[Datum], loss_fn: str, vocab_size: int) -> Req
                 f"datum {i}: {LOSS_FN} on the {BACKEND} backend reads exactly {', '.join(LOSS_INPUTS)}"
                 + (f"; missing {', '.join(missing)}" if missing else "")
                 + (f"; not read: {', '.join(extra)}" if extra else ""))
-        targets = torch.tensor(datum.loss_fn_inputs["target_tokens"].values, dtype=torch.long).reshape(-1)
+        targets = _token_ids(datum.loss_fn_inputs["target_tokens"].values, f"datum {i}: target_tokens")
         weights = torch.tensor(datum.loss_fn_inputs["weights"].values, dtype=torch.float32).reshape(-1)
         for key, values in (("target_tokens", targets), ("weights", weights)):
             if values.numel() != ids.numel():
@@ -162,6 +162,18 @@ def _loads(dealt: Dict[Tuple[int, int], int], requests: Sequence[RequestRows]) -
     return loads
 
 
+def _token_ids(values: Any, what: str) -> torch.Tensor:
+    """`values` as int64, flat. Raises ValueError for a value that is no whole number or does not fit:
+    a cast would train on a token the request did not send."""
+    try:
+        read = torch.as_tensor(values)
+    except (RuntimeError, OverflowError, TypeError, ValueError) as e:
+        raise ValueError(f"{what} holds a value that is not a token id ({e})") from e
+    if read.is_floating_point() and not bool(((read == read.round()) & (read.abs() < 2 ** 53)).all()):
+        raise ValueError(f"{what} holds a value that is not a whole number")
+    return read.to(torch.long).reshape(-1)
+
+
 def _tokens(datum: Datum, index: int) -> torch.Tensor:
     mi = datum.model_input
     if mi.chunks:
@@ -172,11 +184,11 @@ def _tokens(datum: Datum, index: int) -> torch.Tensor:
             if c.tokens is None:
                 raise ValueError(f"datum {index}: a text chunk carries no tokens")
             tokens.extend(c.tokens)
-        return torch.tensor(tokens, dtype=torch.long)
+        return _token_ids(tokens, f"datum {index}: model_input")
     if mi.tokens is not None:
-        return torch.tensor(mi.tokens, dtype=torch.long)
+        return _token_ids(mi.tokens, f"datum {index}: model_input")
     if mi.input_ids is not None:
-        return torch.tensor(mi.input_ids, dtype=torch.long)
+        return _token_ids(mi.input_ids, f"datum {index}: model_input")
     raise ValueError(f"datum {index}: model_input carries no chunks, tokens or input_ids")
 
 

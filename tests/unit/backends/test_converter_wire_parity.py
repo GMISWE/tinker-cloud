@@ -100,12 +100,18 @@ def _miles(data, loss_fn):
     return TinkerDataConverter().forward_backward_to_rollout(data, is_rl=loss_fn != "cross_entropy")
 
 
+def _torchtitan(data, loss_fn):
+    from tinkercloud.training.backends.torchtitan.converter import convert_request
+    return convert_request(data, loss_fn, vocab_size=64)
+
+
 @pytest.mark.parametrize("convert,loss_fn,inputs", [
     (_verl, "cross_entropy", CE), (_verl, "cross_entropy", CE_NK), (_verl, "importance_sampling", RL),
     (_automodel, "cross_entropy", CE), (_automodel, "importance_sampling", RL),
     (_nemo_rl, "cross_entropy", CE), (_nemo_rl, "importance_sampling", RL),
     (_megatron_bridge, "cross_entropy", LABELS),
     (_miles, "cross_entropy", CE), (_miles, "importance_sampling", RL),
+    (_torchtitan, "cross_entropy", CE),
 ], ids=lambda value: value.__name__.lstrip("_") if callable(value) else None)
 def test_a_proto_datum_and_a_json_datum_convert_alike(convert, loss_fn, inputs, monkeypatch):
     """A converter that truth-tests, slices or concatenates a tensor's values reads a proto body's
