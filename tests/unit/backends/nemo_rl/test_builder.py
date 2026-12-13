@@ -4,6 +4,17 @@ import pytest
 # what routers/models.py passes: LoraConfig.dict()
 LORA16 = {"rank": 16, "alpha": None, "dropout": 0.0, "seed": None,
           "train_unembed": True, "train_mlp": True, "train_attn": True}
+# config.json as Llama-3.1-8B writes it, the fields the builder reads
+LLAMA = {"architectures": ["LlamaForCausalLM"], "model_type": "llama", "max_position_embeddings": 131072}
+# Qwen3.5-9B-Base: Gated DeltaNet layers beside full attention, in text_config
+QWEN3_5 = {"architectures": ["Qwen3_5ForConditionalGeneration"], "model_type": "qwen3_5", "text_config": {
+    "model_type": "qwen3_5_text", "max_position_embeddings": 262144,
+    "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+    "linear_num_key_heads": 16, "linear_key_head_dim": 128, "linear_num_value_heads": 32, "linear_value_head_dim": 128,
+}}
+ATTN = ["*.q_proj", "*.k_proj", "*.v_proj", "*.o_proj"]
+MLP = ["*.gate_proj", "*.up_proj", "*.down_proj"]
+DELTANET = ["*.in_proj_qkv", "*.in_proj_z", "*.out_proj"]
 
 
 class TestNemoRLArgumentBuilder:
@@ -13,9 +24,7 @@ class TestNemoRLArgumentBuilder:
     def model_config_on_disk(self, monkeypatch):
         # The builder sizes itself from the model's raw config.json (D17); no hub here.
         from tinkercloud.training.backends.nemo_rl import builder as mod
-        monkeypatch.setattr(mod, "read_raw_hf_config", lambda base_model: {
-            "architectures": ["LlamaForCausalLM"], "max_position_embeddings": 131072,
-        })
+        monkeypatch.setattr(mod, "read_raw_hf_config", lambda base_model: LLAMA)
 
     @pytest.fixture
     def builder(self):
@@ -142,6 +151,36 @@ class TestNemoRLArgumentBuilder:
                 base_model="meta-llama/Llama-3.1-8B", num_gpus=2, lora_config={**LORA16, **off},
             )
 
+    @pytest.mark.parametrize("raw, flags, targets", [
+        (LLAMA, {}, ATTN + MLP),
+        (LLAMA, {"train_mlp": False}, ATTN),
+        (LLAMA, {"train_attn": False}, MLP),
+        (QWEN3_5, {}, ATTN + DELTANET + MLP),
+        (QWEN3_5, {"train_mlp": False}, ATTN + DELTANET),
+        (QWEN3_5, {"train_attn": False}, MLP),
+    ], ids=["llama", "llama-attn", "llama-mlp", "qwen3_5", "qwen3_5-attn", "qwen3_5-mlp"])
+    def test_dtensor_lora_targets_follow_the_sdk_flags(self, builder, monkeypatch, raw, flags, targets):
+        """Catches the DTensor LoRA ignoring train_attn and train_mlp: attention-only still trained the MLP, with no
+        error. Catches Qwen3.5's Gated DeltaNet layers left out of train_attn, which Tinker adapts."""
+        from tinkercloud.training.backends.nemo_rl import builder as mod
+        monkeypatch.setattr(mod, "read_raw_hf_config", lambda base_model: raw)
+        config_dict, _ = builder.build_args(base_model="org/model", num_gpus=4, lora_config={**LORA16, **flags})
+        assert config_dict["policy"]["dtensor_cfg"]["lora_cfg"]["target_modules"] == targets
+
+    def test_dtensor_lora_refuses_no_target(self, builder):
+        off = {"train_attn": False, "train_mlp": False}
+        with pytest.raises(ValueError, match="trains neither attention nor MLP"):
+            builder.build_args(base_model="meta-llama/Llama-3.1-8B", num_gpus=4, lora_config={**LORA16, **off})
+
+    def test_dtensor_lora_refuses_a_model_with_no_known_targets(self, builder, monkeypatch):
+        """Catches LoRA names guessed for a model family whose modules nothing here maps."""
+        from tinkercloud.training.backends.nemo_rl import builder as mod
+        monkeypatch.setattr(mod, "read_raw_hf_config", lambda base_model: {
+            "architectures": ["MistralForCausalLM"], "model_type": "mistral", "max_position_embeddings": 32768,
+        })
+        with pytest.raises(ValueError, match="not a dense family"):
+            builder.build_args(base_model="org/model", num_gpus=4, lora_config=LORA16)
+
     def test_moe_model_gets_expert_parallel_and_the_providers_dispatcher(self, monkeypatch):
         from tinkercloud.training.backends.nemo_rl import builder as mod
         from tinkercloud.training.backends.nemo_rl.config import NemoRLConfig
@@ -267,7 +306,7 @@ class TestNemoRLArgumentBuilder:
         config_dict, _ = builder.build_args(
             base_model="meta-llama/Llama-3.1-8B",
             num_gpus=4,
-            lora_config={"rank": 32, "alpha": 64, "dropout": 0.1},
+            lora_config={**LORA16, "rank": 32, "alpha": 64, "dropout": 0.1},
         )
         lora_cfg = config_dict["policy"]["dtensor_cfg"]["lora_cfg"]
         assert lora_cfg["enabled"] is True
