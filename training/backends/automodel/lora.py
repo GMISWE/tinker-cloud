@@ -1,13 +1,11 @@
 """
 A request's LoraConfig -> the adapter the training group builds (R2.4, R2.6).
 
-Targets: train_attn -> q/k/v/o_proj, train_mlp -> gate/up/down_proj, the
-module names of the Llama/Qwen family; the worker refuses a model in which a
-target matches no module. A model with Gated DeltaNet layers (config
-`layer_types` "linear_attention", Qwen3.5) adds `in_proj_qkv`, `in_proj_z` and
-`out_proj` to train_attn, with one LoRA pair per q/k/v slice of `in_proj_qkv`
-(model_lora). train_unembed is accepted and not applied: no backend trains a
-LoRA on the unembedding, and its default (True) is what every client sends.
+Targets: the modules backends/common/lora.py names for the flags and the model; the
+worker refuses a model in which a target matches no module. On a model with Gated
+DeltaNet layers, `in_proj_qkv` carries one LoRA pair per q/k/v slice (model_lora).
+train_unembed is accepted and not applied here, and its default (True) is what every
+client sends.
 
 The signature (rank, alpha, targets) keys the shared training group; dropout
 and the seed are per tenant.
@@ -17,18 +15,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Dict, Optional, Tuple
 
 from ...models.requests import LoraConfig
-
-ATTN_MODULES = ("q_proj", "k_proj", "v_proj", "o_proj")
-MLP_MODULES = ("gate_proj", "up_proj", "down_proj")
-# Gated DeltaNet's projections that train_attn adapts; in_proj_b/in_proj_a are not
-DELTANET_MODULES = ("in_proj_qkv", "in_proj_z", "out_proj")
-# layer types whose attention is q/k/v/o_proj: a sliding layer changes the mask, not the modules
-# (nemo_automodel's GptOssAttention is one class for both, sliding_window set per layer type)
-_SOFTMAX_LAYER_TYPES = ("full_attention", "sliding_attention")
-# dense families whose config.json declares no layer_types: every layer is q/k/v/o_proj attention
-# (Llama 3.1, Qwen2.5 and Qwen3 checkpoints declare none). A hybrid family declares its layer
-# kinds under keys of its own, so a model outside this list without layer_types is refused.
-_DENSE_MODEL_TYPES = ("llama", "qwen2", "qwen3")
+from ..common.lora import ATTN_MODULES, MLP_MODULES, flag_modules, model_modules, text_config
 
 
 @dataclass(frozen=True)
@@ -67,35 +54,22 @@ def lora_spec(config: LoraConfig, optimizer: str) -> LoraSpec:
     """Raises ValueError for rank 0 (not a LoRA) or no target module."""
     if config.rank == 0:
         raise ValueError("lora_config.rank is 0: not a LoRA model")
-    targets = (ATTN_MODULES if config.train_attn else ()) + (MLP_MODULES if config.train_mlp else ())
-    if not targets:
-        raise ValueError("lora_config trains neither attention nor MLP: the adapter would have no parameters")
+    targets = flag_modules(config.train_attn, config.train_mlp)
     # LoraConfig documents alpha = rank when unset
     alpha = config.alpha if config.alpha is not None else config.rank
     return LoraSpec(rank=config.rank, alpha=alpha, target_modules=targets, dropout=config.dropout, optimizer=optimizer)
 
 
 def model_lora(spec: LoraSpec, raw: Dict[str, Any]) -> LoraSpec:
-    """`spec` with the modules train_attn means on this model (its raw config.json,
-    text_config for a composite model). Raises ValueError for a layer type whose
-    modules are not known here."""
-    text = raw["text_config"] if "text_config" in raw else raw
-    if "layer_types" in text:
-        types = set(text["layer_types"])
-    else:
-        model_type = text.get("model_type")   # a config may omit model_type: None is not a dense family
-        if model_type not in _DENSE_MODEL_TYPES:
-            raise ValueError(f"model type {model_type!r} declares no layer_types and is not a dense family "
-                             f"the automodel backend maps ({', '.join(_DENSE_MODEL_TYPES)})")
-        types = {"full_attention"}
-    unknown = types - set(_SOFTMAX_LAYER_TYPES) - {"linear_attention"}
-    if unknown:
-        raise ValueError(f"layer types {sorted(unknown)} have no LoRA target mapping in the automodel backend")
-    if "linear_attention" not in types or ATTN_MODULES[0] not in spec.target_modules:
+    """`spec` with the modules its flags mean on this model (its raw config.json), and
+    the q/k/v slices of a Gated DeltaNet `in_proj_qkv`. Raises ValueError for a layer
+    type whose modules are not known here."""
+    targets = model_modules(spec.target_modules, raw)
+    if "in_proj_qkv" not in targets:
         return spec
+    text = text_config(raw)
     key = text["linear_num_key_heads"] * text["linear_key_head_dim"]
     value = text["linear_num_value_heads"] * text["linear_value_head_dim"]
-    targets = ATTN_MODULES + DELTANET_MODULES + tuple(m for m in spec.target_modules if m not in ATTN_MODULES)
     return replace(spec, target_modules=targets, slices=(("in_proj_qkv", (key, key, value)),))
 
 
