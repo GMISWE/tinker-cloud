@@ -96,6 +96,17 @@ def test_sampling_without_stop_strings_does_not_detokenize(leaders):
     assert res["sequences"][0]["text"] == "kl"          # text still decoded, by TinkerCloud
 
 
+def test_an_empty_stop_list_turns_eos_off_and_none_keeps_it():
+    """Catches stop=[] read as no stop at all: the SDK's empty list means generate to max_tokens, and vLLM still
+    stops at EOS unless the request sets ignore_eos. Catches it set for None too, which would turn EOS off for
+    every default sample."""
+    params = {"temperature": 1.0, "top_p": 1.0, "max_tokens": 8}
+    empty, default = (VllmGenerateClient.build_request([1], {**params, "stop": stop}, 1, False, "m@1")["sampling_params"]
+                      for stop in ([], None))
+    assert empty["ignore_eos"] is True
+    assert "ignore_eos" not in default
+
+
 def test_stop_reason_follows_finish_reason(leaders):
     res = run(HttpClientPool(transport=vllm_transport([], finish="stop")), handle())
     assert res["sequences"][0]["stop_reason"] == "stop"
