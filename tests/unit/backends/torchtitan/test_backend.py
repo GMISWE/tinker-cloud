@@ -65,7 +65,7 @@ class Ranks:
         return params.learning_rate
 
     async def save(self, path):
-        path.mkdir()
+        self._maybe_fault()
         self.saves.append(path)
 
     async def load(self, path, optimizer):
@@ -79,6 +79,7 @@ class Ranks:
 def backend(monkeypatch):
     Ranks.made = []
     monkeypatch.setattr(mod, "RankGroup", Ranks)
+    monkeypatch.setattr(mod, "sweep_named", lambda prefix: 0)
     monkeypatch.setattr(mod, "read_raw_hf_config", lambda base_model: {"model_type": "qwen3", "max_position_embeddings": 12, "vocab_size": 100})
     return TorchtitanBackend(overrides=CONFIG)
 
@@ -197,6 +198,7 @@ def test_create_stops_every_started_rank_when_one_fails_setup(monkeypatch, tmp_p
         remote=lambda **resources: lambda cls: ActorClass(), kill=lambda actor, no_restart: killed.append(actor.rank)))
     monkeypatch.setattr(group_mod, "placed_bundles", placed)
     monkeypatch.setattr(group_mod, "remove_placement_group", removed.append)
+    monkeypatch.setattr(mod, "sweep_named", lambda prefix: 0)
     monkeypatch.setattr(group_mod, "PlacementGroupSchedulingStrategy", lambda pg, placement_group_bundle_index: None)
     monkeypatch.setattr(group_mod.tempfile, "mkdtemp", lambda prefix: str(Path(tmp_path, "engines").mkdir() or tmp_path / "engines"))
     monkeypatch.setattr("huggingface_hub.snapshot_download", lambda base_model: "/snapshot")
@@ -381,6 +383,62 @@ def test_a_failed_stop_still_frees_the_bundles_and_keeps_what_is_left(monkeypatc
     with pytest.raises(RuntimeError, match="connection dropped"):
         run(group.stop())
     assert group.ranks == ["r0"] and removed == ["pg"] and group.pg is None and not (tmp_path / "engines").exists()
+
+
+def test_a_delete_cancelled_while_a_pass_runs_still_stops_the_ranks(backend):
+    """Catches a cancelled delete that leaves the model's GPUs held."""
+    async def body():
+        handle, ranks = await model(backend)
+        ranks.hold = asyncio.Event()
+        running = asyncio.ensure_future(backend.forward(handle, [ce_datum([9])], "cross_entropy"))
+        await until(lambda: handle.scheduler.queued() == 0 and not running.done())
+        deleting = asyncio.ensure_future(backend.delete_model(handle))
+        await asyncio.sleep(0)
+        deleting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await deleting
+        await until(lambda: ranks.stopped)
+        assert ranks.stopped
+        ranks.hold.set()
+        await asyncio.gather(running, return_exceptions=True)
+    run(body())
+
+
+def test_a_second_save_that_fails_leaves_no_file_that_says_it_completed(backend, tmp_path):
+    """Catches a load that accepts a directory a failed save half rewrote, by the first save's marker."""
+    async def body():
+        handle, ranks = await model(backend)
+        await backend.save_checkpoint(handle, tmp_path, step=1)
+        assert (tmp_path / "torchtitan" / "base_model.json").exists()
+        ranks.fault = RuntimeError("the disk filled")
+        with pytest.raises(ModelFailed):
+            await backend.save_checkpoint(handle, tmp_path, step=2)
+        assert not (tmp_path / "torchtitan" / "base_model.json").exists()
+    run(body())
+
+
+def test_a_save_to_a_root_that_cannot_be_written_is_refused_and_the_model_lives(backend, tmp_path):
+    """Catches a save path the request got wrong costing the model its weights."""
+    async def body():
+        handle, ranks = await model(backend)
+        (tmp_path / "file").write_text("")
+        with pytest.raises(BackendError, match="could not write torchtitan/") as refused:
+            await backend.save_checkpoint(handle, tmp_path / "file", step=1)
+        assert not isinstance(refused.value, ModelFailed) and handle.failure is None and ranks.saves == []
+        await backend.save_checkpoint(handle, tmp_path, step=1)
+    run(body())
+
+
+def test_the_first_create_sweeps_what_an_earlier_server_left(backend, monkeypatch):
+    """Catches a restarted server whose creates wait on GPUs its predecessor's groups still hold."""
+    swept = []
+    monkeypatch.setattr(mod, "sweep_named", lambda prefix: swept.append(prefix) or 0)
+
+    async def body():
+        await backend.create_model("a", "req", MODEL, 2, optimizer="adamw")
+        await backend.create_model("b", "req", MODEL, 2, optimizer="adamw")
+    run(body())
+    assert swept == [group_mod.NAME_PREFIX]
 
 
 def test_no_sampler_kind_is_served():

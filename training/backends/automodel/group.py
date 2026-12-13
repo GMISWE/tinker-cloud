@@ -19,11 +19,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import ray
-from ray.util.placement_group import placement_group_table, remove_placement_group
+from ray.util.placement_group import remove_placement_group
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from ...models.requests import OptimParams
-from ..common.rank_group import RANK_GRACE_S, all_ranks, placed_bundles
+from ..common.rank_group import RANK_GRACE_S, all_ranks, placed_bundles, sweep_named
 # the names this module's importers read here
 from ..common.rank_group import PG_READY_TIMEOUT_S as PG_READY_TIMEOUT_S
 from ..common.rank_group import RanksStranded as RanksStranded
@@ -116,13 +116,4 @@ class TrainingGroup:
 def sweep_leftovers() -> int:
     """Kill `am-` actors and remove `am-` placement groups left in this
     namespace by an earlier server (R5). Returns how many were found."""
-    found = 0
-    for name in ray.util.list_named_actors():
-        if name.startswith(NAME_PREFIX):
-            ray.kill(ray.get_actor(name), no_restart=True)
-            found += 1
-    for info in placement_group_table().values():
-        if info["name"].startswith(NAME_PREFIX) and info["state"] != "REMOVED":
-            remove_placement_group(ray.util.get_placement_group(info["name"]))
-            found += 1
-    return found
+    return sweep_named(NAME_PREFIX)
