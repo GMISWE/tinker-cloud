@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import time
 
+import pytest
 import requests
 from tinker import types
 
@@ -95,9 +96,5 @@ def test_unknown_model_and_wrong_kind(service_client, server):
     tc = service_client.create_lora_training_client(base_model="fake/tiny", rank=2)
     p = tc.save_state("w1").result().path
     rest = service_client.create_rest_client()
-    try:
+    with pytest.raises(ValueError, match="external weights"):   # the SDK refuses a weights path before any request
         rest.get_external_weights_urls(p).result()
-    except ValueError as e:
-        assert "external weights" in str(e)   # the SDK refuses a weights path before any request  # noqa: PT017  (#193)
-    else:
-        raise AssertionError("SDK accepted a weights path for external_weights_urls")
