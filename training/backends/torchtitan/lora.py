@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional, Tuple
 
-from ..automodel.lora import ATTN_MODULES, MLP_MODULES
+from ..common.lora import ATTN_MODULES, MLP_MODULES
 from ...checkpoints.interchange import ADAPTER_CONFIG_FILE, hf_adapter_dir
 from ...models.requests import LoraConfig
 
