@@ -18,6 +18,10 @@ def test_all_params_reach_backend(service_client, server):
     params = types.SamplingParams(max_tokens=5, stop=[9, 10])
     sc.sample(prompt=types.ModelInput.from_ints([1, 2]), num_samples=1, sampling_params=params).result()
     assert _last_sample(server, tc.model_id)["sampling_params"]["stop_token_ids"] == [9, 10]
+    # an empty stop list travels as [], not None: the SDK's [] turns EOS off and None keeps it
+    params = types.SamplingParams(max_tokens=5, stop=[])
+    sc.sample(prompt=types.ModelInput.from_ints([1, 2]), num_samples=1, sampling_params=params).result()
+    assert _last_sample(server, tc.model_id)["sampling_params"]["stop"] == []
 
 
 def test_seed_reproduces_and_samples_differ(service_client, server):
