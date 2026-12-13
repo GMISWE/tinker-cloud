@@ -9,6 +9,8 @@ import torch
 from tinkercloud.training.backends.verl.converter import VerlDataConverter
 from tinkercloud.training.models.requests import Datum
 
+from tests.datums import rl_datum
+
 from .datums import nk_datum
 
 
@@ -60,6 +62,15 @@ def test_weights_shaped_unlike_target_tokens_are_refused():
 def test_a_first_dimension_that_is_not_the_target_count_is_refused(targets, weights):
     with pytest.raises(ValueError, match="target_tokens has 2 rows for 3 target positions"):
         convert([nk_datum([5, 6, 7], targets, weights)])
+
+
+@pytest.mark.parametrize("field", ["advantages", "logprobs"])
+def test_rl_inputs_longer_than_the_target_count_are_refused(field):
+    """The converter cut them to the first 3 and trained on those."""
+    datum = rl_datum([5, 6, 7], [6, 7, 9], [-1.0] * 3, [1.0] * 3)
+    datum.loss_fn_inputs[field].values = [0.5] * 4
+    with pytest.raises(ValueError, match=f"datum 0: {field} has 4 entries for 3 target positions"):
+        convert([datum], "importance_sampling")
 
 
 def test_datums_of_different_k_in_one_call_are_refused():

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from tinkercloud.training.models.requests import ModelInput
-from tests.datums import ce_datum, make_synthetic_batch, make_synthetic_datum
+from tests.datums import ce_datum, make_synthetic_batch, make_synthetic_datum, rl_datum
 
 HAS_NEMO_RL = importlib.util.find_spec("nemo_rl") is not None
 
@@ -30,6 +30,15 @@ def test_sft_rejects_mismatched_lengths(sft_converter, field, count):
     datum.loss_fn_inputs[field].values = [1] * count
     with pytest.raises(ValueError, match=f"datum 1: {field} has {count} entries for 3 tokens"):
         sft_converter.forward_backward_to_backend([ce_datum([1]), datum], "cross_entropy", {})
+
+
+@pytest.mark.parametrize("field", ["advantages", "logprobs", "ref_logprobs"])
+def test_rl_rejects_more_entries_than_tokens(sft_converter, field):
+    """The right-alignment kept the last 4 and dropped the rest, and the pass trained on them."""
+    datum = rl_datum([10, 20, 30], [20, 30, 40], [-1.0] * 3, [1.0] * 3, ref_logprobs=[-1.0] * 3)
+    datum.loss_fn_inputs[field].values = [0.5] * 5
+    with pytest.raises(ValueError, match=f"datum 0: {field} has 5 entries for 4 tokens"):
+        sft_converter.forward_backward_to_backend([datum], "importance_sampling", {})
 
 
 @pytest.mark.parametrize("model_input", [
