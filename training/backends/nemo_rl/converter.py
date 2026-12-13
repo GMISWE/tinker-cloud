@@ -137,6 +137,9 @@ class NemoRLDataConverter(DataConverter):
             ):
                 values = _extract_field(datum, field_name)
                 if values is not None:
+                    if len(values) > seq_len:
+                        name = _FIELD_NAME_MAP.get(field_name, field_name)
+                        raise ValueError(f"datum {i}: {name} has {len(values)} entries for {seq_len} tokens")
                     _place_right_aligned(dest[i], values, seq_len)
 
         from nemo_rl.distributed.batched_data_dict import BatchedDataDict

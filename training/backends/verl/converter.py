@@ -33,6 +33,18 @@ def _tensor_data(tensor, dtype) -> Optional[torch.Tensor]:
     return torch.tensor(tensor.values, dtype=dtype).flatten()
 
 
+def _per_position(tensor, name: str, index: int, positions: int) -> Optional[torch.Tensor]:
+    """A per-position RL input as a float tensor; None stays None.
+
+    Raises:
+        ValueError: it has more entries than the datum has target positions.
+    """
+    values = _tensor_data(tensor, torch.float32)
+    if values is not None and len(values) > positions:
+        raise ValueError(f"datum {index}: {name} has {len(values)} entries for {positions} target positions")
+    return values
+
+
 def _shaped(tensor, dtype, name: str, index: int) -> torch.Tensor:
     """A TensorData in its wire shape, rank 1 or 2 (no shape on the wire: rank 1).
 
@@ -161,12 +173,12 @@ class VerlDataConverter(DataConverter):
                 weights[i, : n - 1] = w
             if t is not None:
                 target_tokens[i, : n - 1] = t
-            adv = _tensor_data(_loss_input(data[i], "advantages"), torch.float32)
+            adv = _per_position(_loss_input(data[i], "advantages"), "advantages", i, n - 1)
             if adv is not None:
-                advantages[i, : min(len(adv), n - 1)] = adv[: n - 1]
-            lp = _tensor_data(_loss_input(data[i], "logprobs", "log_probs"), torch.float32)
+                advantages[i, : len(adv)] = adv
+            lp = _per_position(_loss_input(data[i], "logprobs", "log_probs"), "logprobs", i, n - 1)
             if lp is not None:
-                old_log_probs[i, : min(len(lp), n - 1)] = lp[: n - 1]
+                old_log_probs[i, : len(lp)] = lp
 
         out = {
             "input_ids": input_ids,
