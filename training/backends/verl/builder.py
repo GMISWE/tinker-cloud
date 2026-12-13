@@ -8,6 +8,8 @@ import os
 from typing import Any, Dict, Optional
 
 from ..base import ArgumentBuilder
+from ..common.lora import lora_modules
+from ...utils.model_config import read_raw_hf_config
 
 # Sequences per GPU in one micro-batch of a training pass and of a forward-only pass. The engine holds the
 # full logits of a micro-batch, so its memory grows with the tokens in it; at 1 a pass of 13K-token
@@ -46,7 +48,11 @@ class VerlArgumentBuilder(ArgumentBuilder):
         lora_alpha = float(lora_config.get("alpha") or lora_config.get("lora_alpha") or 32)
         if lora_alpha.is_integer():
             lora_alpha = int(lora_alpha)
-        target_modules = lora_config.get("target_modules") or "all-linear"
+        # the modules train_attn and train_mlp name on this model (common/lora.py); with no LoRA, verl's own
+        # default (verl/workers/config/model.py), which nothing reads
+        target_modules = (list(lora_modules(lora_config["train_attn"], lora_config["train_mlp"],
+                                            read_raw_hf_config(hf_path)))
+                          if lora_rank else "all-linear")
 
         cfg: Dict[str, Any] = {
             "hf_path": hf_path,
