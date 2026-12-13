@@ -951,8 +951,11 @@ def _to_vllm_sampling_params(sampling_params: Optional[Dict[str, Any]]) -> Dict[
     max_tokens = sp.get("max_tokens") or sp.get("max_new_tokens")
     if max_tokens:
         out["max_tokens"] = int(max_tokens)
-    if sp.get("stop"):
-        out["stop"] = sp["stop"]
+    stop = sp.get("stop")
+    if stop:
+        out["stop"] = stop
+    elif stop == []:
+        out["ignore_eos"] = True
     if sp.get("stop_token_ids"):
         out["stop_token_ids"] = [int(t) for t in sp["stop_token_ids"]]
     if sp.get("seed") is not None:

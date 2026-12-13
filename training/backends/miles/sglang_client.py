@@ -72,11 +72,15 @@ class SGLangClient:
             "top_p": sampling_params["top_p"],
             "max_new_tokens": sampling_params["max_tokens"],
         }
-        # Every documented Tinker sampling parameter is forwarded, none dropped.
+        # Every documented Tinker sampling parameter is forwarded, none dropped
+        # (including stop=[] -> ignore_eos=True to disable EOS stopping).
         if sampling_params.get("top_k") is not None and int(sampling_params["top_k"]) > 0:
             sgl_params["top_k"] = int(sampling_params["top_k"])
-        if sampling_params.get("stop"):
-            sgl_params["stop"] = list(sampling_params["stop"])
+        stop = sampling_params.get("stop")
+        if stop:
+            sgl_params["stop"] = list(stop)
+        elif stop == []:
+            sgl_params["ignore_eos"] = True
         if sampling_params.get("stop_token_ids"):
             sgl_params["stop_token_ids"] = [int(t) for t in sampling_params["stop_token_ids"]]
         if sampling_params.get("seed") is not None:

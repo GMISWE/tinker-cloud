@@ -86,6 +86,8 @@ class VllmGenerateClient:
         if stop_strings:
             sp["stop"] = stop_strings
             sp["include_stop_str_in_output"] = True
+        elif stop == [] and not score_prompt:
+            sp["ignore_eos"] = True
         if sampling_params.get("top_k") is not None and int(sampling_params["top_k"]) > 0:
             sp["top_k"] = int(sampling_params["top_k"])
         if sampling_params.get("seed") is not None:
