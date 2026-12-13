@@ -77,6 +77,8 @@ class SGLangClient:
             sgl_params["top_k"] = int(sampling_params["top_k"])
         if sampling_params.get("stop"):
             sgl_params["stop"] = list(sampling_params["stop"])
+        if sampling_params.get("stop") == []:   # the SDK's empty stop list turns EOS off; None keeps it
+            sgl_params["ignore_eos"] = True
         if sampling_params.get("stop_token_ids"):
             sgl_params["stop_token_ids"] = [int(t) for t in sampling_params["stop_token_ids"]]
         if sampling_params.get("seed") is not None:

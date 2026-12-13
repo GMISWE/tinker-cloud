@@ -23,6 +23,14 @@ def _sglang_transport(hits):
     return httpx.MockTransport(handler)
 
 
+def _recording_transport(sent):
+    """A router's /generate that keeps each request's JSON body and answers one token, ended by length."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.read()))
+        return httpx.Response(200, json={"meta_info": {"output_token_logprobs": [[-1.0, 3]], "finish_reason": {"type": "length"}}})
+    return httpx.MockTransport(handler)
+
+
 def test_pool_returns_one_client_per_url():
     pool = HttpClientPool(transport=httpx.MockTransport(lambda r: httpx.Response(500)))
     a1 = pool.for_url("http://a:1")
@@ -65,19 +73,30 @@ def test_generate_reuses_the_pooled_connection():
 
 
 def test_client_forwards_every_sampling_param():
-    seen = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen.update(json.loads(request.read()))
-        return httpx.Response(200, json={"meta_info": {"output_token_logprobs": [[-1.0, 3]], "finish_reason": {"type": "length"}}})
-
-    pool = HttpClientPool(transport=httpx.MockTransport(handler))
+    sent = []
+    pool = HttpClientPool(transport=_recording_transport(sent))
     c = SGLangClient("http://r:1", pool.for_url("http://r:1"))
     params = {"temperature": 0.7, "top_p": 0.9, "max_tokens": 5, "top_k": 40,
               "stop": ["\n"], "stop_token_ids": [2], "seed": 11}
     out = asyncio.run(c.generate([5], params, lora_path="slot_3"))
+    (seen,) = sent
     assert seen["sampling_params"] == {"temperature": 0.7, "top_p": 0.9, "max_new_tokens": 5,
                                        "top_k": 40, "stop": ["\n"], "stop_token_ids": [2], "sampling_seed": 11}
     assert seen["lora_path"] == "slot_3" and seen["return_logprob"] is True
     assert out["stop_reason"] == "length"
     asyncio.run(pool.aclose())
+
+
+def test_an_empty_stop_list_turns_eos_off_and_none_keeps_it():
+    """Catches stop=[] read as no stop at all: the SDK's empty list means generate to max_tokens, and SGLang still
+    stops at EOS unless the request sets ignore_eos. Catches it set for None too, which would turn EOS off for
+    every default sample."""
+    sent = []
+    pool = HttpClientPool(transport=_recording_transport(sent))
+    c = SGLangClient("http://r:1", pool.for_url("http://r:1"))
+    for stop in ([], None):
+        asyncio.run(c.generate([5], {"temperature": 1.0, "top_p": 1.0, "max_tokens": 5, "stop": stop}))
+    asyncio.run(pool.aclose())
+    empty, default = (body["sampling_params"] for body in sent)
+    assert empty["ignore_eos"] is True
+    assert "ignore_eos" not in default
