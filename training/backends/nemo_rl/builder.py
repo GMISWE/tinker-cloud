@@ -8,6 +8,7 @@ import logging
 from typing import Any, Dict, Optional
 
 from ..base import ArgumentBuilder
+from ..common.lora import lora_modules
 from .config import NemoRLConfig
 from ...utils.model_config import derive_max_seq_len, detect_num_gpus, is_vlm_config, read_raw_hf_config
 from .loss_config import NO_GRAD_CLIP, TINKER_PG_LOSS_DEFAULTS
@@ -264,15 +265,11 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
         if lora_config and lora_config.get("seed") is not None:
             policy_config["seed"] = int(lora_config["seed"])
 
-        if lora_config and lora_config.get("rank", 0) > 0:
-            # All-linear coverage (attention + MLP) to match hosted Tinker
-            # semantics — per the Tinker LoRA primer, attention-only LoRA
-            # under-performs even at matched parameter count (BUG-015 residual
-            # gap). Client may override via lora_config["target_modules"].
-            target_modules = lora_config.get("target_modules") or [
-                "*.q_proj", "*.k_proj", "*.v_proj", "*.o_proj",
-                "*.gate_proj", "*.up_proj", "*.down_proj",
-            ]
+        # The Megatron path names its own targets (_megatron_lora_targets) and replaces dtensor_cfg below.
+        if lora_config and lora_config.get("rank", 0) > 0 and not self.cfg.megatron:
+            # the modules train_attn and train_mlp name on this model (common/lora.py), as "*.name" patterns
+            target_modules = [f"*.{m}" for m in lora_modules(lora_config["train_attn"], lora_config["train_mlp"],
+                                                              raw_config)]
             policy_config["dtensor_cfg"]["lora_cfg"] = {
                 "enabled": True,
                 "dim": lora_config.get("rank", 8),
