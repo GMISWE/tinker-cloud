@@ -1,13 +1,16 @@
 """G-SC: sampling contract on a live server (specs/016 task 2.8; API-CONTRACT S4-S7).
 
 Runs the same assertions as tests/conformance/test_sampling_contract.py against a
-real backend with a real tokenizer, on a fresh model that is deleted at the end.
+real backend with a real tokenizer, on a fresh model that is deleted at the end, and
+one the fake backend cannot hold, since it has no EOS: stop=[] runs a chat reply
+past EOS. That check needs a tokenizer with a chat template.
 
   TINKER_BASE_URL=http://127.0.0.1:8001 python scripts/gates/g_sampling_contract.py \
       --base-model Qwen/Qwen2.5-0.5B-Instruct --out /data/gsc_nemorl.json
 
 Checks: token stop -> last token is the stop id; string stop -> string in decoded
-output; max_tokens 8192 accepted (the old 4096 cap is gone); missing max_tokens
+output; stop=[] -> a reply that ends at EOS by default runs to max_tokens with
+stop_reason "length"; max_tokens 8192 accepted (the old 4096 cap is gone); missing max_tokens
 -> 422; prompt + max_tokens past the context -> 400 with the typed message;
 len(tokens) == len(logprobs) everywhere; the stop string is completed by the last token
 (S4); compute_logprobs is complete, also for a prompt sharing a prefix with an earlier one (S9).
@@ -54,8 +57,8 @@ def main():
     try:
         sc = tc.save_weights_and_get_sampling_client()
 
-        def sample(**kw):
-            return sc.sample(prompt=prompt, num_samples=1, sampling_params=types.SamplingParams(**kw)).result()
+        def sample(on=prompt, **kw):
+            return sc.sample(prompt=on, num_samples=1, sampling_params=types.SamplingParams(**kw)).result()
 
         # (i) token stop is the last token
         free = sample(max_tokens=16, seed=42, temperature=0.0)  # greedy: reproducible on every engine
@@ -89,6 +92,23 @@ def main():
                   f"in decode(tokens[:-1])={ss in before} in decode(tokens)={ss in dec}")
         else:
             check("string stop", False, f"no usable substring in {text!r}")
+
+        # (ii-a) stop=[] turns EOS off: the SDK's empty list runs a sample to max_tokens. A short chat reply ends at
+        # EOS by default, so the default sample shows the check can tell the two apart.
+        if tok.chat_template is None:
+            check("stop=[]: runs to max_tokens past EOS", False, "the tokenizer has no chat template to end a reply at EOS")
+        else:
+            chat = types.ModelInput.from_ints(list(tok.apply_chat_template(
+                [{"role": "user", "content": "Say hi."}], add_generation_prompt=True, tokenize=True, return_dict=True)["input_ids"]))
+            ended = sample(on=chat, max_tokens=64, seed=5, temperature=0.0).sequences[0]
+            if ended.stop_reason == "stop" and len(ended.tokens) < 64:
+                run_on = sample(on=chat, max_tokens=64, seed=5, temperature=0.0, stop=[]).sequences[0]
+                check("stop=[]: runs to max_tokens past EOS", len(run_on.tokens) == 64 and run_on.stop_reason == "length",
+                      f"len={len(run_on.tokens)} stop={run_on.stop_reason}; by default {len(ended.tokens)} tokens, stop={ended.stop_reason}")
+                check("len(tokens)==len(logprobs) stop=[]", len(run_on.tokens) == len(run_on.logprobs))
+            else:
+                check("stop=[]: runs to max_tokens past EOS", False,
+                      f"the default reply did not end at EOS ({len(ended.tokens)} tokens, stop={ended.stop_reason}), so the check cannot tell")
 
         # (ii-b) S9: compute_logprobs is complete for a prompt that shares its prefix with
         # an earlier compute_logprobs (prefix cache must not swallow the scored positions)
