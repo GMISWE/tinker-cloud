@@ -374,7 +374,7 @@ def test_policy_config_carries_every_key_the_installed_nemo_rl_reads(megatron, m
     from tinkercloud.training.backends.nemo_rl import builder as mod
     from tinkercloud.training.backends.nemo_rl.config import NemoRLConfig
     monkeypatch.setattr(mod, "read_raw_hf_config", lambda base_model: {
-        "architectures": ["Qwen2ForCausalLM"], "max_position_embeddings": 32768,
+        "architectures": ["Qwen2ForCausalLM"], "model_type": "qwen2", "max_position_embeddings": 32768,
     })
     cfg = NemoRLConfig.from_env({"megatron": megatron}, environ={})
     config_dict, _ = mod.NemoRLArgumentBuilder(config=cfg).build_args(
