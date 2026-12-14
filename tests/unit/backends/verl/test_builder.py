@@ -17,6 +17,10 @@ QWEN3_5 = {"architectures": ["Qwen3_5ForConditionalGeneration"], "model_type": "
     "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
     "linear_num_key_heads": 16, "linear_key_head_dim": 128, "linear_num_value_heads": 32, "linear_value_head_dim": 128,
 }}
+# Qwen3-VL-8B-Instruct: a dense text tower in text_config that declares no layer_types, beside a vision tower
+QWEN3_VL = {"architectures": ["Qwen3VLForConditionalGeneration"], "model_type": "qwen3_vl",
+            "text_config": {"model_type": "qwen3_vl_text", "max_position_embeddings": 262144},
+            "vision_config": {"model_type": "qwen3_vl"}}
 ATTN = ["q_proj", "k_proj", "v_proj", "o_proj"]
 MLP = ["gate_proj", "up_proj", "down_proj"]
 DELTANET = ["in_proj_qkv", "in_proj_z", "out_proj"]
@@ -35,10 +39,12 @@ def _build(tmp_path, raw, lora_config):
     (QWEN3_5, {}, ATTN + DELTANET + MLP),
     (QWEN3_5, {"train_mlp": False}, ATTN + DELTANET),
     (QWEN3_5, {"train_attn": False}, MLP),
-], ids=["llama", "llama-attn", "llama-mlp", "qwen3_5", "qwen3_5-attn", "qwen3_5-mlp"])
+    (QWEN3_VL, {}, ATTN + MLP),
+], ids=["llama", "llama-attn", "llama-mlp", "qwen3_5", "qwen3_5-attn", "qwen3_5-mlp", "qwen3_vl"])
 def test_lora_targets_follow_the_sdk_flags(tmp_path, raw, flags, targets):
     """Catches verl's LoRA ignoring train_attn and train_mlp: "all-linear" trained the MLP for an attention-only
-    create, with no error. Catches Qwen3.5 adapting what Tinker does not (all-linear takes in_proj_b and in_proj_a)."""
+    create, with no error. Catches Qwen3.5 adapting what Tinker does not (all-linear takes in_proj_b and in_proj_a).
+    Catches Qwen3-VL refused: its text tower is dense and declares no layer_types."""
     assert _build(tmp_path, raw, {**LORA16, **flags})["model"]["target_modules"] == targets
 
 

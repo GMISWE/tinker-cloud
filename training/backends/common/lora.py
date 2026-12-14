@@ -17,9 +17,11 @@ DELTANET_MODULES = ("in_proj_qkv", "in_proj_z", "out_proj")
 # (nemo_automodel's GptOssAttention is one class for both, sliding_window set per layer type)
 _SOFTMAX_LAYER_TYPES = ("full_attention", "sliding_attention")
 # dense families whose config.json declares no layer_types: every layer is q/k/v/o_proj attention
-# (Llama 3.1, Qwen2.5 and Qwen3 checkpoints declare none). A hybrid family declares its layer
-# kinds under keys of its own, so a model outside this list without layer_types is refused.
-_DENSE_MODEL_TYPES = ("llama", "qwen2", "qwen3")
+# (Llama 3.1, Qwen2.5, Qwen3 and Qwen3-VL's text tower declare none). A hybrid family declares its
+# layer kinds under keys of its own, so a model outside this list without layer_types is refused.
+# Qwen3-VL's vision tower names its linears qkv, proj, linear_fc1 and linear_fc2, so these names
+# match its text tower only.
+_DENSE_MODEL_TYPES = ("llama", "qwen2", "qwen3", "qwen3_vl_text")
 
 
 def text_config(raw: Dict[str, Any]) -> Dict[str, Any]:
