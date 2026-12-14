@@ -42,6 +42,7 @@ from ..common import gpu_memory
 from ..common.errors import NonFiniteGradNorm
 from ..common.importance_ratio import CLAMPED_POSITIONS
 from ..common.scheduler import GroupScheduler, PassKey, one_at_a_time, pass_key
+from ..common.sampling.eos import ignores_eos
 from ..base import BackendError, BackendHandle, SampleRequestError, TrainingBackend, UnsupportedFeatureError
 from ...utils.model_config import read_raw_hf_config
 from ..objectives import classification_spec
@@ -953,7 +954,7 @@ def _to_vllm_sampling_params(sampling_params: Optional[Dict[str, Any]]) -> Dict[
         out["max_tokens"] = int(max_tokens)
     if sp.get("stop"):
         out["stop"] = sp["stop"]
-    if sp.get("stop") == []:   # the SDK's empty stop list turns EOS off; None keeps it
+    if ignores_eos(sp):
         out["ignore_eos"] = True
     if sp.get("stop_token_ids"):
         out["stop_token_ids"] = [int(t) for t in sp["stop_token_ids"]]

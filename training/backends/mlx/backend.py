@@ -28,6 +28,7 @@ from ...models.requests import AdamParams, Datum, OPTIMIZER_FAMILIES, OptimParam
 from ...utils.model_config import model_context_length, read_raw_hf_config
 from ..base import BackendError, BackendHandle, SampleRequestError, TrainingBackend
 from ..common.errors import NonFiniteGradNorm
+from ..common.sampling.eos import ignores_eos
 from ..common.importance_ratio import CLAMPED_POSITIONS, RATIO_LOG_CLAMP
 from ..objectives import classification_spec
 from .lora import LoraSpec, adapt, lora_spec, tied_embedding_owner
@@ -274,7 +275,7 @@ class MlxBackend(TrainingBackend[MlxHandle]):
         if "" in stop_strings:
             raise SampleRequestError("an empty stop string matches every text", backend="mlx")
         stop_ids = set(params.get("stop_token_ids") or [])
-        if params.get("stop") != []:   # only the SDK's empty list turns EOS off
+        if not ignores_eos(params):
             stop_ids |= set(held.tokenizer.eos_token_ids)
         return await self._job(held, "sample", _sample, held, prompt_tokens, num_samples, params, max_tokens,
                                stop_ids, stop_strings, prompt_logprobs)
