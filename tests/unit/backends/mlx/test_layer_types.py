@@ -73,6 +73,18 @@ def test_a_tied_embedding_is_exported_under_pefts_embedding_names_and_round_trip
     assert float(mx.sum(mx.abs(fresh.model.model.embed_tokens.lora_b))) > 0
 
 
+def test_a_tied_embedding_of_another_rank_is_refused(tmp_path):
+    # the defect: an embedding's factors are stored (rank, vocabulary) and (hidden, rank), the transpose of a
+    # linear's; a shape check that skips the embedding, or compares it unflipped, loads rank 4 into rank 8
+    backend, _, _ = _train_and_save(_Tied(), tmp_path)
+    fresh = backend.open_model("n", _Tied(), _Tok(), lora_spec({"rank": 8, "alpha": 8}), "tiny", 32)
+    with pytest.raises(BackendError) as refused:
+        asyncio.run(backend.load_checkpoint(fresh, tmp_path))
+    assert str(refused.value) == (
+        "[mlx] load_checkpoint: base_model.model.model.embed_tokens.lora_embedding_A has shape [4, 16] in the "
+        "adapter and [8, 16] in this model")
+
+
 def test_a_quantized_linear_is_adapted_trained_and_exported(tmp_path):
     # the defect: a quantized layer skipped or exported with the wrong orientation; only nn.Linear was built
     model = _Tiny(dim=32)   # mlx quantizes in groups of 32 at the least
