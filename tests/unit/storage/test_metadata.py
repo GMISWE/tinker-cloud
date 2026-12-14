@@ -114,3 +114,30 @@ def test_after_the_boot_sweep_a_model_that_was_listed_only_for_a_leftover_is_gon
     assert storage.list_checkpoints("m") == [] and d.exists()   # the directory exists only for the leftover
     storage.sweep_temp_files()
     assert not d.exists()
+
+
+def test_list_skips_corrupted_json_and_non_dict_runs(storage):
+    storage.save_training_run("good", {"base_model": "b"})
+    (storage.training_runs_dir / "bad.json").write_text("{")
+    (storage.training_runs_dir / "list.json").write_text("[]")
+    runs = storage.list_training_runs(base_model="b", limit=10)
+    assert [r["base_model"] for r in runs] == ["b"]
+
+    storage.save_checkpoint("m", "good", {"v": 1})
+    (storage.checkpoints_dir / "m" / "bad.json").write_text("{")
+    ckpts = storage.list_checkpoints("m")
+    assert [c["checkpoint_name"] for c in ckpts] == ["good"]
+
+
+def test_list_does_not_swallow_unexpected_errors(storage, monkeypatch):
+    storage.save_training_run("m", {"base_model": "b"})
+    storage.save_checkpoint("m", "c", {"v": 1})
+
+    def boom(_fp):
+        raise RuntimeError("unexpected bug")
+
+    monkeypatch.setattr("tinkercloud.training.storage.metadata.json.load", boom)
+    with pytest.raises(RuntimeError, match="unexpected bug"):
+        storage.list_training_runs(limit=10)
+    with pytest.raises(RuntimeError, match="unexpected bug"):
+        storage.list_checkpoints("m")
