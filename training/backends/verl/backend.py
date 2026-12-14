@@ -235,7 +235,8 @@ class VerlBackend(TrainingBackend[VerlHandle]):
                 backend="verl", operation="create_model",
             )
         try:
-            cfg = self.builder.build_args(
+            cfg = await asyncio.to_thread(
+                self.builder.build_args,
                 base_model=base_model, num_gpus=num_gpus, lora_config=lora_config,
                 parallelism=parallelism, rl_config=rl_config,
                 rollout_config=rollout_config, max_seq_len=self.config.max_seq_len,
