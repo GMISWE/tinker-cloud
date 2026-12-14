@@ -100,11 +100,12 @@ class MegatronBridgeBackend(TrainingBackend[MegatronBridgeHandle]):
                 backend="megatron_bridge", operation="create_model")
         if parallelism is not None:
             parallel = ParallelismConfig.model_validate(parallelism)
-            if (parallel.tensor_parallel_size, parallel.pipeline_parallel_size) != (1, 1):
+            if (parallel.tensor_parallel_size != 1 or parallel.pipeline_parallel_size != 1
+                    or parallel.num_gpus not in (None, 1)):
                 raise UnsupportedFeatureError(
                     "parallelism_config", backend="megatron_bridge",
-                    suggestion="each model trains in one single-GPU worker (worker.py), so tensor_parallel_size "
-                               "and pipeline_parallel_size are 1")
+                    suggestion="each model trains in one single-GPU worker, so tensor_parallel_size and "
+                               "pipeline_parallel_size must be 1 and num_gpus must be 1 or unset")
 
         rc = self.config   # recipe knobs: MEGATRON_BRIDGE_* (specs/025, D17)
         seq_length = rc.seq_length
