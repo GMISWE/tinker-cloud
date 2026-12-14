@@ -22,7 +22,7 @@ from .request_log import RequestLine, RequestSize
 from ..services import ordering
 from ..models.responses import validate_result
 from ..proto.response_conv import (
-    FORWARD_BACKWARD_OPERATIONS, PROTO_RESULT_OPERATIONS, serialize_result, stored_forward_backward_result,
+    FORWARD_BACKWARD_OPERATIONS, stored_forward_backward_result,
 )
 
 logger = logging.getLogger(__name__)
@@ -169,22 +169,14 @@ class TaskManager:
                 # the future here, with the offending field named, instead of
                 # failing inside the SDK's parser on the client.
                 result = validate_result(operation, result)
-                # Sample and forward/forward_backward results have a proto view
-                # (SDK >= 0.25 retrieves them only as proto). Build it once here,
-                # off the event loop; never rebuild it per poll. A forward or
-                # forward_backward result is stored in the form that keeps an
-                # array-valued tensor in that view only. A sample view that
-                # fails to build is logged and left to the retrieve path, which
-                # then answers the proto client with 500 while JSON clients
-                # still get the result.
+                # Forward/forward_backward results have a proto view (SDK >= 0.25
+                # retrieves them only as proto). Build it once here, off the event
+                # loop; never rebuild it per poll. A forward or forward_backward
+                # result is stored in the form that keeps an array-valued tensor in
+                # that view only.
                 result_proto = None
                 if operation in FORWARD_BACKWARD_OPERATIONS:
                     result, result_proto = await asyncio.to_thread(stored_forward_backward_result, result)
-                elif operation in PROTO_RESULT_OPERATIONS:
-                    try:
-                        result_proto = await asyncio.to_thread(serialize_result, operation, result)
-                    except Exception as e:  # noqa: BLE001  (#192)
-                        logger.error(f"[{request_id}] proto view of {operation} result not built: {e}")
                 self.futures_storage.update_status(
                     request_id=request_id,
                     status="completed",
