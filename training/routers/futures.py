@@ -63,7 +63,7 @@ async def _completed_response(fut: Dict[str, Any], accept: str, futures_storage:
     if fut["operation"] in PROTO_RESULT_OPERATIONS and PROTO_CONTENT_TYPE in accept.lower():
         blob = fut.get("result_proto")
         if blob is None:
-            # Not built at completion (see TaskManager); build it now, once.
+            # Build lazily if not already stored on the future.
             try:
                 blob = await asyncio.to_thread(serialize_result, fut["operation"], fut.get("result") or {})
             except Exception as e:

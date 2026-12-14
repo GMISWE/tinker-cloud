@@ -3,5 +3,5 @@
 # of a path's last violation deletes the row.
 training/backends/common	2	191
 training/backends/miles	2	189
-training/core	3	192
+training/core	2	192
 training/routers	1	192
