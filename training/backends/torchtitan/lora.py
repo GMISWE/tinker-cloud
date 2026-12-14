@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional, Tuple
 
-from ..common.lora import ATTN_MODULES, MLP_MODULES
+from ..common.lora import flag_modules
 from ...checkpoints.interchange import ADAPTER_CONFIG_FILE, hf_adapter_dir
 from ...models.requests import LoraConfig
 
@@ -26,10 +26,11 @@ class LoraSpec:
 
 
 def lora_spec(raw: Optional[Mapping[str, Any]] = None) -> LoraSpec:
-    """Defaults match the wire. A dropout outside [0, 1] or a negative rank is rejected."""
+    """Defaults match the wire. A dropout outside [0, 1] or a negative rank is rejected, and so is a LoRA that
+    trains neither attention nor MLP. Full fine-tuning (rank 0) has no target modules."""
     cfg = LoraConfig.model_validate(dict(raw or {}))
     alpha = cfg.rank if cfg.alpha is None else cfg.alpha
-    targets = (ATTN_MODULES if cfg.train_attn else ()) + (MLP_MODULES if cfg.train_mlp else ())
+    targets = flag_modules(cfg.train_attn, cfg.train_mlp) if cfg.rank > 0 else ()
     return LoraSpec(
         rank=cfg.rank, alpha=alpha, dropout=cfg.dropout,
         train_attn=cfg.train_attn, train_mlp=cfg.train_mlp, train_unembed=cfg.train_unembed,
