@@ -18,7 +18,6 @@ QWEN3_VL = {"architectures": ["Qwen3VLForConditionalGeneration"], "model_type": 
             "vision_config": {"model_type": "qwen3_vl"}}
 ATTN = ["*.q_proj", "*.k_proj", "*.v_proj", "*.o_proj"]
 MLP = ["*.gate_proj", "*.up_proj", "*.down_proj"]
-DELTANET = ["*.in_proj_qkv", "*.in_proj_z", "*.out_proj"]
 
 
 class TestNemoRLArgumentBuilder:
@@ -159,15 +158,13 @@ class TestNemoRLArgumentBuilder:
         (LLAMA, {}, ATTN + MLP),
         (LLAMA, {"train_mlp": False}, ATTN),
         (LLAMA, {"train_attn": False}, MLP),
-        (QWEN3_5, {}, ATTN + DELTANET + MLP),
-        (QWEN3_5, {"train_mlp": False}, ATTN + DELTANET),
         (QWEN3_5, {"train_attn": False}, MLP),
         (QWEN3_VL, {}, ATTN + MLP),
-    ], ids=["llama", "llama-attn", "llama-mlp", "qwen3_5", "qwen3_5-attn", "qwen3_5-mlp", "qwen3_vl"])
+    ], ids=["llama", "llama-attn", "llama-mlp", "qwen3_5-mlp", "qwen3_vl"])
     def test_dtensor_lora_targets_follow_the_sdk_flags(self, builder, monkeypatch, raw, flags, targets):
         """Catches the DTensor LoRA ignoring train_attn and train_mlp: attention-only still trained the MLP, with no
-        error. Catches Qwen3.5's Gated DeltaNet layers left out of train_attn, which Tinker adapts. Catches Qwen3-VL
-        refused: its text tower is dense and declares no layer_types."""
+        error. Catches Qwen3-VL refused: its text tower is dense and declares no layer_types. Catches an MLP-only
+        LoRA on Qwen3.5 refused: its MLP is the adapter Tinker gives."""
         from tinkercloud.training.backends.nemo_rl import builder as mod
         monkeypatch.setattr(mod, "read_raw_hf_config", lambda base_model: raw)
         config_dict, _ = builder.build_args(base_model="org/model", num_gpus=4, lora_config={**LORA16, **flags})
@@ -177,6 +174,15 @@ class TestNemoRLArgumentBuilder:
         off = {"train_attn": False, "train_mlp": False}
         with pytest.raises(ValueError, match="trains neither attention nor MLP"):
             builder.build_args(base_model="meta-llama/Llama-3.1-8B", num_gpus=4, lora_config={**LORA16, **off})
+
+    @pytest.mark.parametrize("flags", [{}, {"train_mlp": False}], ids=["attn-mlp", "attn"])
+    def test_dtensor_lora_refuses_qwen3_5_attention(self, builder, monkeypatch, flags):
+        """Catches one fused LoRA pair on Qwen3.5's in_proj_qkv, where Tinker's adapter has one pair per q/k/v
+        slice: it trains, but not the adapter Tinker gives."""
+        from tinkercloud.training.backends.nemo_rl import builder as mod
+        monkeypatch.setattr(mod, "read_raw_hf_config", lambda base_model: QWEN3_5)
+        with pytest.raises(ValueError, match="only the automodel backend builds"):
+            builder.build_args(base_model="org/model", num_gpus=4, lora_config={**LORA16, **flags})
 
     def test_dtensor_lora_refuses_a_model_with_no_known_targets(self, builder, monkeypatch):
         """Catches LoRA names guessed for a model family whose modules nothing here maps."""
