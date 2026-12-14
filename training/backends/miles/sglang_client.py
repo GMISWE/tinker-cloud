@@ -11,6 +11,8 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
+from ..base import SampleRequestError
+
 logger = logging.getLogger(__name__)
 
 
@@ -63,6 +65,7 @@ class SGLangClient:
                 - prompt_logprobs: Optional[List[Optional[float]]] - Prompt logprobs if requested
 
         Raises:
+            SampleRequestError: stop=[] with stop_token_ids, which SGLang cannot honor
             httpx.HTTPError: If SGLang request fails
             ValueError: If response format is invalid
         """
@@ -78,6 +81,13 @@ class SGLangClient:
         if sampling_params.get("stop"):
             sgl_params["stop"] = list(sampling_params["stop"])
         if sampling_params.get("stop") == []:   # the SDK's empty stop list turns EOS off; None keeps it
+            if sampling_params.get("stop_token_ids"):
+                # SGLang's ignore_eos also skips stop_token_ids (Req._check_token_based_finish); vLLM and MLX keep them
+                raise SampleRequestError(
+                    "stop=[] with stop_token_ids is not supported on the miles backend: SGLang's ignore_eos also "
+                    "skips stop_token_ids. Send stop=None to stop at EOS and those ids, or drop stop_token_ids",
+                    backend="miles",
+                )
             sgl_params["ignore_eos"] = True
         if sampling_params.get("stop_token_ids"):
             sgl_params["stop_token_ids"] = [int(t) for t in sampling_params["stop_token_ids"]]

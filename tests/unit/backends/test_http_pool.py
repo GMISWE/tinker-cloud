@@ -4,7 +4,9 @@ import asyncio
 import json
 
 import httpx
+import pytest
 
+from tinkercloud.training.backends.base import SampleRequestError
 from tinkercloud.training.backends.http_pool import HttpClientPool
 from tinkercloud.training.backends.miles.sglang_client import SGLangClient
 
@@ -100,3 +102,16 @@ def test_an_empty_stop_list_turns_eos_off_and_none_keeps_it():
     empty, default = (body["sampling_params"] for body in sent)
     assert empty["ignore_eos"] is True
     assert "ignore_eos" not in default
+
+
+def test_an_empty_stop_list_with_stop_token_ids_is_refused():
+    """Catches stop=[] with stop_token_ids sent to SGLang: its ignore_eos skips stop_token_ids too, so the sample
+    runs past them to max_tokens, where vLLM and MLX stop at them."""
+    sent = []
+    pool = HttpClientPool(transport=_recording_transport(sent))
+    c = SGLangClient("http://r:1", pool.for_url("http://r:1"))
+    with pytest.raises(SampleRequestError, match="stop_token_ids"):
+        asyncio.run(c.generate([5], {"temperature": 1.0, "top_p": 1.0, "max_tokens": 5, "stop": [],
+                                     "stop_token_ids": [2]}))
+    asyncio.run(pool.aclose())
+    assert sent == []
