@@ -283,20 +283,20 @@ def test_a_create_without_lora_is_refused_before_a_worker_starts(lora_config):
     started.worker_class.remote.assert_not_called()
 
 
-@pytest.mark.parametrize("parallelism", [{"tensor_parallel_size": 2}, {"pipeline_parallel_size": 2}])
+@pytest.mark.parametrize("parallelism", [{"tensor_parallel_size": 2}, {"pipeline_parallel_size": 2}, {"num_gpus": 4}])
 def test_parallelism_the_single_gpu_worker_cannot_serve_is_refused(parallelism):
-    """The tensor-parallel size was read from "tp", a key ParallelismConfig does not have, so a create asking
-    for 2 trained at 1 without a word; the pipeline-parallel size was never read."""
+    """Any of the three fields can request more than the single GPU the worker actually uses."""
     started = _Started()
     with pytest.raises(UnsupportedFeatureError, match="parallelism_config"):
         started.create(lora_config=LORA, parallelism=ParallelismConfig(**parallelism).model_dump())
     started.worker_class.remote.assert_not_called()
 
 
-def test_the_default_parallelism_starts_one_gpu_worker():
-    """A refusal of every parallelism_config passes the refusal test above; the defaults are what the worker is."""
+@pytest.mark.parametrize("num_gpus", [None, 1])
+def test_single_gpu_parallelism_starts_one_gpu_worker(num_gpus):
+    """An explicit single GPU is as valid as leaving the count unset."""
     started = _Started()
-    started.create(lora_config=LORA, parallelism=ParallelismConfig().model_dump())
+    started.create(lora_config=LORA, parallelism=ParallelismConfig(num_gpus=num_gpus).model_dump())
     assert started.cfg_kwargs["tensor_model_parallel_size"] == 1
 
 
