@@ -22,6 +22,7 @@ import httpx
 import orjson
 
 from ...base import BackendError
+from .eos import ignores_eos
 
 # The worker floors a non-finite logprob to this (JSON has no infinity, SkyRL's
 # convention); at or below it the value goes back to -inf on our wire.
@@ -86,7 +87,7 @@ class VllmGenerateClient:
         if stop_strings:
             sp["stop"] = stop_strings
             sp["include_stop_str_in_output"] = True
-        if stop == []:   # the SDK's empty stop list turns EOS off; None keeps it
+        if ignores_eos(sampling_params):
             sp["ignore_eos"] = True
         if sampling_params.get("top_k") is not None and int(sampling_params["top_k"]) > 0:
             sp["top_k"] = int(sampling_params["top_k"])

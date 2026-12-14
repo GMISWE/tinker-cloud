@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 from ..base import SampleRequestError
+from ..common.sampling.eos import ignores_eos
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +81,7 @@ class SGLangClient:
             sgl_params["top_k"] = int(sampling_params["top_k"])
         if sampling_params.get("stop"):
             sgl_params["stop"] = list(sampling_params["stop"])
-        if sampling_params.get("stop") == []:   # the SDK's empty stop list turns EOS off; None keeps it
+        if ignores_eos(sampling_params):
             if sampling_params.get("stop_token_ids"):
                 # SGLang's ignore_eos also skips stop_token_ids (Req._check_token_based_finish); vLLM and MLX keep them
                 raise SampleRequestError(
