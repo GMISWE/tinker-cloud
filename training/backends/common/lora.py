@@ -58,5 +58,11 @@ def model_modules(targets: Tuple[str, ...], raw: Dict[str, Any]) -> Tuple[str, .
 
 
 def lora_modules(train_attn: bool, train_mlp: bool, raw: Dict[str, Any]) -> Tuple[str, ...]:
-    """The modules a LoRA with these flags adapts on the model whose raw config.json is `raw`."""
-    return model_modules(flag_modules(train_attn, train_mlp), raw)
+    """The modules a LoRA with these flags adapts on the model whose raw config.json is `raw`, for the backends
+    that put one LoRA pair on each module (verl, nemo_rl's DTensor path); automodel reads model_modules. Raises
+    ValueError when in_proj_qkv is among them: Tinker's adapter has one pair per q/k/v slice of it."""
+    modules = model_modules(flag_modules(train_attn, train_mlp), raw)
+    if DELTANET_MODULES[0] in modules:
+        raise ValueError("a LoRA on Qwen3.5's linear_attention layers has one pair per q/k/v slice of in_proj_qkv, "
+                         "which only the automodel backend builds; use it, or train_attn=False to train the MLP")
+    return modules

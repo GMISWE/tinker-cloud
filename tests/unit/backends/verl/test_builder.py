@@ -23,7 +23,6 @@ QWEN3_VL = {"architectures": ["Qwen3VLForConditionalGeneration"], "model_type": 
             "vision_config": {"model_type": "qwen3_vl"}}
 ATTN = ["q_proj", "k_proj", "v_proj", "o_proj"]
 MLP = ["gate_proj", "up_proj", "down_proj"]
-DELTANET = ["in_proj_qkv", "in_proj_z", "out_proj"]
 
 
 def _build(tmp_path, raw, lora_config):
@@ -36,21 +35,27 @@ def _build(tmp_path, raw, lora_config):
     (LLAMA, {}, ATTN + MLP),
     (LLAMA, {"train_mlp": False}, ATTN),
     (LLAMA, {"train_attn": False}, MLP),
-    (QWEN3_5, {}, ATTN + DELTANET + MLP),
-    (QWEN3_5, {"train_mlp": False}, ATTN + DELTANET),
     (QWEN3_5, {"train_attn": False}, MLP),
     (QWEN3_VL, {}, ATTN + MLP),
-], ids=["llama", "llama-attn", "llama-mlp", "qwen3_5", "qwen3_5-attn", "qwen3_5-mlp", "qwen3_vl"])
+], ids=["llama", "llama-attn", "llama-mlp", "qwen3_5-mlp", "qwen3_vl"])
 def test_lora_targets_follow_the_sdk_flags(tmp_path, raw, flags, targets):
     """Catches verl's LoRA ignoring train_attn and train_mlp: "all-linear" trained the MLP for an attention-only
-    create, with no error. Catches Qwen3.5 adapting what Tinker does not (all-linear takes in_proj_b and in_proj_a).
-    Catches Qwen3-VL refused: its text tower is dense and declares no layer_types."""
+    create, with no error. Catches Qwen3-VL refused: its text tower is dense and declares no layer_types. Catches an
+    MLP-only LoRA on Qwen3.5 refused: its MLP is the adapter Tinker gives."""
     assert _build(tmp_path, raw, {**LORA16, **flags})["model"]["target_modules"] == targets
 
 
 def test_lora_refuses_no_target(tmp_path):
     with pytest.raises(ValueError, match="trains neither attention nor MLP"):
         _build(tmp_path, LLAMA, {**LORA16, "train_attn": False, "train_mlp": False})
+
+
+@pytest.mark.parametrize("flags", [{}, {"train_mlp": False}], ids=["attn-mlp", "attn"])
+def test_lora_refuses_qwen3_5_attention(tmp_path, flags):
+    """Catches one fused LoRA pair on Qwen3.5's in_proj_qkv, where Tinker's adapter has one pair per q/k/v slice:
+    it trains, but not the adapter Tinker gives."""
+    with pytest.raises(ValueError, match="only the automodel backend builds"):
+        _build(tmp_path, QWEN3_5, {**LORA16, **flags})
 
 
 def test_lora_refuses_a_model_with_no_known_targets(tmp_path):
