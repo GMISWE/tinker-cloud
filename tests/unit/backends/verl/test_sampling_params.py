@@ -9,3 +9,10 @@ def test_an_empty_stop_list_turns_eos_off_and_none_keeps_it():
     params = {"temperature": 1.0, "top_p": 1.0, "max_tokens": 8}
     assert _to_vllm_sampling_params({**params, "stop": []})["ignore_eos"] is True
     assert "ignore_eos" not in _to_vllm_sampling_params({**params, "stop": None})
+
+
+def test_an_empty_stop_list_keeps_stop_token_ids():
+    """Catches stop_token_ids dropped with stop=[], as SGLang's ignore_eos drops them: vLLM ends a sample at them
+    whatever ignore_eos is, so the same request stops at them on every vLLM backend and on MLX."""
+    out = _to_vllm_sampling_params({"temperature": 1.0, "top_p": 1.0, "max_tokens": 8, "stop": [], "stop_token_ids": [2]})
+    assert (out["ignore_eos"], out["stop_token_ids"]) == (True, [2])

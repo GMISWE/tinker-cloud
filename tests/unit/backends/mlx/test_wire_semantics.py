@@ -46,6 +46,16 @@ def test_a_default_sample_stops_at_eos_and_an_empty_stop_list_does_not():
     assert free["stop_reason"] == "length" and len(free["tokens"]) == 4
 
 
+def test_an_empty_stop_list_still_stops_at_stop_token_ids():
+    # the defect: stop=[] dropping stop_token_ids with EOS, as SGLang's ignore_eos does; vLLM keeps them.
+    # The stop id is the EOS token too, so only stop_token_ids can end the sequence.
+    backend, handle = _open()
+    first = _greedy(handle, [1, 2])
+    handle.tokenizer.eos_token_ids = {first}
+    sequence = _sample(backend, handle, [1, 2], stop=[], stop_token_ids=[first])["sequences"][0]
+    assert sequence["stop_reason"] == "stop" and sequence["tokens"] == [first]
+
+
 def test_a_stop_string_ends_the_sequence_at_the_token_that_completes_it():
     # the defect: stop strings unread; only stop_token_ids ended a sequence
     backend, handle = _open()
