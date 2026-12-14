@@ -13,7 +13,7 @@ _KEY = "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight"
 def test_defaults_are_full_finetune_and_the_unembedding_is_not_a_target():
     spec = lora_spec(None)
     assert (spec.rank, spec.alpha, spec.train_unembed) == (0, 0, True)
-    assert spec.target_modules == ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+    assert spec.target_modules == ()
     with pytest.raises(ValueError, match="no LoRA scale"):
         _ = spec.scale
 
@@ -25,6 +25,13 @@ def test_alpha_defaults_to_rank_and_a_bad_dropout_is_rejected():
     assert spec.target_modules == ("q_proj", "k_proj", "v_proj", "o_proj")
     with pytest.raises(ValidationError):
         lora_spec({"rank": 4, "dropout": 1.5})
+
+
+def test_a_lora_that_trains_neither_attention_nor_mlp_is_rejected():
+    """Catches a LoRA with no parameters accepted, which the other backends refuse at create."""
+    with pytest.raises(ValueError, match="trains neither attention nor MLP"):
+        lora_spec({"rank": 8, "train_attn": False, "train_mlp": False})
+    assert lora_spec({"rank": 0, "train_attn": False, "train_mlp": False}).target_modules == ()
 
 
 def test_adapter_config_records_rank_alpha_and_targets(tmp_path):
