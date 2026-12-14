@@ -171,6 +171,8 @@ class TestNemoRLArgumentBuilder:
         assert config_dict["policy"]["dtensor_cfg"]["lora_cfg"]["target_modules"] == targets
 
     def test_dtensor_lora_refuses_no_target(self, builder):
+        """Catches a LoRA with both flags off accepted: the seven patterns trained attention and MLP, with no
+        error."""
         off = {"train_attn": False, "train_mlp": False}
         with pytest.raises(ValueError, match="trains neither attention nor MLP"):
             builder.build_args(base_model="meta-llama/Llama-3.1-8B", num_gpus=4, lora_config={**LORA16, **off})
