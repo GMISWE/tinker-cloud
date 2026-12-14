@@ -64,6 +64,8 @@ class VllmGenerateClient:
         (specs/019, 1.6 s per 2048x256 tokens). Prompt-scoring requests never
         detokenize (vLLM decodes the -1 sentinel in prompt-logprob tensors,
         BUG-013) and so carry no stop strings; nothing of theirs is generated.
+        stop=[] sends ignore_eos (common/sampling/eos.py); stop_token_ids still
+        stop, since vLLM checks them whatever ignore_eos is.
         vLLM's `logprobs` / `prompt_logprobs` say how many it computes per
         position (0 = the sampled token only; prompt scoring needs >= 1); the
         route emits top-k entries only for the topk_* counts beside them.
