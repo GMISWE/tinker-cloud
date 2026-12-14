@@ -46,6 +46,7 @@ def test_lora_targets_follow_the_sdk_flags(tmp_path, raw, flags, targets):
 
 
 def test_lora_refuses_no_target(tmp_path):
+    """Catches a LoRA with both flags off accepted: all-linear trained every linear module, with no error."""
     with pytest.raises(ValueError, match="trains neither attention nor MLP"):
         _build(tmp_path, LLAMA, {**LORA16, "train_attn": False, "train_mlp": False})
 
