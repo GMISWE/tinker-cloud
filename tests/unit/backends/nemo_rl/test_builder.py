@@ -12,6 +12,10 @@ QWEN3_5 = {"architectures": ["Qwen3_5ForConditionalGeneration"], "model_type": "
     "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
     "linear_num_key_heads": 16, "linear_key_head_dim": 128, "linear_num_value_heads": 32, "linear_value_head_dim": 128,
 }}
+# Qwen3-VL-8B-Instruct: a dense text tower in text_config that declares no layer_types, beside a vision tower
+QWEN3_VL = {"architectures": ["Qwen3VLForConditionalGeneration"], "model_type": "qwen3_vl",
+            "text_config": {"model_type": "qwen3_vl_text", "max_position_embeddings": 262144},
+            "vision_config": {"model_type": "qwen3_vl"}}
 ATTN = ["*.q_proj", "*.k_proj", "*.v_proj", "*.o_proj"]
 MLP = ["*.gate_proj", "*.up_proj", "*.down_proj"]
 DELTANET = ["*.in_proj_qkv", "*.in_proj_z", "*.out_proj"]
@@ -158,10 +162,12 @@ class TestNemoRLArgumentBuilder:
         (QWEN3_5, {}, ATTN + DELTANET + MLP),
         (QWEN3_5, {"train_mlp": False}, ATTN + DELTANET),
         (QWEN3_5, {"train_attn": False}, MLP),
-    ], ids=["llama", "llama-attn", "llama-mlp", "qwen3_5", "qwen3_5-attn", "qwen3_5-mlp"])
+        (QWEN3_VL, {}, ATTN + MLP),
+    ], ids=["llama", "llama-attn", "llama-mlp", "qwen3_5", "qwen3_5-attn", "qwen3_5-mlp", "qwen3_vl"])
     def test_dtensor_lora_targets_follow_the_sdk_flags(self, builder, monkeypatch, raw, flags, targets):
         """Catches the DTensor LoRA ignoring train_attn and train_mlp: attention-only still trained the MLP, with no
-        error. Catches Qwen3.5's Gated DeltaNet layers left out of train_attn, which Tinker adapts."""
+        error. Catches Qwen3.5's Gated DeltaNet layers left out of train_attn, which Tinker adapts. Catches Qwen3-VL
+        refused: its text tower is dense and declares no layer_types."""
         from tinkercloud.training.backends.nemo_rl import builder as mod
         monkeypatch.setattr(mod, "read_raw_hf_config", lambda base_model: raw)
         config_dict, _ = builder.build_args(base_model="org/model", num_gpus=4, lora_config={**LORA16, **flags})
