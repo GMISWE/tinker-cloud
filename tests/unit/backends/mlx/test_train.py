@@ -214,7 +214,7 @@ def test_an_adapter_of_another_rank_is_refused(tmp_path):
     with pytest.raises(BackendError) as refused:
         asyncio.run(backend.load_checkpoint(fresh, tmp_path))
     assert str(refused.value) == (
-        "[mlx] load_checkpoint: base_model.model.layers.1.mlp.up_proj.lora_A.weight has shape [4, 8] in the "
+        "[mlx] load_checkpoint: base_model.model.layers.0.mlp.up_proj.lora_A.weight has shape [4, 8] in the "
         "adapter and [8, 8] in this model")
 
 
@@ -228,6 +228,6 @@ def test_an_adapter_of_layers_the_model_does_not_adapt_is_refused_and_sets_nothi
     with pytest.raises(BackendError) as refused:
         asyncio.run(backend.load_checkpoint(fresh, tmp_path))
     assert str(refused.value) == (
-        "[mlx] load_checkpoint: the adapter holds 4 factors of layers this model does not adapt; the first is "
+        "[mlx] load_checkpoint: the adapter holds 4 keys this model does not read; the first is "
         "base_model.model.layers.0.mlp.up_proj.lora_A.weight")
     assert np.array_equal(np.array(fresh.model.layers[0].self_attn.q_proj.lora_a), before)

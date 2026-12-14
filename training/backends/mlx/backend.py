@@ -600,13 +600,14 @@ def _write_adapter(handle: MlxHandle, root: Path) -> None:
 
 def _read_adapter(handle: MlxHandle, state: Dict[str, Any], np, mx) -> None:
     """Set every LoRA factor from `state`. An adapter of another rank or of other layers is refused before any
-    factor is set: MLX takes a factor of any shape, so the model would run on another rank than its spec, and the
-    factors of a layer this model does not adapt would be dropped."""
+    factor is set: MLX takes a factor of any shape, so the model would run on another rank than its spec, and a key
+    this model does not read would be dropped. The layers are checked in the order of their paths, so the key a
+    refusal names does not depend on the order mlx lists modules in."""
     from mlx_lm.tuner.lora import LoRAEmbedding, LoRALinear
 
     factors = []
     read = set()
-    for path, module in handle.model.named_modules():
+    for path, module in sorted(handle.model.named_modules(), key=lambda item: item[0]):
         if not isinstance(module, (LoRALinear, LoRAEmbedding)):
             continue
         key_a, key_b = _adapter_keys(path, module)
@@ -624,7 +625,7 @@ def _read_adapter(handle: MlxHandle, state: Dict[str, Any], np, mx) -> None:
     unread = sorted(set(state) - read)
     if unread:
         raise BackendError(
-            f"the adapter holds {len(unread)} factors of layers this model does not adapt; the first is {unread[0]}",
+            f"the adapter holds {len(unread)} keys this model does not read; the first is {unread[0]}",
             backend="mlx", operation="load_checkpoint")
     for module, a, b in factors:
         module.lora_a = mx.array(np.array(a).T)
