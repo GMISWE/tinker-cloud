@@ -18,6 +18,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 
 from ..services.checkpoint_service import CheckpointService
 from ..services.model_service import CreateInProgress, DeleteInProgress, ModelService
+from ..core.model_state import ModelNotFound
 from ..core.task_manager import TaskManager
 from ..core.dependencies import (
     verify_api_key_dep,
@@ -162,8 +163,6 @@ async def delete_model(
             metadata_storage=metadata_storage
         )
         return DeleteModelResponse(**result)
-    except KeyError as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
     except (CreateInProgress, DeleteInProgress) as e:   # the gateway treats it as not confirmed and retries
         raise HTTPException(status_code=409, detail=str(e)) from e
 
@@ -186,8 +185,6 @@ async def unload_model(
     model_id = request.model_id
     try:
         service.require_held(model_id, training_clients)   # an unknown model is 404 at submit, as delete_model's
-    except KeyError as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
     except CreateInProgress as e:   # the gateway treats it as not confirmed and retries
         raise HTTPException(status_code=409, detail=str(e)) from e
     request_id = generate_request_id()
@@ -225,21 +222,18 @@ async def get_info(
     training_clients: Dict = Depends(get_training_clients)
 ):
     """Get model info for tokenizer initialization."""
-    try:
-        result = service.get_model_info(
-            model_id=request.model_id,
-            training_clients=training_clients
-        )
-        return GetInfoResponse(
-            model_id=result["model_id"],
-            model_data=ModelData(**result["model_data"]),
-            is_lora=result["is_lora"],
-            lora_rank=result["lora_rank"],
-            model_name=result["model_name"],
-            optimizer_config=result["optimizer_config"],
-        )
-    except KeyError as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+    result = service.get_model_info(
+        model_id=request.model_id,
+        training_clients=training_clients
+    )
+    return GetInfoResponse(
+        model_id=result["model_id"],
+        model_data=ModelData(**result["model_data"]),
+        is_lora=result["is_lora"],
+        lora_rank=result["lora_rank"],
+        model_name=result["model_name"],
+        optimizer_config=result["optimizer_config"],
+    )
 
 
 @router.get("/api/v1/get_tokenizer")
@@ -264,8 +258,8 @@ async def get_tokenizer(
             special_tokens=SpecialTokens(**result["special_tokens"]),
             hf_checkpoint=result["hf_checkpoint"]
         )
-    except KeyError as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+    except ModelNotFound:   # api.py answers it 404, not the 500 below
+        raise
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
@@ -312,11 +306,8 @@ async def get_training_run(
     metadata_storage: MetadataStorage = Depends(get_metadata_storage)
 ):
     """Get persistent training run metadata."""
-    try:
-        metadata = service.get_training_run_metadata(
-            model_id=model_id,
-            metadata_storage=metadata_storage
-        )
-    except KeyError as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+    metadata = service.get_training_run_metadata(
+        model_id=model_id,
+        metadata_storage=metadata_storage
+    )
     return _training_run(metadata, checkpoints)

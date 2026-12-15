@@ -17,6 +17,7 @@ from ..backends.base import BackendHandle, TrainingBackend
 from ..models.requests import OptimizerConfig
 from ..checkpoints import CheckpointStore
 from ..core import routing
+from ..core.model_state import ModelNotFound
 from ..storage import MetadataStorage
 from ..storage.sample_futures import SampleFutureStore
 from ..utils.model_config import check_model_code, detect_architecture, detect_num_gpus, remote_code_trusted
@@ -224,12 +225,12 @@ class ModelService:
             logger.exception("[%s] Could not release %s after its create failed", request_id, model_id)
 
     def require_held(self, model_id: str, training_clients: Dict[str, Dict[str, Any]]) -> None:
-        """Raises CreateInProgress while the model's create task runs, KeyError when this engine holds no such
+        """Raises CreateInProgress while the model's create task runs, ModelNotFound when this engine holds no such
         model: a delete or an unload is refused before it is queued."""
         if model_id in self._creating:
             raise CreateInProgress(f"Model {model_id}: a create is in progress")
         if model_id not in training_clients:
-            raise KeyError(f"Model {model_id} not found")
+            raise ModelNotFound(model_id)
 
     async def delete_model(
         self,
@@ -284,7 +285,7 @@ class ModelService:
     ) -> Dict[str, Any]:
         """Get model info for tokenizer initialization."""
         if model_id not in training_clients:
-            raise KeyError(f"Model {model_id} not found")
+            raise ModelNotFound(model_id)
 
         client_info = training_clients[model_id]
 
@@ -312,7 +313,7 @@ class ModelService:
     ) -> Dict[str, Any]:
         """Get tokenizer information from HuggingFace model."""
         if model_id not in training_clients:
-            raise KeyError(f"Model {model_id} not found")
+            raise ModelNotFound(model_id)
 
         client_info = training_clients[model_id]
         hf_path = client_info.get("hf_path")
@@ -356,7 +357,7 @@ class ModelService:
         """Load persistent training run metadata."""
         metadata = metadata_storage.load_training_run(model_id)
         if not metadata:
-            raise KeyError(f"Training run {model_id} not found")
+            raise ModelNotFound(model_id, "Training run")
 
         metadata_storage.update_training_run(
             model_id,

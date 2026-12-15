@@ -26,6 +26,7 @@ from .checkpoints import CheckpointError, CheckpointStore
 from .storage.futures import DuplicateSeqId
 from .config import EngineConfig, TrainingConfig
 from .utils import APIKeyAuth
+from .core.model_state import ModelNotFound
 from .core.runtime_state import TrainingRuntimeState
 from .gateway.reaper import ModelReaper
 from .utils.helpers import engine_name, set_engine_name
@@ -226,6 +227,12 @@ def create_app(config: TrainingConfig) -> FastAPI:
         404 unknown, 425 still being written, 500 the save or a delete failed."""
         return JSONResponse(status_code=exc.status_code, content={"error": str(exc), "status_code": exc.status_code,
                                                                   "path": str(request.url.path)})
+
+    @application.exception_handler(ModelNotFound)
+    async def model_not_found_handler(request: Request, exc: ModelNotFound):
+        """A model or training run this engine does not hold, wherever the services find it missing."""
+        return JSONResponse(status_code=404, content={"error": str(exc), "status_code": 404,
+                                                      "path": str(request.url.path)})
 
     @application.exception_handler(RequestValidationError)
     async def request_validation_handler(request: Request, exc: RequestValidationError):

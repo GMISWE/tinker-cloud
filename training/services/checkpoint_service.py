@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Tuple
 
 from ..backends.base import TrainingBackend
+from ..core.model_state import ModelNotFound
 from ..checkpoints import CheckpointKind, CheckpointRef, CheckpointSaveOptions, CheckpointStatus, CheckpointStore, is_expired
 from ..models.requests import OptimizerConfig
 from ..models.responses import Checkpoint, CheckpointType
@@ -44,7 +45,7 @@ class CheckpointService:
     @staticmethod
     def _client(training_clients: Dict[str, Dict[str, Any]], model_id: str) -> Dict[str, Any]:
         if model_id not in training_clients:
-            raise KeyError(f"Model {model_id} not found")
+            raise ModelNotFound(model_id)
         return training_clients[model_id]
 
     async def _save(self, handle, ticket) -> None:
