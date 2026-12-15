@@ -250,6 +250,14 @@ class Decider:
             add.append((_PINNED_HEADER, str(sampler.pinned_version).encode()))
         return engine, add
 
+    def _reject_inactive_session(self, session_id: str) -> Optional[Reject]:
+        session = self._sessions.get_session(session_id)
+        if session is None:
+            return Reject(404, f"Session not found: {session_id}")
+        if session.finished_at is not None:
+            return Reject(410, f"Session finished ({session.finish_reason}): {session_id}")
+        return None
+
     def _create_model(self, engine: EngineRow, doc: dict) -> Union[Route, Reject]:
         """The gateway mints the model id and records the model before the engine sees the request;
         the engine creates the model under that id. The body is read with the engine's own request
@@ -258,11 +266,9 @@ class Decider:
             req = CreateModelRequest.model_validate(doc)
         except ValidationError:
             return Route(engine, [])
-        session = self._sessions.get_session(req.session_id)
-        if session is None:
-            return Reject(404, f"Session not found: {req.session_id}")
-        if session.finished_at is not None:
-            return Reject(410, f"Session finished ({session.finish_reason}): {req.session_id}")
+        rejected = self._reject_inactive_session(req.session_id)
+        if rejected is not None:
+            return rejected
         model_id = mint_id("model", engine.name)
         return Route(engine, [(_MODEL_ID_HEADER, model_id.encode())],
                      record=ModelRecord(model_id, req.session_id, req.model_seq_id, req.base_model))
@@ -279,8 +285,9 @@ class Decider:
         if not creates:
             return Route(engine, [])
         assert req.session_id is not None and req.model_seq_id is not None  # creates() checked both
-        if not self._sessions.exists(req.session_id):
-            return Reject(404, f"Session not found: {req.session_id}")
+        rejected = self._reject_inactive_session(req.session_id)
+        if rejected is not None:
+            return rejected
         if req.base_model is not None:   # None: the checkpoint's own base model, which its engine serves
             serving = self._base_model_engine_name(req.base_model)
             if isinstance(serving, Reject):
