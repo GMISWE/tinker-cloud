@@ -32,6 +32,7 @@ SAMPLER_COLUMNS = "sampler_id, session_id, model_id, base_model, model_path, pin
 # so is one whose delete is still running, and the engine answers that second delete 409 (one delete
 # per model at a time), which releases the claim for a later tick.
 CLAIM_LEASE_S = 600.0
+_CREATE_UNANSWERED = -1
 
 
 _process: Tuple[int, str] = (0, "")
@@ -155,9 +156,10 @@ class SessionStore:
         self._add_missing_columns("sessions", {"finished_at": "TEXT", "finish_reason": "TEXT", "finish_detail": "TEXT",
                                                "display_name": "TEXT"})
         self._add_missing_columns("samplers", {"client_counter": "INTEGER NOT NULL DEFAULT 0", "pinned_version": "INTEGER"})
-        # confirmed: the engine accepted a request that creates the model (a row from before the column
-        # is an accepted model). A file written by an earlier release also has an unused `pending` column.
-        self._add_missing_columns("session_models", {"engine": "TEXT", "confirmed": "INTEGER NOT NULL DEFAULT 1"})
+        # confirmed: 1 accepted (including legacy rows), 0 not accepted yet, -1 create with an
+        # unknown transport outcome. Earlier releases may also have an unused `pending` column.
+        self._add_missing_columns("session_models", {"engine": "TEXT", "confirmed": "INTEGER NOT NULL DEFAULT 1",
+                                                     "create_hash": "TEXT"})
         # the engine a queued model lives on: a create-via-load id names none, and its row is gone once queued
         self._add_missing_columns("reaps", {"engine": "TEXT"})
         c.execute("CREATE INDEX IF NOT EXISTS idx_samplers_session ON samplers(session_id)")
@@ -319,42 +321,56 @@ class SessionStore:
 
     # ------------------------------------------------------------------ models
 
-    def add_model(self, session_id: str, model_id: str, model_seq_id: int, base_model: Optional[str], engine: str) -> Optional[str]:
-        """Record a model at submit, and one more request pending for it from this worker: a retried
-        create-via-load, or another load racing it, finds the row the first one wrote and leaves it as
-        it is. settle_model ends each request. A create the engine fails later is dropped when the
+    def models_at_sequence(self, session_id: str, model_seq_id: int) -> List[Tuple[str, Optional[str]]]:
+        return self._read("SELECT model_id, create_hash FROM session_models WHERE session_id = ? AND model_seq_id = ?",
+                          (session_id, model_seq_id))
+
+    def add_model(self, session_id: str, model_id: str, model_seq_id: int, base_model: Optional[str],
+                  engine: str, create_hash: Optional[str] = None) -> Optional[str]:
+        """Reserve the sequence and count a pending request. Return None on conflict. When another
+        worker reserved the same body on a different engine, return its ID without counting a request
+        for the proposed ID. Resends leave the model row as it is.
+
+        settle_model ends each request. A create the engine fails later is dropped when the
         engine reports it (a report that itself fails leaves the row to its delete or the reaper); a
         delete of a model the engine never had gets the engine's 404 and drops the row, unless a running
-        worker waited on a create for it when the delete was sent or still does. Returns an existing model
-        id when a different model already uses the sequence in the session."""
+        worker waited on a create for it when the delete was sent or still does."""
         with self._transaction():
-            rows = self._read("SELECT model_id FROM session_models WHERE session_id = ? AND model_seq_id = ?",
-                              (session_id, model_seq_id))
-            if rows and rows[0][0] != model_id:
-                return rows[0][0]
-            self._write("INSERT INTO session_models (session_id, model_id, model_seq_id, base_model, created_at, engine, confirmed) "
-                        "VALUES (?, ?, ?, ?, ?, ?, 0) ON CONFLICT (session_id, model_id) DO NOTHING",
-                        (session_id, model_id, model_seq_id, base_model, _now(), engine))
+            rows = self.models_at_sequence(session_id, model_seq_id)
+            if any(row != (model_id, create_hash) for row in rows):
+                if create_hash is not None and len(rows) == 1 and rows[0][1] == create_hash:
+                    return rows[0][0]
+                return None
+            self._write("INSERT INTO session_models (session_id, model_id, model_seq_id, base_model, created_at, engine, confirmed, create_hash) "
+                        "VALUES (?, ?, ?, ?, ?, ?, 0, ?) ON CONFLICT (session_id, model_id) DO NOTHING",
+                        (session_id, model_id, model_seq_id, base_model, _now(), engine, create_hash))
             if engine_name_of(model_id) is None:
                 self._write("INSERT INTO model_engines (model_id, engine) VALUES (?, ?) "
                             "ON CONFLICT (model_id) DO NOTHING", (model_id, engine))
             self._write("INSERT INTO model_requests (model_id, worker, pending) VALUES (?, ?, 1) "
                         "ON CONFLICT (model_id, worker) DO UPDATE SET pending = pending + 1", (model_id, _worker()))
-        return None
+        return model_id
 
-    def settle_model(self, model_id: str, accepted: Optional[bool]) -> None:
+    def settle_model(self, model_id: str, accepted: Optional[bool], *, not_connected: bool = False) -> None:
         """A request add_model counted has its answer. True: the engine accepted it, and the row stays.
-        False: the engine refused it, and the row goes unless the engine accepted another request for the
-        model or a running worker still waits on one; two loads of one create-via-load id race, and the
-        refused one may answer first or last. A request whose worker died unanswered holds nothing.
-        None: no answer (the engine unreachable), and the row stays for its delete or the reaper. A row
-        that is gone stays gone: the engine reported the create failed."""
+        False: the engine refused it. The row goes unless another request was accepted, had an unknown
+        transport outcome, or is still waiting on a live worker.
+        None: no answer. A normal create may be retried on another engine only if nothing could have
+        reached this one: this attempt did not connect and no other pending or unanswered attempt
+        could have sent the create. A row that is gone stays gone."""
         worker = _worker()
         with self._transaction():
             self._write("UPDATE model_requests SET pending = pending - 1 WHERE model_id = ? AND worker = ?", (model_id, worker))
             self._write("DELETE FROM model_requests WHERE model_id = ? AND worker = ? AND pending <= 0", (model_id, worker))
             if accepted is True:
                 self._write("UPDATE session_models SET confirmed = 1 WHERE model_id = ?", (model_id,))
+            elif not_connected:
+                # A worker that died before settling may have sent the create too.
+                self._write("DELETE FROM session_models WHERE model_id = ? AND confirmed = 0 AND create_hash IS NOT NULL "
+                            "AND NOT EXISTS (SELECT 1 FROM model_requests WHERE model_id = ?)", (model_id, model_id))
+            elif accepted is None:
+                self._write("UPDATE session_models SET confirmed = ? WHERE model_id = ? "
+                            "AND confirmed = 0 AND create_hash IS NOT NULL", (_CREATE_UNANSWERED, model_id))
             elif accepted is False:
                 if not self._live_holders(model_id):
                     self._write("DELETE FROM session_models WHERE model_id = ? AND confirmed = 0", (model_id,))
