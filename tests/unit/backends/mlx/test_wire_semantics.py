@@ -2,6 +2,7 @@
 guards on values that are not finite. Each case names the defect that passes every other case."""
 import asyncio
 import math
+import re
 import threading
 
 import pytest
@@ -17,7 +18,7 @@ from training.backends.base import BackendError, SampleRequestError
 from training.backends.mlx import backend as mlx_backend
 from training.backends.mlx.backend import MlxBackend
 from training.backends.mlx.lora import lora_spec
-from training.models.requests import AdamParams
+from training.models.requests import AdamParams, Datum
 
 from .test_train import _Tiny, _Tok, _datum, _open
 
@@ -222,6 +223,66 @@ def test_prompt_logprob_i_scores_token_i_given_the_tokens_before_it():
     reference = _logprobs(handle.model, prompt)
     assert got["prompt_logprobs"][0] is None
     assert got["prompt_logprobs"][1:] == pytest.approx([float(reference[i - 1][prompt[i]]) for i in (1, 2, 3)], abs=1e-5)
+
+
+@pytest.mark.parametrize("tokens, targets, error", [
+    # catches a check of the targets alone: MLX reads an embedding row past the end as zeros
+    ([1, 2, 16], [1, 2, 3], "model_input holds token id 16, outside the model's vocabulary of 16"),
+    # catches a check of the input alone: a logit past the end is read as 0, a log-probability never given
+    ([1, 2, 3], [1, 2, 16], "target_tokens holds token id 16, outside the model's vocabulary of 16"),
+    # catches a bound on the upper end only (a negative id counts from the end and scores the last token), and
+    # a bound checked after int(), which reads -0.5 as token 0
+    ([1, 2, 3], [1, 2, -0.5], "target_tokens holds token id -0.5, outside the model's vocabulary of 16"),
+    # catches a missing integer check: int() reads 15.9 as token 15, and the pass trains on it
+    ([1, 2, 3], [1, 2, 15.9], "target_tokens holds token id 15.9, which is not an integer"),
+    # catches a check that takes a bool for a number: int(True) is token 1
+    ([1, 2, 3], [1, 2, True], "target_tokens holds token id True, which is not an integer"),
+    # catches a check that refuses bools alone: "2" <= 16 then raises TypeError, not a refusal
+    ([1, 2, 3], [1, 2, "2"], "target_tokens holds token id '2', which is not an integer"),
+])
+def test_a_token_id_outside_the_vocabulary_is_refused(tokens, targets, error):
+    backend, handle = _open()
+    datum = _datum(tokens, targets, weights=[1.0] * 3)
+    for op in ("forward_backward", "forward"):
+        with pytest.raises(BackendError) as refused:
+            asyncio.run(getattr(backend, op)(handle, [datum], "cross_entropy"))
+        assert str(refused.value) == f"[mlx] {op}: {error}" and handle.accum is None
+    with pytest.raises(BackendError) as refused:
+        asyncio.run(backend.get_logprobs(handle, [datum]))
+    assert str(refused.value) == f"[mlx] get_logprobs: {error}"
+
+
+def test_a_handle_needs_its_vocabulary():
+    # the defect: a handle built without one refuses every id as "outside the model's vocabulary of 0"
+    with pytest.raises(TypeError, match=re.escape(
+            "MlxHandle.__init__() missing 1 required keyword-only argument: 'vocabulary'")):
+        mlx_backend.MlxHandle(model_id="m", backend_type="mlx")
+
+
+@pytest.mark.parametrize("datum, loss_fn, error", [
+    # catches _batch_loss naming forward_backward for a loss input it refuses
+    (_datum([1, 2, 3], [1, 2, 3], weights=[1.0, 1.0]), "cross_entropy", "weights has length 2 and the input has length 3"),
+    # catches _pass naming forward_backward for a loss it does not serve
+    (_datum([1, 2, 3], [1, 2, 3], weights=[1.0] * 3), "dpo", "loss 'dpo' is not served"),
+    # catches _tokens naming forward_backward for an image input
+    (Datum.model_validate({"model_input": {"chunks": [{"type": "encoded_text", "tokens": [1, 2]},
+                                                       {"type": "image", "data": "aGk=", "format": "png"}]},
+                           "loss_fn_inputs": {"target_tokens": {"data": [1, 2], "dtype": "int64", "shape": [2]}}}),
+     "cross_entropy", "mlx does not train image inputs"),
+])
+def test_a_refused_forward_names_forward(datum, loss_fn, error):
+    backend, handle = _open()
+    with pytest.raises(BackendError) as refused:
+        asyncio.run(backend.forward(handle, [datum], loss_fn))
+    assert str(refused.value) == f"[mlx] forward: {error}"
+
+
+def test_a_prompt_token_outside_the_vocabulary_is_refused():
+    # the defect: the prompt's id 16 embeds as zeros and the sample runs on that
+    backend, handle = _open()
+    with pytest.raises(SampleRequestError) as refused:
+        _sample(backend, handle, [1, 16])
+    assert str(refused.value) == "[mlx] sample: the prompt holds token id 16, outside the model's vocabulary of 16"
 
 
 def test_get_logprobs_without_targets_is_refused():
