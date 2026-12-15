@@ -66,6 +66,7 @@ class _SessionLog:
     entries: Deque[Completion] = field(default_factory=deque)
     base: int = 0
     changed: asyncio.Event = field(default_factory=asyncio.Event)
+    waiting_polls: int = 0
 
     @property
     def cursor(self) -> int:
@@ -204,10 +205,13 @@ class SampleFutureStore:
         log.ack(prev_cursor)
         if not log.since(prev_cursor):
             log.changed.clear()          # no await between since() and clear(): no lost wakeup
+            log.waiting_polls += 1
             try:
                 await asyncio.wait_for(log.changed.wait(), timeout_s)
             except asyncio.TimeoutError:
                 pass
+            finally:
+                log.waiting_polls -= 1
         return log.since(prev_cursor), log.cursor
 
     # -- retention -----------------------------------------------------------
@@ -242,10 +246,10 @@ class SampleFutureStore:
             while log.entries and log.entries[0][0] not in self._futures:
                 log.entries.popleft()
                 log.base += 1
-        # Drop a log once every future of its session is gone, remembering its
-        # cursor so a recreated log continues the numbering.
+        # A poll can release the last future and wait for the next one. Keep its
+        # event reachable until the last waiter leaves, then retain only the cursor.
         live_sessions = {f.session for f in self._futures.values() if f.session is not None}
-        for key in [k for k in self._logs if k not in live_sessions]:
+        for key in [k for k, log in self._logs.items() if k not in live_sessions and not log.waiting_polls]:
             self._cursors[key] = self._logs.pop(key).cursor
         self._by_seq = {k: v for k, v in self._by_seq.items() if v in self._futures}
         return len(expired)

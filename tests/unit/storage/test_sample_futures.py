@@ -79,6 +79,38 @@ def test_poll_wakes_on_completion():
     asyncio.run(main())
 
 
+def test_sweep_between_release_and_the_next_sample_wakes_the_waiting_poll():
+    """Dropping the idle log left the poll waiting on an event the next completion never set."""
+    async def main():
+        s = SampleFutureStore()
+        key = ("sess", 0)
+        _reg(s, "first", seq=1)
+        s.complete("first", {}, b"p")
+        _, cursor = await s.poll(key, 0, 0)
+        s.release(key, ["first"])
+        waiter = asyncio.create_task(s.poll(key, cursor, 5))
+        await asyncio.sleep(0)
+        s.sweep()
+        _reg(s, "next", seq=2)
+        s.complete("next", {}, b"pp")
+        assert await asyncio.wait_for(waiter, 1) == ([("next", "finished", 2)], 2)
+    asyncio.run(main())
+
+
+def test_cancelling_one_poll_does_not_detach_another_or_keep_the_log_forever():
+    async def main():
+        s = SampleFutureStore()
+        polls = [asyncio.create_task(s.poll(("sess", 0), 0, 5)) for _ in range(2)]
+        await asyncio.sleep(0)
+        for poll, remaining in zip(polls, (1, 0)):
+            poll.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await poll
+            s.sweep()
+            assert s.stats()["sessions"] == remaining
+    asyncio.run(main())
+
+
 def test_client_ahead_of_a_restarted_server_is_renumbered():
     async def main():
         s = SampleFutureStore()
