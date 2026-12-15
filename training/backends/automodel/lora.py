@@ -113,6 +113,12 @@ def tenant_seed(model_id: str, seed: Optional[int]) -> int:
     return int.from_bytes(hashlib.sha256(model_id.encode()).digest()[:8], "little") >> 1
 
 
+def factor_seed(seed: int, name: str) -> int:
+    """The seed of one LoRA A factor: a 63-bit digest of the model's seed and the factor's name, so a factor
+    does not depend on which other factors the model has or on how a backend splits them."""
+    return int.from_bytes(hashlib.sha256(f"{seed}:{name}".encode()).digest()[:8], "little") >> 1
+
+
 def spec_mismatch(adapter_config: dict, lora: LoraSpec) -> Optional[str]:
     """The first field of a PEFT adapter_config.json that does not describe
     `lora` as exported (export_rank, export_alpha), as "field: checkpoint vs model"; a field of the wrong type is a

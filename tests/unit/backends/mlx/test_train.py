@@ -9,7 +9,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 from mlx.utils import tree_flatten
-from mlx_lm.tuner.lora import LoRALinear
+from mlx_lm.tuner.lora import LoRAEmbedding, LoRALinear
 
 from training.backends.base import BackendError
 from training.backends.mlx.backend import MlxBackend
@@ -80,6 +80,37 @@ def _open():
     spec = lora_spec({"rank": 4, "alpha": 8, "train_unembed": False})
     handle = backend.open_model("m", _Tiny(), _Tok(), spec, "tiny", 32)
     return backend, handle
+
+
+def _factors(handle):
+    """Each LoRA layer's A factor by path; B starts at 0."""
+    return {path: np.array(module.lora_a) for path, module in handle.model.named_modules()
+            if isinstance(module, (LoRALinear, LoRAEmbedding))}
+
+
+def _open_seeded(model_id, model, seed, process_seed, **lora):
+    mx.random.seed(process_seed)   # where MLX's global generator stands when the model is created
+    spec = lora_spec({"rank": 4, "alpha": 8, "seed": seed, **lora})
+    return MlxBackend().open_model(model_id, model, _Tok(), spec, "tiny", 32)
+
+
+def test_a_lora_without_a_seed_starts_from_its_model_id():
+    """Catches a create without a seed that draws from the global generator: with no seed the factors come from
+    the model id, as automodel's tenant_seed derives it."""
+    first = _factors(_open_seeded("m1", _Tiny(), None, 1))
+    same = _factors(_open_seeded("m1", _Tiny(), None, 2))
+    other = _factors(_open_seeded("m2", _Tiny(), None, 1))
+    assert all(np.array_equal(first[path], same[path]) for path in first)
+    assert not any(np.array_equal(first[path], other[path]) for path in first)
+
+
+def test_a_layers_factor_does_not_depend_on_which_other_layers_are_adapted():
+    """Catches keys handed out by position (a split of the seed into one key per adapted layer): a model that
+    also adapts its unembedding would start every other layer from different factors."""
+    every = _factors(_open_seeded("m", _Tiny(), 3, 1))
+    fewer = _factors(_open_seeded("m", _Tiny(), 3, 1, train_unembed=False))
+    assert fewer.keys() < every.keys()
+    assert all(np.array_equal(fewer[path], every[path]) for path in fewer)
 
 
 def test_rank_zero_is_refused_and_the_unembedding_trains_by_default():
