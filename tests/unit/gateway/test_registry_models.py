@@ -30,20 +30,31 @@ def test_unknown_session_is_404_before_the_engine_sees_anything(tmp_path):
 
 
 @pytest.mark.parametrize("reason", ["success", "errored", "interrupted"])
-def test_finished_session_is_410_before_create_reaches_the_engine(tmp_path, reason):
+def test_finished_session_rejects_both_create_routes_but_keeps_existing_models(tmp_path, reason):
     async def main():
         h = Harness(str(tmp_path))
         try:
             async with serve_uds(h.engine, h.engine_socket):
                 await h.register()
                 sid = await h.create_session()
+                original = await h.post_json("/api/v1/create_model", _create(sid))
+                assert original.status_code == 200, original.text
+                model_id = original.json()["model_id"]
+                checkpoint = f"tinker://{MODEL}/weights/w"
                 finished = await h.post_json(f"/api/v1/sessions/{sid}/finish", {"reason": {"type": reason}, "detail": "done"})
                 assert finished.status_code == 200, finished.text
-                created = await h.post_json("/api/v1/create_model", _create(sid))
-                assert created.status_code == 410, created.text
-                assert created.json()["error"] == f"Session finished ({reason}): {sid}"
-                assert h.engine.requests == []
-                assert (await h.get(f"/api/v1/sessions/{sid}")).json()["training_run_ids"] == []
+                for path, body in (
+                    ("/api/v1/create_model", {**_create(sid), "model_seq_id": 1}),
+                    ("/api/v1/load_weights", {"session_id": sid, "model_seq_id": 1, "path": checkpoint}),
+                ):
+                    rejected = await h.post_json(path, body)
+                    assert rejected.status_code == 410, (path, rejected.text)
+                    assert rejected.json()["error"] == f"Session finished ({reason}): {sid}"
+                assert [r["path"] for r in h.engine.requests] == ["/api/v1/create_model"]
+                loaded = await h.post_json("/api/v1/load_weights", {"model_id": model_id, "seq_id": 1, "path": checkpoint})
+                assert loaded.status_code == 200, loaded.text
+                assert h.engine.requests[-1]["path"] == "/api/v1/load_weights"
+                assert (await h.get(f"/api/v1/sessions/{sid}")).json()["training_run_ids"] == [model_id]
         finally:
             await h.close()
     run(main())
