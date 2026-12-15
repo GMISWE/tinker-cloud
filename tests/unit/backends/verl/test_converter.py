@@ -64,12 +64,17 @@ def test_a_first_dimension_that_is_not_the_target_count_is_refused(targets, weig
         convert([nk_datum([5, 6, 7], targets, weights)])
 
 
-@pytest.mark.parametrize("field", ["advantages", "logprobs"])
-def test_rl_inputs_longer_than_the_target_count_are_refused(field):
-    """The converter cut them to the first 3 and trained on those."""
+@pytest.mark.parametrize("count", [2, 4])
+@pytest.mark.parametrize("field", ["advantages", "logprobs", "log_probs"])
+def test_rl_inputs_of_another_length_than_the_target_count_are_refused(field, count):
+    """A longer one was cut to the first 3; a shorter one sat at the start, where nemo_rl puts it at the
+    end. 3 entries pass. The error names the key the client sent."""
     datum = rl_datum([5, 6, 7], [6, 7, 9], [-1.0] * 3, [1.0] * 3)
-    datum.loss_fn_inputs[field].values = [0.5] * 4
-    with pytest.raises(ValueError, match=f"datum 0: {field} has 4 entries for 3 target positions"):
+    if field == "log_probs":
+        datum.loss_fn_inputs["log_probs"] = datum.loss_fn_inputs.pop("logprobs")
+    convert([datum], "importance_sampling")
+    datum.loss_fn_inputs[field].values = [0.5] * count
+    with pytest.raises(ValueError, match=f"datum 0: {field} has {count} entries for 3 target positions"):
         convert([datum], "importance_sampling")
 
 
