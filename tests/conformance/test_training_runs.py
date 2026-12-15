@@ -50,6 +50,33 @@ def test_an_unloaded_run_is_still_listed_with_its_checkpoint(service_client, ser
     assert run.last_checkpoint.tinker_path == p   # what a resume after the unload loads
 
 
+def test_created_and_resumed_runs_keep_their_own_metadata(service_client, rest):
+    """Neither create route kept the run's metadata. A resume must not copy the source run's or checkpoint's."""
+    source = service_client.create_lora_training_client(
+        base_model="fake/tiny", rank=2, user_metadata={"run": "original"}).result()
+    path = source.save_state("fork", user_metadata={"run": "checkpoint"}).result().path
+    resumed = service_client.create_training_client_from_state(path, user_metadata={"run": "resumed"}).result()
+
+    expected = {source.model_id: {"run": "original"}, resumed.model_id: {"run": "resumed"}}
+    assert {mid: rest.get_training_run(mid).result().user_metadata for mid in expected} == expected
+    runs, _ = _all_runs(rest, page_size=100)
+    assert {r.training_run_id: r.user_metadata for r in runs if r.training_run_id in expected} == expected
+
+
+def test_run_metadata_with_json_values_is_readable_by_the_sdk(server, rest):
+    """The create body admits any JSON values but TrainingRun.user_metadata takes only strings."""
+    session = server.post("/api/v1/create_session", {}).json()["session_id"]
+    created = server.post("/api/v1/create_model", {
+        "session_id": session, "model_seq_id": 1, "base_model": "fake/tiny",
+        "user_metadata": {"run": "exp-7", "seed": 3, "tags": ["a", "b"]},
+    })
+    assert created.status_code == 200, created.text
+    result = server.post("/api/v1/retrieve_future", {"request_id": created.json()["request_id"]})
+    assert result.status_code == 200, result.text
+    run = rest.get_training_run(created.json()["model_id"]).result()
+    assert run.user_metadata == {"run": "exp-7", "seed": "3", "tags": '["a", "b"]'}
+
+
 def test_run_reports_its_newest_loadable_checkpoints(service_client, rest):
     tc = _created(service_client, rank=2)
     tc.save_state("w1").result()

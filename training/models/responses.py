@@ -4,6 +4,7 @@ Response models for the training API.
 This module defines Pydantic models for all API response payloads,
 providing structured responses and documentation.
 """
+import json
 import math
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
@@ -410,6 +411,12 @@ class Checkpoint(BaseModel):
     user_metadata: Optional[Dict[str, str]] = Field(default=None, description="User-provided checkpoint metadata")
 
 
+def str_metadata(user_metadata: Dict[str, Any]) -> Dict[str, str]:
+    """Session and run creates accept JSON values, but the SDK reads dict[str, str].
+    Search matches against the same encoding."""
+    return {k: v if isinstance(v, str) else json.dumps(v) for k, v in user_metadata.items()}
+
+
 class TrainingRunResponse(BaseModel):
     """Training run metadata response."""
     training_run_id: str = Field(..., description="Training run ID")
@@ -421,6 +428,7 @@ class TrainingRunResponse(BaseModel):
     last_request_time: str = Field(..., description="Last access time")
     last_checkpoint: Optional[Checkpoint] = Field(default=None, description="Latest loadable training checkpoint")
     last_sampler_checkpoint: Optional[Checkpoint] = Field(default=None, description="Latest loadable sampler checkpoint")
+    user_metadata: Optional[Dict[str, str]] = Field(default=None, description="Metadata attached to this training run")
 
 
 class Cursor(BaseModel):

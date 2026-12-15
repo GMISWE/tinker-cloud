@@ -2,18 +2,12 @@
 session_id exact, display_name case-insensitive with every word present (either one
 matching when both are given), user_metadata every pair exact, statuses any-of,
 newest first, a (created_at, session_id) cursor. Pure: the route adds checkpoint counts."""
-import json
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..models.requests import LOCAL_OWNER, SessionSearchRequest, SessionStatusQuery, require_known_projects
+from ..models.responses import str_metadata
 from .sessions import Session
-
-
-def str_metadata(user_metadata: Dict[str, Any]) -> Dict[str, str]:
-    """user_metadata as the SDK reads it (dict[str, str]): create_session accepted any JSON
-    value, so a non-string is its JSON text. Search matches against the same encoding."""
-    return {k: v if isinstance(v, str) else json.dumps(v) for k, v in user_metadata.items()}
 
 
 def status_of(session: Session) -> Dict[str, Any]:

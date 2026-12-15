@@ -102,6 +102,7 @@ class ModelService:
         training_clients: Dict[str, Dict[str, Any]],
         training_runs_metadata: Dict[str, Dict[str, Any]],
         optimizer_config: OptimizerConfig,
+        user_metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Create a new training model via the backend abstraction.
@@ -161,6 +162,7 @@ class ModelService:
                 "num_labels": handle.num_labels,
                 "created_at": datetime.now().isoformat(),
                 "model_owner": "kgateway-user",
+                "user_metadata": user_metadata,
                 "is_lora": bool(lora_config and lora_config.get("rank", 0) > 0),
                 "lora_rank": lora_config.get("rank", 0) if lora_config else 0,
                 "corrupted": False,

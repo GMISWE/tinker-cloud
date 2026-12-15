@@ -155,7 +155,7 @@ class LoadWeightsRequest(BaseModel):
     session_id: Optional[str] = Field(default=None, description="Create-via-load: the session that owns the new model")
     model_seq_id: Optional[int] = Field(default=None, description="Create-via-load: the new model's sequence id in its session")
     base_model: Optional[str] = Field(default=None, description="Create-via-load: must be the checkpoint's base model")
-    user_metadata: Optional[Dict[str, Any]] = Field(default=None, description="Create-via-load: accepted and not stored, as on create_model")
+    user_metadata: Optional[Dict[str, Any]] = Field(default=None, description="Create-via-load: metadata for the new training run")
     weights_access_token: Optional[str] = Field(default=None, description="Another account's token; no accounts are served")
     path: str = Field(..., description="tinker://<run>/weights/<name> to load from")
     optimizer: bool = Field(default=False, description="Also restore optimizer state (the checkpoint must carry it)")

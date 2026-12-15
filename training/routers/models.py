@@ -48,6 +48,7 @@ from ..models.responses import (
     TrainingRunsResponse,
     TokenizerInfo,
     SpecialTokens,
+    str_metadata,
 )
 from ..utils import generate_request_id
 from ..utils.helpers import MODEL_ID_HEADER, engine_name, engine_name_of
@@ -107,6 +108,7 @@ async def create_model(
                 training_clients=training_clients,
                 training_runs_metadata=training_runs_metadata,
                 optimizer_config=request.optimizer_config,
+                user_metadata=request.user_metadata,
             )
         except Exception:
             # the gateway recorded the model at submit; a create that fails is reported before the future is
@@ -271,7 +273,10 @@ async def get_tokenizer(
 def _training_run(metadata: Dict, checkpoints: CheckpointService) -> TrainingRunResponse:
     """A stored run as the SDK's TrainingRun; its last checkpoints come from the store, so a
     deleted or expired checkpoint is never reported as the one to resume from."""
-    return TrainingRunResponse(**{**metadata, **checkpoints.latest_checkpoints(metadata["training_run_id"])})
+    run = {**metadata, **checkpoints.latest_checkpoints(metadata["training_run_id"])}
+    if run.get("user_metadata") is not None:   # absent on older runs
+        run["user_metadata"] = str_metadata(run["user_metadata"])
+    return TrainingRunResponse(**run)
 
 
 @router.get("/api/v1/training_runs", response_model=TrainingRunsResponse)
