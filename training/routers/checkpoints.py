@@ -223,8 +223,8 @@ async def save_weights_external(
     Async like save_weights; the future's result is the SDK's
     SaveWeightsExternalResponse (path, size_bytes). Encryption is not offered
     on this server, so a non-empty age_encryption_recipients is refused here.
-    ttl_seconds is recorded as the checkpoint's expires_at (listing shows it;
-    reads refuse an expired checkpoint; nothing reaps the bytes yet).
+    ttl_seconds sets the checkpoint's expires_at. Once a completed export
+    expires, listings omit it and reads refuse it. The sweeper removes its files later.
     """
     if request.age_encryption_recipients:
         raise HTTPException(status_code=400, detail="encryption not supported on this server: "

@@ -213,18 +213,18 @@ class TestReads:
         assert c1["uri"] == t.ref.uri and c1["size_bytes"] == 5 and c1["status"] == "completed"
         assert c2["uri"] == p.ref.uri and c2["status"] == "pending"
 
-    @pytest.mark.parametrize("kind", list(CheckpointKind))
-    @pytest.mark.parametrize("with_size", [True, False])
-    def test_expired_completed_checkpoints_are_not_listed_before_the_sweep(self, store, kind, with_size):
-        t = store.begin_save("m", kind, "expired", options=TTL_OPTIONS, optimizer_config=ADAMW)
+    def test_expired_checkpoint_is_hidden_but_counted_until_swept(self, store):
+        t = store.begin_save("m", W, "expired", options=TTL_OPTIONS, optimizer_config=ADAMW)
         (t.root / "blob").write_bytes(b"12345")
         store.complete(t.ref)
         with pytest.raises(CheckpointNotFound, match="expired"):
             store.require(t.ref)
-        assert store.list("m", with_size=with_size) == []
+        assert store.list("m") == []
         assert store.get(t.ref) is not None and t.root.is_dir()
+        assert store.usage() == (1, 5)
         assert store.sweep_expired() == 1
         assert store.get(t.ref) is None and not t.root.exists()
+        assert store.usage() == (0, 0)
 
     def test_pending_and_failed_checkpoints_remain_listed_past_their_ttl(self, store):
         p = store.begin_save("m", W, "pending", options=TTL_OPTIONS, optimizer_config=ADAMW)

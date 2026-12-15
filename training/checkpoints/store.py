@@ -428,15 +428,17 @@ class CheckpointStore:
 
     def usage(self) -> Tuple[int, int]:
         """(count, bytes) over the completed persistent checkpoints of every
-        model. A completed record whose root is gone counts with 0 bytes."""
+        model, including expired records until swept. A completed record
+        whose root is gone counts with 0 bytes."""
         count = 0
         size_bytes = 0
         for model_id in self.model_ids():
-            for item in self.list(model_id, with_size=True):
-                if item["status"] != CheckpointStatus.COMPLETED.value:
+            for rec in self.records(model_id):
+                if rec["ephemeral"] or rec["status"] != CheckpointStatus.COMPLETED.value:
                     continue
+                ref = CheckpointRef.make(rec["model_id"], rec["kind"], rec["name"])
                 count += 1
-                size_bytes += item["size_bytes"] or 0
+                size_bytes += self.size_bytes(ref) or 0
         return count, size_bytes
 
     # deletion ----------------------------------------------------------------

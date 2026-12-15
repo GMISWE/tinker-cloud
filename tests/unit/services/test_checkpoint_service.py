@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from tinkercloud.training.checkpoints import CheckpointKind, CheckpointSaveOptions, CheckpointStore
+from tinkercloud.training.checkpoints import store as store_module
 from tinkercloud.training.services.checkpoint_service import CheckpointService
 from tinkercloud.training.storage.metadata import MetadataStorage
 
@@ -96,3 +97,31 @@ class TestLatest:
         rec["expires_at"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
         store._write(old, rec)
         assert service.latest_checkpoints("run")["last_checkpoint"].tinker_path == ok.uri
+
+    def test_latest_skips_training_checkpoint_that_expires_during_sampler_size_walk(self, store, service, monkeypatch):
+        fallback = _save(store, "run", W, "w1", "2026-01-01T00:00:01")
+        training = _save(store, "run", W, "w2", "2026-01-01T00:00:02")
+        sampler = _save(store, "run", S, "s1", "2026-01-01T00:00:03", b"x")
+
+        class Clock(datetime):
+            current = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current
+
+        monkeypatch.setattr(store_module, "datetime", Clock)
+        assert store.set_ttl(training, 1)
+
+        measure = store.size_bytes
+
+        def size_bytes(ref):
+            size = measure(ref)
+            if ref == sampler:
+                Clock.current += timedelta(seconds=1)
+            return size
+
+        monkeypatch.setattr(store, "size_bytes", size_bytes)
+        latest = service.latest_checkpoints("run")
+        assert latest["last_checkpoint"].tinker_path == fallback.uri
+        assert latest["last_sampler_checkpoint"].tinker_path == sampler.uri
