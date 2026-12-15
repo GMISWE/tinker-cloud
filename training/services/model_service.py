@@ -180,6 +180,7 @@ class ModelService:
                 "base_model": base_model,
                 "lora_config": lora_config,
                 "optimizer_config": optimizer_record,
+                "has_training_requests": False,
                 "created_at": self._creating[model_id],   # create_model runs only inside submit_create's task
             }
             training_clients[model_id] = client_info

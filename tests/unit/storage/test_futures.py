@@ -62,9 +62,9 @@ def test_status_roundtrip_and_stats(store):
     assert store.update_status("r1", "completed", {"metrics": {"grad_norm": 1.0}})
     fut = store.get_future("r1")
     assert fut["status"] == "completed" and fut["result"] == {"metrics": {"grad_norm": 1.0}}
+    assert (fut["model_id"], fut["operation"]) == ("m", "optim_step")
     assert not store.update_status("nope", "failed", {"error": "x"})
     assert store.get_stats()["completed"] == 1
-    assert store.has_training_requests("m") and not store.has_training_requests("other")
 
 
 def test_cache_is_bounded_and_falls_back_to_db(tmp_path):
