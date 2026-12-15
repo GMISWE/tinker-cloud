@@ -20,7 +20,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from ...checkpoints.interchange import ADAPTER_CONFIG_FILE, ADAPTER_WEIGHTS_FILE, hf_adapter_dir
 from ...core.loss_registry import clip_metrics, clip_thresholds
@@ -45,6 +45,8 @@ class MlxHandle(BackendHandle):
     opt: Any = None
     accum: Any = None
     passes: int = 0
+    # the rows of the model's logits, read when the model is adapted; no default, as 0 would refuse every id
+    vocabulary: int = field(kw_only=True)
     # one event per job of this model that the thread holds or runs; set when its caller is gone
     jobs: Set[threading.Event] = field(default_factory=set)
 
@@ -53,10 +55,10 @@ class _Abandoned(Exception):
     """Raised on the MLX thread by a job whose caller was cancelled or whose model was deleted."""
 
 
-def _tokens(datum: Datum) -> List[int]:
+def _tokens(datum: Datum, op: str) -> List[int]:
     model_input = datum.model_input
     if model_input.chunks and any(chunk.type == "image" for chunk in model_input.chunks):
-        raise BackendError("mlx does not train image inputs", backend="mlx", operation="forward_backward")
+        raise BackendError("mlx does not train image inputs", backend="mlx", operation=op)
     if model_input.tokens:
         return list(model_input.tokens)
     if model_input.input_ids:
@@ -73,6 +75,36 @@ def _column(datum: Datum, key: str, op: str) -> List[float]:
     if hasattr(values, "tolist"):
         values = values.tolist()
     return list(values)
+
+
+def _id_error(what: str, values: Sequence[Any], vocabulary: int) -> Optional[str]:
+    """Why `values` are not token ids of a model whose logits have `vocabulary` rows, or None. MLX does not
+    check an index: an id past the rows reads zeros and a negative one counts from the end, and the pass
+    returns a value (the 4-bit Qwen2.5-0.5B scored target 10**7 at -9.98). A loss input's values are
+    List[Any] on the wire, so a value that is not a number is refused first, a bool among them, as
+    SamplingParams.stop_token_ids refuses one (int(True) is token 1). Then the bound is checked on the value as
+    sent, as int() reads -0.5 as token 0; then a value that is not an integer is refused, as int() reads 15.9
+    as token 15."""
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return f"{what} holds token id {value!r}, which is not an integer"
+        if not 0 <= value < vocabulary:
+            return f"{what} holds token id {value}, outside the model's vocabulary of {vocabulary}"
+        if not float(value).is_integer():
+            return f"{what} holds token id {value}, which is not an integer"
+    return None
+
+
+def _token_ids(datum: Datum, vocabulary: int, op: str) -> Tuple[List[int], List[int]]:
+    """The datum's input and target ids, as every route reads them: refused with a BackendError naming `op`
+    and the field when one is not an id of the model."""
+    ids = []
+    for what, values in (("model_input", _tokens(datum, op)), ("target_tokens", _column(datum, "target_tokens", op))):
+        error = _id_error(what, values, vocabulary)
+        if error is not None:
+            raise BackendError(error, backend="mlx", operation=op)
+        ids.append([int(value) for value in values])
+    return ids[0], ids[1]
 
 
 def _memory(exc: BaseException) -> bool:
@@ -205,15 +237,19 @@ class MlxBackend(TrainingBackend[MlxHandle]):
     async def forward(self, handle: MlxHandle, data: List[Datum], loss_fn: str,
                       loss_fn_config: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
         held = self._handle(handle, "forward")
-        loss, outputs, metrics = await self._job(held, "forward", _pass, held, data, loss_fn, loss_fn_config, False)
+        # before the job: a refused request does not wait behind the queued ones
+        ids = [_token_ids(datum, held.vocabulary, "forward") for datum in data]
+        loss, outputs, metrics = await self._job(
+            held, "forward", _pass, held, data, ids, loss_fn, loss_fn_config, False)
         return {"type": "forward", "loss_fn_output_type": loss_fn, "loss_fn_outputs": outputs, "metrics": metrics,
                 "loss": loss}
 
     async def forward_backward(self, handle: MlxHandle, data: List[Datum], loss_fn: str,
                                loss_fn_config: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
         held = self._handle(handle, "forward_backward")
+        ids = [_token_ids(datum, held.vocabulary, "forward_backward") for datum in data]
         loss, outputs, metrics = await self._job(
-            held, "forward_backward", _pass, held, data, loss_fn, loss_fn_config, True)
+            held, "forward_backward", _pass, held, data, ids, loss_fn, loss_fn_config, True)
         return {"loss_fn_output_type": loss_fn, "loss": loss, "metrics": {"loss:sum": loss, **metrics},
                 "loss_fn_outputs": outputs, "deferred": False}
 
@@ -232,10 +268,9 @@ class MlxBackend(TrainingBackend[MlxHandle]):
         held = self._handle(handle, "get_logprobs")
         rows = []
         for datum in data:
-            tokens = _tokens(datum)
             # Entry i scores target i under the input up to and including token i, as the loss does.
             # Without targets there is no such row: the input's own tokens would be scored one position late.
-            chosen = [int(v) for v in _column(datum, "target_tokens", "get_logprobs")]
+            tokens, chosen = _token_ids(datum, held.vocabulary, "get_logprobs")
             if len(chosen) != len(tokens):
                 raise BackendError(
                     f"target_tokens has length {len(chosen)} and the input has length {len(tokens)}",
@@ -259,6 +294,9 @@ class MlxBackend(TrainingBackend[MlxHandle]):
         pinned_version: Optional[int] = None, topk_sample_logprobs: int = 0, topk_prompt_logprobs: int = 0,
     ) -> Dict[str, Any]:
         held = self._handle(handle, "sample")
+        error = _id_error("the prompt", prompt_tokens, held.vocabulary)
+        if error is not None:
+            raise SampleRequestError(error, backend="mlx")
         if topk_sample_logprobs or topk_prompt_logprobs:
             raise SampleRequestError("mlx does not serve top-k logprobs", backend="mlx")
         params = dict(sampling_params or {})
@@ -291,26 +329,29 @@ class MlxBackend(TrainingBackend[MlxHandle]):
         await self._job(held, "load_checkpoint", lambda _abandoned: _load(held, root, optimizer))
 
 
-def _pass(handle: MlxHandle, data: List[Datum], loss_fn: str, loss_fn_config: Optional[Dict[str, float]],
-          accumulate: bool, abandoned: threading.Event):
+def _pass(handle: MlxHandle, data: List[Datum], ids: List[Tuple[List[int], List[int]]], loss_fn: str,
+          loss_fn_config: Optional[Dict[str, float]], accumulate: bool, abandoned: threading.Event):
+    """One forward (accumulate False) or forward_backward pass over `data`, whose input and target ids are
+    `ids`, as _token_ids read them."""
     import mlx.core as mx
     import mlx.nn as nn
     from mlx.utils import tree_map
 
+    op = "forward_backward" if accumulate else "forward"
     if loss_fn not in _LOSS:
-        raise BackendError(f"loss {loss_fn!r} is not served", backend="mlx", operation="forward_backward")
+        raise BackendError(f"loss {loss_fn!r} is not served", backend="mlx", operation=op)
     # LoRA dropout is on only where gradients are taken: the LoRA modules `adapt` builds start in
     # training mode, whatever mode mlx-lm left the base model in.
     handle.model.train(accumulate)
     try:
         if not accumulate:
-            loss, rows, clamped = _batch_loss(handle.model, data, loss_fn, loss_fn_config)
+            loss, rows, clamped = _batch_loss(handle.model, data, ids, loss_fn, loss_fn_config, op)
             mx.eval(loss, rows, clamped)
             return float(loss), _wire(rows), _metrics(loss_fn, loss_fn_config, clamped)
         captured: Dict[str, Any] = {}
 
         def loss_of(model):
-            loss, rows, clamped = _batch_loss(model, data, loss_fn, loss_fn_config)
+            loss, rows, clamped = _batch_loss(model, data, ids, loss_fn, loss_fn_config, op)
             captured["rows"], captured["clamped"] = rows, clamped
             return loss
 
@@ -320,7 +361,7 @@ def _pass(handle: MlxHandle, data: List[Datum], loss_fn: str, loss_fn_config: Op
         raise
     except Exception as exc:
         if _memory(exc):
-            raise BackendError("out of memory", backend="mlx", operation="forward_backward", original_error=exc) from exc
+            raise BackendError("out of memory", backend="mlx", operation=op, original_error=exc) from exc
         raise
     loss = float(loss)
     if abandoned.is_set():
@@ -342,12 +383,13 @@ def _adapted(model_id: str, model, tokenizer, spec: LoraSpec, base_model: str, c
 
     adapt(model, spec)
     mx.eval(model.parameters())   # the new LoRA factors are lazy until here; see the module docstring
+    vocabulary = int(model(mx.array([[0]])).shape[-1])
     opt = optim.AdamW(
         learning_rate=1e-4, betas=[0.9, 0.95], eps=1e-12, weight_decay=0.0, bias_correction=True,
     )
     return MlxHandle(
         model_id=model_id, backend_type="mlx", spec=spec, model=model, tokenizer=tokenizer, opt=opt,
-        hf_path=base_model, context_length=context_length, max_topk_logprobs=0,
+        hf_path=base_model, context_length=context_length, max_topk_logprobs=0, vocabulary=vocabulary,
     )
 
 
@@ -398,26 +440,26 @@ def _grad_norm(grads) -> float:
     return float(norm)
 
 
-def _batch_loss(model, data: List[Datum], loss_fn: str, loss_fn_config: Optional[Dict[str, float]]):
+def _batch_loss(model, data: List[Datum], ids: List[Tuple[List[int], List[int]]], loss_fn: str,
+                loss_fn_config: Optional[Dict[str, float]], op: str):
     import mlx.core as mx
 
     total = mx.array(0.0)
     clamped = mx.array(0)
     outputs = []
-    keys = _CE_KEYS if loss_fn == "cross_entropy" else _RL_KEYS
-    for datum in data:
-        tokens = _tokens(datum)
-        columns = {key: _column(datum, key, "forward_backward") for key in keys}
+    keys = [key for key in (_CE_KEYS if loss_fn == "cross_entropy" else _RL_KEYS) if key != "target_tokens"]
+    for datum, (tokens, target_ids) in zip(data, ids):
+        columns = {"target_tokens": target_ids, **{key: _column(datum, key, op) for key in keys}}
         width = len(tokens)
         for key, values in columns.items():
             if len(values) != width:
                 raise BackendError(
                     f"{key} has length {len(values)} and the input has length {width}",
-                    backend="mlx", operation="forward_backward",
+                    backend="mlx", operation=op,
                 )
         logits = model(mx.array(tokens)[None])
         logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
-        targets = mx.array(columns["target_tokens"], dtype=mx.int32)
+        targets = mx.array(target_ids, dtype=mx.int32)
         chosen = logprobs[0, mx.arange(width), targets]
         if loss_fn == "cross_entropy":
             weights = mx.array(columns["weights"])
