@@ -190,9 +190,10 @@ class RetrieveFutureRequest(BaseModel):
 class SamplingParams(BaseModel):
     """Sampling parameters for text generation."""
 
-    temperature: float = Field(default=0.7, ge=0.0, le=2.0, description="Sampling temperature")
-    top_p: float = Field(default=0.9, gt=0.0, le=1.0, description="Top-p (nucleus) sampling")
-    top_k: int = Field(default=50, ge=-1, description="Top-k sampling (-1 for no limit)")
+    # The defaults are the SDK's (tinker.types.SamplingParams): a body that leaves one out samples as the SDK would.
+    temperature: float = Field(default=1.0, ge=0.0, le=2.0, description="Sampling temperature")
+    top_p: float = Field(default=1.0, gt=0.0, le=1.0, description="Top-p (nucleus) sampling")
+    top_k: int = Field(default=-1, ge=-1, description="Top-k sampling (-1 for no limit)")
     # Required: the SDK drops a None max_tokens on the wire, and a server default
     # silently truncated every turn to 256; no cap — the model context is the
     # only limit, enforced per request (SampleRequestError) against the engine.
