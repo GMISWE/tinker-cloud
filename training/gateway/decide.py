@@ -16,6 +16,7 @@ from pydantic import ValidationError
 
 from ..models.requests import CreateModelRequest, LoadWeightsRequest
 from ..config import EnginesTable, one_engine
+from ..storage.futures import FuturesStorage
 from ..utils.auth import key_matches
 from ..utils.helpers import (BASE_MODEL_HEADER, BASE_MODEL_SAMPLING_UNSUPPORTED, MODEL_ID_HEADER, PINNED_VERSION_HEADER,
                              create_via_load_id, engine_name_of, is_create_via_load_id, mint_id)
@@ -31,6 +32,7 @@ PUBLIC_PATHS = frozenset({
 })
 PUBLIC_PREFIXES = ("/api/v1/external_weights/",)   # signed URLs carry their own token
 CREATE_MODEL = "/api/v1/create_model"
+MODEL_SEQUENCE_CONFLICT = "model_seq_id {} is already used by another create"
 LOAD_WEIGHTS = "/api/v1/load_weights"
 SAMPLE_OPS = frozenset({"/api/v1/asample", "/api/v1/sample", "/api/v1/create_sampling_client"})
 RETRIEVE_FUTURES = "/api/v1/retrieve_futures"
@@ -51,6 +53,7 @@ class ModelRecord:
     session_id: str
     model_seq_id: int
     base_model: Optional[str]   # None: a create-via-load that names none (the checkpoint's)
+    create_hash: Optional[str] = None   # create-via-load compares its body on the engine
 
 
 @dataclass(frozen=True)
@@ -110,6 +113,10 @@ class Decider:
         content_type = _header(headers, b"content-type")
         content_encoding = _header(headers, b"content-encoding")
         doc = routing.json_doc(content_type, content_encoding, body) if body is not None and routing.reads_body(path) else None
+        if path == CREATE_MODEL and doc is not None:
+            create = self._create_model(doc)
+            if create is not None:
+                return create
         target = self._target(path, query, content_type, content_encoding, body, doc)
         if isinstance(target, Reject):
             return target
@@ -117,8 +124,6 @@ class Decider:
         if doc is None:
             return Route(engine, add)
         # `doc` is the SDK's body as sent; what a missing key means is each branch's to say
-        if path == CREATE_MODEL:
-            return self._create_model(engine, doc)
         if path == LOAD_WEIGHTS and "session_id" in doc:
             return self._create_via_load(engine, doc)
         if path in DROP_MODEL_OPS:
@@ -259,20 +264,36 @@ class Decider:
             return Reject(410, session.finished_message())
         return None
 
-    def _create_model(self, engine: EngineRow, doc: dict) -> Union[Route, Reject]:
-        """The gateway mints the model id and records the model before the engine sees the request;
-        the engine creates the model under that id. The body is read with the engine's own request
-        model, so what the engine would accept is recorded and what it would refuse is its 422, as today."""
+    def _create_model(self, doc: dict) -> Optional[Union[Route, Reject]]:
+        """Resolve an existing sequence before choosing an engine for a new create. An invalid body
+        has no reservation; let the usual route carry it to the engine's request validation."""
         try:
             req = CreateModelRequest.model_validate(doc)
         except ValidationError:
-            return Route(engine, [])
+            return None
         rejected = self.inactive_session(req.session_id)
         if rejected is not None:
             return rejected
-        model_id = mint_id("model", engine.name)
+        create_hash = FuturesStorage.payload_hash(req.model_dump())
+        rows = self._sessions.models_at_sequence(req.session_id, req.model_seq_id)
+        if rows:
+            if len(rows) != 1 or rows[0][1] != create_hash:
+                return Reject(409, MODEL_SEQUENCE_CONFLICT.format(req.model_seq_id))
+            [(model_id, _)] = rows
+            name = engine_name_of(model_id)
+            if name is None:
+                raise RuntimeError(f"Reserved create_model ID {model_id!r} names no engine")
+            engine = self.current_row(name)
+            if engine is None or not engine.up:
+                return Reject(503, f"engine {name!r}, which took model_seq_id {req.model_seq_id}, is not up")
+        else:
+            target = self.base_model_engine(req.base_model)
+            if isinstance(target, Reject):
+                return target
+            engine = target
+            model_id = mint_id("model", engine.name, key=create_via_load_id(req.session_id, req.model_seq_id).encode())
         return Route(engine, [(_MODEL_ID_HEADER, model_id.encode())],
-                     record=ModelRecord(model_id, req.session_id, req.model_seq_id, req.base_model))
+                     record=ModelRecord(model_id, req.session_id, req.model_seq_id, req.base_model, create_hash))
 
     def _create_via_load(self, engine: EngineRow, doc: dict) -> Union[Route, Reject]:
         """A load addressed by session creates its model: the SDK derives the id

@@ -1,8 +1,6 @@
 """Create-via-load on the engine: the SDK resends a request whose answer it lost, so the same load again is
 answered with the first one's future, while that create is held in the queue and after it has run, and the
 backend creates the model once; another load naming the model is refused."""
-import http.server
-import socketserver
 import sqlite3
 import threading
 import time
@@ -14,6 +12,7 @@ import pytest
 from tests.datums import ce_datum
 
 from .support import SOURCE, done as _done, engine as _engine, own_dir, traced
+from .support import GatewayStub
 
 
 def _creates(tmp):
@@ -50,50 +49,12 @@ def test_a_retried_create_via_load_is_the_first_requests_future(tmp_path):
     assert _creates(tmp_path) == [SOURCE, "s:train:1"]
 
 
-class _Gateway(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    """The gateway's control face as the engine sees it: every call answered 200, each `model_failed`
-    (DELETE /engines/<name>/models/<id>) recorded, and the reply to the first one held while `hold` is set."""
-    daemon_threads = True
-
-    def __init__(self, path: str) -> None:
-        self.reports: list = []
-        self.hold = threading.Event()
-        self.released = threading.Event()
-        super().__init__(path, _GatewayHandler)
-
-
-class _GatewayHandler(http.server.BaseHTTPRequestHandler):
-    server: _Gateway
-
-    def _answer(self) -> None:
-        length = int(self.headers.get("content-length") or 0)   # a bodiless DELETE carries no content-length
-        self.rfile.read(length)
-        if self.command == "DELETE" and "/models/" in self.path:
-            self.server.reports.append(self.path.rsplit("/", 1)[1])
-            if len(self.server.reports) == 1 and self.server.hold.is_set():
-                self.server.released.wait(timeout=30)
-        body = b"{}"
-        self.send_response(200)
-        self.send_header("content-type", "application/json")
-        self.send_header("content-length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    do_GET = do_POST = do_DELETE = _answer
-
-    def address_string(self) -> str:   # a unix socket has no peer address
-        return "engine"
-
-    def log_message(self, format, *args) -> None:
-        pass
-
-
 def test_a_resend_with_the_failed_create_report_in_flight_reports_too(tmp_path):
     """The failed create is marked on its future before it is reported. A resend that arrives while the
     first report's answer is still on its way (the gateway already dropped the row, the resend recorded
     it again, the future is still pending) reports too, so the row goes again."""
     gw_sock = tmp_path / "gw.sock"
-    gateway = _Gateway(str(gw_sock))
+    gateway = GatewayStub(str(gw_sock))
     threading.Thread(target=gateway.serve_forever, daemon=True).start()
     try:
         with _engine(tmp_path, gw_sock) as (c, path):

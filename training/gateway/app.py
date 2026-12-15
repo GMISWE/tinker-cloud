@@ -57,7 +57,7 @@ from ..models.responses import (
 )
 from ..utils.helpers import BASE_MODEL_SAMPLING_UNSUPPORTED, valid_engine_name
 from . import routing
-from .decide import Decider, Headers, Reject, Route
+from .decide import MODEL_SEQUENCE_CONFLICT, Decider, Headers, Reject, Route
 from .sockets import refuses
 from .forward import Body, EngineNotConnected, EngineResponse, EngineUnreachable, Pool, forward
 from .reaper import ModelReaper
@@ -202,10 +202,14 @@ class Gateway:
             return _create_in_progress(decision.drop_model, path)
         if decision.record is not None:
             r = decision.record
-            duplicate = self.store.add_model(r.session_id, r.model_id, r.model_seq_id, r.base_model, decision.engine.name)
-            if duplicate is not None:
-                return _error(400, f"model_seq_id {r.model_seq_id} is already used by model {duplicate}", path)
+            reserved_id = self.store.add_model(r.session_id, r.model_id, r.model_seq_id, r.base_model,
+                                               decision.engine.name, r.create_hash)
+            if reserved_id is None:
+                return _error(409, MODEL_SEQUENCE_CONFLICT.format(r.model_seq_id), path)
+            if reserved_id != r.model_id:
+                return _error(503, f"route changed for model_seq_id {r.model_seq_id}; retry on its reserved engine", path)
         accepted: Optional[bool] = None   # the engine's answer to a create this request recorded; None: none came
+        not_connected = False
         gone = False                      # the engine's answer confirms the delete this request carried
         send = functools.partial(forward, self.pool.client_for(decision.engine), method, routing.wire_path(path), query, headers,
                                  decision.add_headers, body)
@@ -216,6 +220,7 @@ class Gateway:
                 resp, gone = await _send_delete(self.store, decision.drop_model, send)
             accepted = 200 <= resp.status < 300
         except EngineUnreachable as exc:
+            not_connected = isinstance(exc, EngineNotConnected)
             if _caused_by(exc, ClientDisconnect):
                 raise                 # the SDK left mid-body: the engine is fine and nobody is left to answer
             logger.warning("Engine %s unreachable for %s %s: %s", decision.engine.name, method, path, exc)
@@ -224,7 +229,7 @@ class Gateway:
                 again = self.decider.decide(path, query, headers, body if isinstance(body, bytes) else None)
                 if isinstance(again, Reject) and again.status == 404:
                     return _error(again.status, again.message, path)
-                if isinstance(exc, EngineNotConnected) and isinstance(again, Route) \
+                if not_connected and isinstance(again, Route) \
                         and decision.record is None and decision.drop_model is None:
                     # nothing reached the dead engine, the body included: the next engine takes the request.
                     # Each pass marks one engine DOWN, so this ends.
@@ -233,7 +238,7 @@ class Gateway:
             return _error(503, f"engine {decision.engine.name} unreachable: {exc}", path)
         finally:
             if decision.record is not None:   # a refused create drops the row, unless another request made the model
-                self.store.settle_model(decision.record.model_id, accepted)
+                self.store.settle_model(decision.record.model_id, accepted, not_connected=not_connected)
         if decision.drop_model is not None and gone:
             self.store.remove_model(decision.drop_model)
         elif decision.drop_model is not None and resp.status == 404:   # a create for the id began after the send
