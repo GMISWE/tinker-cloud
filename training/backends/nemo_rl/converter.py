@@ -6,9 +6,9 @@ RL path (ClippedPGLossFn):
   model_input.tokens + target_tokens[-1] → input_ids  [B, S]  (reconstructed)
   mask (right-aligned)                   → token_mask [B, S]
   advantages (right-aligned)             → advantages [B, S]
-  log_probs (right-aligned)              → prev_logprobs [B, S]
+  logprobs (right-aligned)               → prev_logprobs [B, S]
   rollout_log_probs (right-aligned)      → generation_logprobs [B, S]
-  ref_log_probs (right-aligned)          → reference_policy_logprobs [B, S]
+  ref_logprobs (right-aligned)           → reference_policy_logprobs [B, S]
   (computed)                             → input_lengths [B]
   (all ones)                             → sample_mask   [B]
 
@@ -53,7 +53,7 @@ class NemoRLDataConverter(DataConverter):
         if not data:
             return self._empty_batched_data_dict()
 
-        full_tokens_B = [_full_sequence_tokens(datum) for datum in data]
+        full_tokens_B = [tokens for tokens, _ in map(_full_sequence_tokens, data)]
         max_seq_len = max(len(t) for t in full_tokens_B)
         batch_size = len(data)
 
@@ -101,9 +101,9 @@ class NemoRLDataConverter(DataConverter):
         if loss_fn == "cross_entropy":
             return self._forward_backward_sft(data, image_preprocessor)
 
-        full_tokens_B = [_full_sequence_tokens(datum) for datum in data]
+        sequences = [_full_sequence_tokens(datum) for datum in data]
 
-        max_seq_len = max((len(t) for t in full_tokens_B), default=0)
+        max_seq_len = max(len(tokens) for tokens, _ in sequences)
         batch_size = len(data)
 
         input_ids = torch.zeros(batch_size, max_seq_len, dtype=torch.long)
@@ -115,7 +115,7 @@ class NemoRLDataConverter(DataConverter):
         reference_policy_logprobs = torch.zeros(batch_size, max_seq_len, dtype=torch.float32)
         sample_mask = torch.ones(batch_size, dtype=torch.float32)
 
-        for i, (datum, full_tokens) in enumerate(zip(data, full_tokens_B)):
+        for i, (datum, (full_tokens, appended_target)) in enumerate(zip(data, sequences)):
             seq_len = len(full_tokens)
             input_ids[i, :seq_len] = full_tokens
             input_lengths[i] = seq_len
@@ -129,20 +129,20 @@ class NemoRLDataConverter(DataConverter):
                     seq_len, int(masks.sum().item()),
                 )
 
-            target_tokens = _extract_target_tokens(datum)
-            bound, unit = (seq_len, "tokens") if target_tokens is None else (len(target_tokens), "target positions")
-            for field_name, dest in (
+            bound, unit = (seq_len - 1, "target positions") if appended_target else (seq_len, "tokens")
+            for name, dest in (
                 ("advantages", advantages),
-                ("log_probs", prev_logprobs),
+                ("logprobs", prev_logprobs),
                 ("rollout_log_probs", generation_logprobs),
-                ("ref_log_probs", reference_policy_logprobs),
+                ("ref_logprobs", reference_policy_logprobs),
             ):
-                values = _extract_field(datum, field_name)
-                if values is not None:
-                    if len(values) > bound:
-                        name = _FIELD_NAME_MAP.get(field_name, field_name)
-                        raise ValueError(f"datum {i}: {name} has {len(values)} entries for {bound} {unit}")
-                    _place_right_aligned(dest[i], values, seq_len)
+                tensor = datum.loss_fn_inputs.get(name)
+                if tensor is None:
+                    continue
+                values = torch.tensor(tensor.values, dtype=torch.float32)
+                if len(values) > bound:
+                    raise ValueError(f"datum {i}: {name} has {len(values)} entries for {bound} {unit}")
+                _place_right_aligned(dest[i], values, seq_len)
 
         from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
@@ -482,24 +482,13 @@ def _extract_loss_masks(datum: Datum, seq_len: int) -> torch.Tensor:
     return masks[:seq_len]
 
 
-# Mapping from converter field names to SDK dict key names
-_FIELD_NAME_MAP = {
-    "advantages": "advantages",
-    "log_probs": "logprobs",          # converter name -> SDK dict "logprobs"
-    "ref_log_probs": "ref_logprobs",  # converter name -> SDK dict "ref_logprobs"
-    # "rollout_log_probs" has no SDK dict equivalent — generation logprobs are
-    # computed by the sampling service, not passed in forward_backward requests.
-}
-
-
-def _full_sequence_tokens(datum: Datum) -> torch.Tensor:
-    """Full unshifted sequence: appends target_tokens[-1] when the datum is
-    pre-shifted (wire format)."""
+def _full_sequence_tokens(datum: Datum) -> tuple[torch.Tensor, bool]:
+    """The full sequence and whether it needed an appended target from the wire datum."""
     tokens = _extract_tokens(datum)
     target_tokens = _extract_target_tokens(datum)
     if target_tokens is not None and len(target_tokens) > 0:
-        return torch.cat([tokens, target_tokens[-1:]])
-    return tokens
+        return torch.cat([tokens, target_tokens[-1:]]), True
+    return tokens, False
 
 
 def _place_right_aligned(row: torch.Tensor, values: torch.Tensor, seq_len: int) -> None:
@@ -508,15 +497,6 @@ def _place_right_aligned(row: torch.Tensor, values: torch.Tensor, seq_len: int) 
     n = min(len(values), seq_len)
     if n > 0:
         row[seq_len - n:seq_len] = values[-n:]
-
-
-def _extract_field(datum: Datum, field_name: str) -> Optional[torch.Tensor]:
-    """A per-token float tensor from loss_fn_inputs (unresized), or None when
-    the client did not send that input."""
-    tensor = datum.loss_fn_inputs.get(_FIELD_NAME_MAP.get(field_name, field_name))
-    if tensor is None:
-        return None
-    return torch.tensor(tensor.values, dtype=torch.float32)
 
 
 def _extract_target_tokens(datum: Datum) -> Optional[torch.Tensor]:

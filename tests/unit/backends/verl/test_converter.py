@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from tinkercloud.training.backends.verl.converter import VerlDataConverter
-from tinkercloud.training.models.requests import Datum
+from tinkercloud.training.models.requests import Datum, TensorData
 
 from tests.datums import rl_datum
 
@@ -76,6 +76,17 @@ def test_rl_inputs_of_another_length_than_the_target_count_are_refused(field, co
     datum.loss_fn_inputs[field].values = [0.5] * count
     with pytest.raises(ValueError, match=f"datum 0: {field} has {count} entries for 3 target positions"):
         convert([datum], "importance_sampling")
+
+
+@pytest.mark.parametrize("field", ["advantages", "logprobs", "log_probs"])
+@pytest.mark.parametrize("forward_only", [True, False], ids=["forward", "cross-entropy"])
+def test_forward_and_cross_entropy_ignore_rl_input_lengths(field, forward_only):
+    datum = nk_datum([5, 6, 7], [6, 7, 9], [1.0, 0.0, 2.0])
+    datum.loss_fn_inputs[field] = TensorData(data=[0.5, 0.5])
+    out = VerlDataConverter().forward_to_backend([datum], None) if forward_only else convert([datum])
+    assert out["input_ids"].tolist() == [[5, 6, 7, 9]]
+    assert out["weights"].tolist() == [[1.0, 0.0, 2.0]]
+    assert "advantages" not in out and "old_log_probs" not in out
 
 
 def test_datums_of_different_k_in_one_call_are_refused():

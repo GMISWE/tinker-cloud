@@ -12,7 +12,7 @@ HAS_NEMO_RL = importlib.util.find_spec("nemo_rl") is not None
 
 
 @pytest.fixture
-def sft_converter(monkeypatch):
+def cpu_converter(monkeypatch):
     from tinkercloud.training.backends.nemo_rl.converter import NemoRLDataConverter
     if not HAS_NEMO_RL:
         # Conversion only needs the dict interface, not NeMo's distributed methods.
@@ -25,22 +25,40 @@ def sft_converter(monkeypatch):
     ("target_tokens", 0), ("target_tokens", 2), ("target_tokens", 4),
     ("weights", 0), ("weights", 2), ("weights", 4),
 ])
-def test_sft_rejects_mismatched_lengths(sft_converter, field, count):
+def test_sft_rejects_mismatched_lengths(cpu_converter, field, count):
     datum = ce_datum([10, 20, 30], [20, 30, 40], [1.0, 1.0, 1.0])
     datum.loss_fn_inputs[field].values = [1] * count
     with pytest.raises(ValueError, match=f"datum 1: {field} has {count} entries for 3 tokens"):
-        sft_converter.forward_backward_to_backend([ce_datum([1]), datum], "cross_entropy", {})
+        cpu_converter.forward_backward_to_backend([ce_datum([1]), datum], "cross_entropy", {})
 
 
-@pytest.mark.parametrize("field", ["advantages", "logprobs", "ref_logprobs"])
-def test_rl_rejects_more_entries_than_target_positions(sft_converter, field):
-    """4 entries for 3 targets fit the rebuilt sequence of 4 tokens: a bound by the sequence took them and
-    the loss's [:, 1:] dropped the first. 3 entries pass."""
-    datum = rl_datum([10, 20, 30], [20, 30, 40], [-1.0] * 3, [1.0] * 3, ref_logprobs=[-1.0] * 3)
-    sft_converter.forward_backward_to_backend([datum], "importance_sampling", {})
-    datum.loss_fn_inputs[field].values = [0.5] * 4
-    with pytest.raises(ValueError, match=f"datum 0: {field} has 4 entries for 3 target positions"):
-        sft_converter.forward_backward_to_backend([datum], "importance_sampling", {})
+@pytest.mark.parametrize("field,column", [
+    ("advantages", "advantages"), ("logprobs", "prev_logprobs"),
+    ("ref_logprobs", "reference_policy_logprobs"), ("rollout_log_probs", "generation_logprobs"),
+])
+@pytest.mark.parametrize("targets,overlong", [
+    pytest.param([20, 30, 40], 4, id="shifted"),
+    pytest.param([20, 30, 40, 50, 60], 5, id="extra-target-ids"),
+    pytest.param([], 4, id="empty-targets"),
+    pytest.param(None, 4, id="no-targets"),
+])
+def test_rl_bounds_follow_the_rebuilt_sequence(cpu_converter, field, column, targets, overlong):
+    """Extra target IDs cannot raise the bound; an empty target tensor cannot lower it."""
+    datum = rl_datum([10, 20, 30], targets or [], [-1.0] * 3, [1.0] * 3,
+                     ref_logprobs=[-1.0] * 3, rollout_log_probs=[-1.0] * 3)
+    if targets is None:
+        del datum.loss_fn_inputs["target_tokens"]
+
+    datum.loss_fn_inputs[field].values = [0.25, 0.5, 0.75]
+    out = cpu_converter.forward_backward_to_backend([datum], "importance_sampling", {})
+    tokens = [10, 20, 30] + (targets[-1:] if targets else [])
+    assert out["input_ids"].tolist() == [tokens]
+    assert out[column].tolist() == [[0.0, 0.25, 0.5, 0.75] if targets else [0.25, 0.5, 0.75]]
+
+    datum.loss_fn_inputs[field].values = [0.5] * overlong
+    unit = "target positions" if targets else "tokens"
+    with pytest.raises(ValueError, match=f"datum 0: {field} has {overlong} entries for 3 {unit}"):
+        cpu_converter.forward_backward_to_backend([datum], "importance_sampling", {})
 
 
 @pytest.mark.parametrize("model_input", [
@@ -48,10 +66,10 @@ def test_rl_rejects_more_entries_than_target_positions(sft_converter, field):
     {"input_ids": [10, 20, 30]},
     {"chunks": [{"tokens": [10]}, {"tokens": [20, 30]}]},
 ])
-def test_sft_preserves_weights_and_batch_padding(sft_converter, model_input):
+def test_sft_preserves_weights_and_batch_padding(cpu_converter, model_input):
     datum = ce_datum([10, 20, 30], [20, 30, 40], [0.0, 0.5, -0.25])
     datum.model_input = ModelInput.model_validate(model_input)
-    result = sft_converter.forward_backward_to_backend(
+    result = cpu_converter.forward_backward_to_backend(
         [datum, ce_datum([50], [60], [1.0])], "cross_entropy", {},
     )
     assert result["input_ids"].tolist() == [[10, 20, 30, 40], [50, 60, 0, 0]]
@@ -61,10 +79,10 @@ def test_sft_preserves_weights_and_batch_padding(sft_converter, model_input):
 
 
 @pytest.mark.parametrize("missing", ["target_tokens", "weights"])
-def test_sft_keeps_missing_field_behavior(sft_converter, missing):
+def test_sft_keeps_missing_field_behavior(cpu_converter, missing):
     datum = ce_datum([10, 20, 30], [20, 30, 40], [0.5, 1.0, 0.0])
     del datum.loss_fn_inputs[missing]
-    result = sft_converter.forward_backward_to_backend([datum], "cross_entropy", {})
+    result = cpu_converter.forward_backward_to_backend([datum], "cross_entropy", {})
     if missing == "weights":
         assert result["token_mask"].tolist() == [[0.0, 1.0, 1.0, 1.0]]
         assert result["sample_mask"].tolist() == [1.0]
@@ -74,7 +92,7 @@ def test_sft_keeps_missing_field_behavior(sft_converter, missing):
 
 
 @pytest.mark.parametrize("count", [3, 4, 5])
-def test_sft_counts_expanded_image_tokens(sft_converter, count):
+def test_sft_counts_expanded_image_tokens(cpu_converter, count):
     datum = ce_datum([10, 20], [0, 0, 20, 30], [0.0] * count)
     datum.model_input = ModelInput.model_validate({"chunks": [
         {"tokens": [10]}, {"type": "image", "expected_tokens": 2}, {"tokens": [20]},
@@ -82,11 +100,11 @@ def test_sft_counts_expanded_image_tokens(sft_converter, count):
     image_preprocessor = SimpleNamespace(image_token_id=99)
     if count != 4:
         with pytest.raises(ValueError, match=f"datum 0: weights has {count} entries for 4 tokens"):
-            sft_converter.forward_backward_to_backend(
+            cpu_converter.forward_backward_to_backend(
                 [datum], "cross_entropy", {}, image_preprocessor=image_preprocessor,
             )
     else:
-        result = sft_converter.forward_backward_to_backend(
+        result = cpu_converter.forward_backward_to_backend(
             [datum], "cross_entropy", {}, image_preprocessor=image_preprocessor,
         )
         assert result["input_ids"].tolist() == [[10, 99, 99, 20, 30]]
