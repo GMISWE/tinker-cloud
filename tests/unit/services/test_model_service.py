@@ -10,6 +10,7 @@ import pytest
 
 from tinkercloud.training.backends.base import BackendError
 from tinkercloud.training.backends.fake.backend import FakeBackend
+from tinkercloud.training.core.model_state import ModelNotFound
 from tinkercloud.training.models.requests import OptimizerConfig
 from tinkercloud.training.services.model_service import CreateInProgress, ModelService
 from tinkercloud.training.storage.metadata import MetadataStorage
@@ -237,7 +238,7 @@ def test_a_create_that_failed_is_an_unknown_model_to_delete(make_service, tmp_pa
             lambda: _create_model(service, storage, clients, runs))
     with pytest.raises(BackendError, match="failed by"):
         asyncio.run(queued[0]())
-    with pytest.raises(KeyError):
+    with pytest.raises(ModelNotFound):
         asyncio.run(service.delete_model("m", clients, storage))
 
 
@@ -251,7 +252,7 @@ def test_a_submit_that_raises_leaves_the_model_unknown_to_delete(make_service, t
 
     with pytest.raises(sqlite3.OperationalError):
         _submit(service, create_task, lambda: None)
-    with pytest.raises(KeyError):
+    with pytest.raises(ModelNotFound):
         asyncio.run(service.delete_model("m", {}, MetadataStorage(tmp_path / "meta")))
 
 
@@ -260,7 +261,7 @@ def test_a_resend_answered_by_an_earlier_request_adds_no_mark(make_service, tmp_
     would outlive that request's create, which clears only once."""
     service = make_service()
     assert _submit(service, lambda **_: "earlier", lambda: None) == "earlier"
-    with pytest.raises(KeyError):
+    with pytest.raises(ModelNotFound):
         asyncio.run(service.delete_model("m", {}, MetadataStorage(tmp_path / "meta")))
 
 

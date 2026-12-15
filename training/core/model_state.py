@@ -10,6 +10,14 @@ from typing import Any, Dict, Optional
 from fastapi import HTTPException
 
 
+class ModelNotFound(LookupError):
+    """A model or training run this engine does not hold. api.py answers it 404 at a route, and a queued
+    task's failed future carries its message; both read str(), which for a KeyError would be the repr."""
+
+    def __init__(self, model_id: str, what: str = "Model"):
+        super().__init__(f"{what} {model_id} not found")
+
+
 def failure_of(training_clients: Dict[str, Dict[str, Any]], model_id: str) -> Optional[str]:
     """Why `model_id` failed, as its backend recorded it; None for a model whose state is known good
     and for one this engine does not hold (not created yet, or deleted)."""
@@ -35,6 +43,6 @@ def serving_model(training_clients: Dict[str, Dict[str, Any]], model_id: str) ->
     """The registry entry of a model that takes requests: 404 for a model this engine does not
     hold, 410 for a failed one."""
     if model_id not in training_clients:
-        raise HTTPException(status_code=404, detail=f"Model {model_id} not found")
+        raise ModelNotFound(model_id)
     refuse_failed(training_clients, model_id)
     return training_clients[model_id]
