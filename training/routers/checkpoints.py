@@ -275,8 +275,8 @@ async def load_weights(
         return await _create_via_load(request, http_request, service, model_service, task_manager, futures_storage,
                                       metadata_storage, training_clients, training_runs_metadata, store)
     assert request.model_id is not None  # creates() is False only with model_id set
-    serving_model(training_clients, request.model_id)
-    if futures_storage.has_training_requests(request.model_id):
+    client_info = serving_model(training_clients, request.model_id)
+    if client_info["has_training_requests"]:
         raise HTTPException(
             status_code=400,
             detail=f"LoadWeights is not permitted with seq_id {request.seq_id}: the model has already "
@@ -287,7 +287,7 @@ async def load_weights(
     try:   # one optimizer family per model, for life
         if request.optimizer_config is not None:
             request.optimizer_config.check()
-        service.require_load_family(training_clients[request.model_id], ref, request.optimizer, request.optimizer_config)
+        service.require_load_family(client_info, ref, request.optimizer, request.optimizer_config)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     request_id = generate_request_id()

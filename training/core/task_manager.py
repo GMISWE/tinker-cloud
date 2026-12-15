@@ -62,7 +62,7 @@ class TaskManager:
 
         Args:
             futures_storage: Storage backend for task status tracking
-            training_clients: The engine's model registry, read for a model's failure
+            training_clients: The engine's model registry, tracking training submissions and model failures
         """
         self.futures_storage = futures_storage
         self.training_clients = training_clients
@@ -120,6 +120,10 @@ class TaskManager:
         )
         if owner != request_id:
             return owner
+        # A filed pass or step rules out load_weights for the model's lifetime, even
+        # while the task is queued and after cleanup removes its finished future.
+        if operation in FORWARD_BACKWARD_OPERATIONS or operation == "optim_step":
+            self.training_clients[model_id]["has_training_requests"] = True
         kind = ordering.KINDS.get(operation)
         # The unload of a failed model runs and answers for itself; every other request of one
         # answers with the model's failure.

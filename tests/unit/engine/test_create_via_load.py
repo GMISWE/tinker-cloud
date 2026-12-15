@@ -9,6 +9,10 @@ import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
+from tests.datums import ce_datum
+
 from .support import SOURCE, done as _done, engine as _engine, own_dir, traced
 
 
@@ -132,6 +136,24 @@ def test_a_resend_after_a_cleanup_of_futures_is_still_the_first_request(tmp_path
         hold.unlink()
         _done(c, first)
     assert _creates(tmp_path) == [SOURCE, "s:train:1"]
+
+
+@pytest.mark.parametrize("operation", ["forward", "forward_backward", "optim_step"])
+def test_cleanup_does_not_make_a_trained_model_loadable_again(tmp_path, operation):
+    """Once the last training future aged out, an ordinary load could replace the live model's weights."""
+    with _engine(tmp_path) as (c, path):
+        created = _done(c, c.post("/api/v1/load_weights", json={"session_id": "s", "model_seq_id": 1, "path": path}))
+        model_id = created["model_id"]
+        body = {"adam_params": {}} if operation == "optim_step" else {
+            f"{operation}_input": {"data": [ce_datum([1, 2]).model_dump(by_alias=True)]}}
+        submitted = c.post(f"/api/v1/{operation}", json={"model_id": model_id, "seq_id": 1, **body})
+        _done(c, submitted)
+        _age_future(tmp_path, submitted.json()["request_id"])
+        cleanup = c.post("/api/v1/cleanup_futures", json={"max_age_hours": 3})
+        assert cleanup.status_code == 200 and cleanup.json()["futures_cleaned"] == 1, cleanup.text
+        load = c.post("/api/v1/load_weights", json={"model_id": model_id, "seq_id": 2, "path": path})
+        assert load.status_code == 400 and "already trained" in load.json()["error"], load.text
+    assert traced(tmp_path, "load_checkpoint") == [model_id]
 
 
 def test_a_resend_after_delete_of_the_model_is_refused_naming_the_deletion(tmp_path):

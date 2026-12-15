@@ -74,7 +74,6 @@ class FuturesStorage:
     """Thread-safe futures store: SQLite of record, bounded memory cache in front."""
 
     CACHE_SIZE = 512
-    TRAINING_OPERATIONS = ("forward", "forward_backward", "optim_step")
 
     def __init__(self, db_path: Path, cache_size: int = CACHE_SIZE):
         self.db_path = db_path
@@ -287,16 +286,6 @@ class FuturesStorage:
         with self._lock:
             rows = self._conn.execute(query, params).fetchall()
         return [self._row_to_future(r) for r in rows]
-
-    def has_training_requests(self, model_id: str) -> bool:
-        """True once the model has seen any forward / forward_backward / optim_step."""
-        placeholders = ",".join("?" * len(self.TRAINING_OPERATIONS))
-        with self._lock:
-            row = self._conn.execute(
-                f"SELECT 1 FROM futures WHERE model_id = ? AND operation IN ({placeholders}) LIMIT 1",
-                (model_id, *self.TRAINING_OPERATIONS),
-            ).fetchone()
-        return row is not None
 
     def cleanup_old_futures(self, max_age_hours: int = 24) -> int:
         """Delete futures finished more than `max_age_hours` ago, using `updated_at`; returns the count.
