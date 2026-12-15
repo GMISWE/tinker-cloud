@@ -485,13 +485,21 @@ def _draw(token_logprobs, params: Dict[str, Any]) -> int:
     Top-p 1, and a top-k that is not inside the vocabulary (the wire's -1 and 0, or one at least as
     large), filter nothing."""
     import mlx.core as mx
+    import numpy as np
     from mlx_lm.sample_utils import apply_top_k, apply_top_p
 
     raw_temperature = params.get("temperature")
     temperature = 1.0 if raw_temperature is None else float(raw_temperature)
-    if temperature == 0:
+    # Below float32's smallest normal number the draw is greedy, as at 0: Metal flushes a subnormal float32 to 0, so
+    # a temperature of 1e-38 divides by 0, and the most likely token's 0 / 0 is NaN.
+    if temperature < np.finfo(np.float32).tiny:
         return int(mx.argmax(token_logprobs).item())
-    scaled = token_logprobs / temperature
+    # The division is in float32: in float16 a temperature below about 3e-8 rounds to 0, and a log-probability
+    # divided by a small temperature passes float16's -65504 and becomes -inf. The most likely token is shifted to 0
+    # before it: near float32's smallest normal every unshifted value passes float32's range too, and logsumexp of
+    # values that are all -inf is NaN.
+    token_logprobs = token_logprobs.astype(mx.float32)
+    scaled = (token_logprobs - mx.max(token_logprobs)) / temperature
     scaled = (scaled - mx.logsumexp(scaled))[None]
     top_p, top_k = params.get("top_p"), params.get("top_k")
     if top_k is not None and 0 < int(top_k) < token_logprobs.shape[-1]:
