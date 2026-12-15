@@ -122,6 +122,42 @@ def test_a_retry_of_a_failed_create_via_load_leaves_no_model_in_the_session(serv
     assert runs() == []
 
 
+@pytest.fixture(scope="module")
+def sampler_paths(service_client, server):
+    """A LoRA run's sampler checkpoint at w = 0.5, an ephemeral sampler save, and a full fine-tune's sampler checkpoint."""
+    lora = service_client.create_lora_training_client(base_model="fake/tiny", rank=8)
+    lora.forward_backward([make_datum([3, 4, 5, 6])], "cross_entropy").result()
+    lora.optim_step(types.AdamParams(learning_rate=0.5)).result()
+    r = server.post("/api/v1/save_weights_for_sampler", {"model_id": lora.model_id, "sampling_session_seq_id": 0})
+    assert r.status_code == 200, r.text
+    full = service_client.create_lora_training_client(base_model="fake/tiny", rank=0)
+    return {
+        "lora": lora.save_weights_for_sampler("cvl").result().path,
+        "ephemeral": _future(server, r.json()["request_id"]).json()["uri"],
+        "full": full.save_weights_for_sampler("cvl").result().path,
+    }
+
+
+def test_a_lora_sampler_checkpoint_starts_a_run_with_its_weights(service_client, sampler_paths):
+    """Tinker's docs: "A LoRA sampler checkpoint can also start a new training run with
+    `create_training_client_from_state`, with weights only." It was refused with 400, and so was SDK >= 0.42's
+    `tinker checkpoint download` of one, which makes this call. A load that took no weights steps from w = 0."""
+    run = service_client.create_training_client_from_state(sampler_paths["lora"])
+    assert run.optim_step(types.AdamParams(learning_rate=0.0)).result().metrics["fake_w"] == 0.5
+
+
+@pytest.mark.parametrize("kind, optimizer, detail", [
+    ("lora", True, "loads weights only"),       # the docs: with the optimizer, 400
+    ("ephemeral", False, "ephemeral sampler save"),   # it wrote nothing: a load would fail in the backend, a 500
+    ("full", False, "full fine-tune"),          # the docs: a full fine-tune sampler checkpoint, 400
+])
+def test_a_sampler_checkpoint_that_cannot_start_a_run_is_refused(server, sampler_paths, kind, optimizer, detail):
+    session_id = _session(server)
+    r = server.post("/api/v1/load_weights", {"session_id": session_id, "model_seq_id": 0,
+                                              "path": sampler_paths[kind], "optimizer": optimizer})
+    assert r.status_code == 400 and detail in r.json()["error"], r.text
+
+
 def test_a_refused_create_via_load_leaves_no_model_in_the_session(server, checkpoint):
     import requests
     from .conftest import API_KEY

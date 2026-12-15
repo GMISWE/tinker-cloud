@@ -258,7 +258,8 @@ async def load_weights(
     training_runs_metadata: Dict = Depends(get_training_runs_metadata),
     store: CheckpointStore = Depends(get_checkpoint_store),
 ):
-    """Load a saved training checkpoint into a model.
+    """Load a saved checkpoint into a model: a training checkpoint, or a LoRA sampler checkpoint weights only
+    (CheckpointStore.resolve_resume).
 
     Permitted only as the model's first request (before any forward /
     forward_backward / optim_step), matching the Tinker service; later loads
@@ -283,7 +284,7 @@ async def load_weights(
                    "trained; create a new model and load into it first",
         )
     ref = CheckpointRef.parse(request.path)           # 400 on a malformed path
-    store.require(ref, kind=CheckpointKind.WEIGHTS)   # 404 / 425 / 500 / wrong kind, before the future exists
+    store.resolve_resume(ref, request.optimizer)   # 404 / 425 / 500 / not loadable, before the future exists
     try:   # one optimizer family per model, for life
         if request.optimizer_config is not None:
             request.optimizer_config.check()
@@ -359,7 +360,7 @@ async def _create_via_load(
         raise HTTPException(status_code=400, detail=f"Model {model_id} was deleted, or freed by an engine restart, "
                                                     f"after it was created: load into a new model_seq_id")
     ref = CheckpointRef.parse(request.path)           # 400 on a malformed path
-    store.require(ref, kind=CheckpointKind.WEIGHTS)   # 404 / 425 / 500 / wrong kind, before the future exists
+    store.resolve_resume(ref, request.optimizer)   # 404 / 425 / 500 / not loadable, before the future exists
     source = metadata_storage.load_training_run(ref.model_id)   # written at every create, kept past unload
     if source is None:
         raise HTTPException(status_code=404, detail=f"Training run {ref.model_id} of {ref.uri} not found")

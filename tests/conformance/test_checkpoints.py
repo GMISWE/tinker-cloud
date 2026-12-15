@@ -109,6 +109,23 @@ def test_load_weights_first_request_rule(service_client, server):
     assert r.status_code == 404
 
 
+def test_a_lora_sampler_checkpoint_loads_into_a_model_weights_only(service_client, server):
+    """A weights-only load of a LoRA sampler checkpoint into a model that has not trained, as the create-via-load
+    route takes it (Tinker's docs). It was refused with 400 "weights required"; a load that took no weights
+    leaves w at 0."""
+    src = service_client.create_lora_training_client(base_model="fake/tiny", rank=2)
+    src.forward_backward([make_datum([1, 2, 3])], "cross_entropy")
+    src.optim_step(types.AdamParams(learning_rate=0.5)).result()
+    sp = src.save_weights_for_sampler("s").result().path
+
+    fresh = service_client.create_lora_training_client(base_model="fake/tiny", rank=2)
+    r = server.post("/api/v1/load_weights", {"model_id": fresh.model_id, "path": sp, "optimizer": False, "seq_id": 1001})
+    assert r.status_code == 200, r.text
+    fut = server.post("/api/v1/retrieve_future", {"request_id": r.json()["request_id"]}, timeout=60)
+    assert fut.status_code == 200 and fut.json()["path"] == sp, fut.text
+    assert fresh.optim_step(types.AdamParams(learning_rate=0.0)).result().metrics["fake_w"] == 0.5
+
+
 def test_load_weights_honours_the_optimizer_flag(service_client, server):
     """weights-only leaves the optimizer fresh; with-optimizer restores it; a
     checkpoint without optimizer state refuses rather than partially resumes.
@@ -175,9 +192,9 @@ def test_kind_and_shape_are_checked_at_admission(service_client, server):
     tc = service_client.create_lora_training_client(base_model="fake/tiny", rank=2)
     sp = tc.save_weights_for_sampler("k1").result().path
     fresh = service_client.create_lora_training_client(base_model="fake/tiny", rank=2)
-    # a sampler checkpoint is not a training resume
-    r = server.post("/api/v1/load_weights", {"model_id": fresh.model_id, "path": sp, "optimizer": False, "seq_id": 1001})
-    assert r.status_code == 400 and "weights required" in r.json()["error"], r.text
+    # a sampler checkpoint loads weights only: its optimizer state is not a training resume
+    r = server.post("/api/v1/load_weights", {"model_id": fresh.model_id, "path": sp, "optimizer": True, "seq_id": 1001})
+    assert r.status_code == 400 and "loads weights only" in r.json()["error"], r.text
     # only the tinker://<model>/<kind>/<name> grammar exists
     for bad in ("/data/checkpoints/x", f"tinker://{tc.model_id}", f"tinker://{tc.model_id}/weights/a/b",
                 f"tinker://{tc.model_id}/native/x"):

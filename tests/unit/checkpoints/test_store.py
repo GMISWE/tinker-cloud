@@ -196,7 +196,7 @@ class TestReads:
         with pytest.raises(CheckpointKindMismatch):
             store.require(t.ref, kind=W)
         with pytest.raises(CheckpointKindMismatch):
-            store.resolve_resume(t.ref.uri)
+            store.resolve_resume(t.ref, optimizer=True)   # a sampler checkpoint loads weights only
         assert store.require(t.ref, kind=S) == t.root
 
     def test_unknown_is_not_found(self, store):
