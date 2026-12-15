@@ -26,11 +26,12 @@ from ...checkpoints.interchange import ADAPTER_CONFIG_FILE, ADAPTER_WEIGHTS_FILE
 from ...core.loss_registry import clip_metrics, clip_thresholds
 from ...models.requests import AdamParams, Datum, OPTIMIZER_FAMILIES, OptimParams
 from ...utils.model_config import model_context_length, read_raw_hf_config
+from ..automodel.lora import tenant_seed
 from ..base import BackendError, BackendHandle, SampleRequestError, TrainingBackend
 from ..common.errors import NonFiniteGradNorm
 from ..common.importance_ratio import CLAMPED_POSITIONS, RATIO_LOG_CLAMP
 from ..objectives import classification_spec
-from .lora import LoraSpec, adapt, lora_spec, tied_embedding_owner
+from .lora import LoraSpec, adapt, lora_spec, seed_factors, tied_embedding_owner
 
 _LOSS = frozenset({"cross_entropy", "importance_sampling", "ppo"})
 _CE_KEYS = ("target_tokens", "weights")
@@ -341,6 +342,8 @@ def _adapted(model_id: str, model, tokenizer, spec: LoraSpec, base_model: str, c
     import mlx.optimizers as optim
 
     adapt(model, spec)
+    # one seed starts one LoRA, as on automodel: its tenant_seed, and each factor keyed by its PEFT name
+    seed_factors(model, tenant_seed(model_id, spec.seed), lambda path, module: _adapter_keys(path, module)[0])
     mx.eval(model.parameters())   # the new LoRA factors are lazy until here; see the module docstring
     opt = optim.AdamW(
         learning_rate=1e-4, betas=[0.9, 0.95], eps=1e-12, weight_decay=0.0, bias_correction=True,

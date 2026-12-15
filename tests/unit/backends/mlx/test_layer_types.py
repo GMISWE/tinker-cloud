@@ -2,6 +2,7 @@
 layer, and what create_model reads from the model's config.json."""
 import asyncio
 import json
+import math
 
 import pytest
 
@@ -19,7 +20,7 @@ from training.backends.mlx.backend import MlxBackend
 from training.backends.mlx.lora import lora_spec
 from training.models.requests import AdamParams
 
-from .test_train import _Block, _Tiny, _Tok, _datum
+from .test_train import _Block, _Tiny, _Tok, _datum, _factors, _open_seeded
 
 DATA = [_datum([1, 2, 3, 4], [1, 2, 3, 4], [1, 1, 1, 1])]
 
@@ -176,3 +177,33 @@ def test_a_model_whose_config_cannot_be_read_is_refused_by_name(monkeypatch):
     monkeypatch.setattr(mlx_backend, "read_raw_hf_config", missing)
     with pytest.raises(BackendError, match="could not read the config of org/typo"):
         asyncio.run(MlxBackend().create_model("m", "r", "org/typo", 0, {"rank": 4}, optimizer="adamw"))
+
+
+@pytest.mark.parametrize("model", [_Tiny, _Tied])
+def test_a_lora_starts_from_its_seed(model):
+    """Catches a layer type left to mlx-lm's draw from MLX's global generator (`_Tied`'s embedding is a
+    LoRAEmbedding): two models of one seed start alike whatever the model id or the generator's state, and
+    another seed starts apart."""
+    first = _factors(_open_seeded("a", model(), 3, 1))
+    same = _factors(_open_seeded("b", model(), 3, 2))
+    other = _factors(_open_seeded("a", model(), 4, 1))
+    assert first.keys() == same.keys() == other.keys()
+    assert all(np.array_equal(first[path], same[path]) for path in first)
+    assert not any(np.array_equal(first[path], other[path]) for path in first)
+
+
+@pytest.mark.parametrize("model", [_Tiny, _Tied])
+def test_a_seeded_factor_is_drawn_in_mlx_lms_range(model):
+    """Catches a bound read from the rank axis, or a one-sided draw: each A factor is uniform in +-1/sqrt(its
+    rows), as mlx-lm draws it, a linear's input width or a tied embedding's vocabulary."""
+    for path, factor in _factors(_open_seeded("m", model(), 3, 0)).items():
+        bound = 1 / math.sqrt(factor.shape[0])
+        assert np.abs(factor).max() <= bound, (path, factor.shape)
+        assert factor.max() > bound / 2 and factor.min() < -bound / 2, (path, factor.min(), factor.max())
+
+
+def test_layers_of_one_shape_start_apart():
+    """Catches one key reused for every layer: the two blocks' q_proj factors have one shape and must differ."""
+    factors = _factors(_open_seeded("m", _Tiny(), 3, 0))
+    q_projs = [factor for path, factor in factors.items() if path.endswith("self_attn.q_proj")]
+    assert len(q_projs) == 2 and not np.array_equal(q_projs[0], q_projs[1])

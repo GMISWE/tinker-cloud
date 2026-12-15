@@ -3,9 +3,11 @@
 mlx-lm converts only the last blocks and reads a scale, not PEFT's alpha.
 This module converts every block and sets scale to alpha / rank.
 """
+import math
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Set
+from typing import Any, Callable, Dict, Optional, Set
 
+from ..automodel.lora import factor_seed
 from ..base import BackendError
 
 
@@ -21,6 +23,7 @@ class LoraSpec:
     train_attn: bool
     train_mlp: bool
     train_unembed: bool
+    seed: Optional[int]   # the request's; None derives one from the model id (automodel's tenant_seed)
 
 
 def lora_spec(lora_config: Optional[Dict[str, Any]]) -> LoraSpec:
@@ -43,6 +46,7 @@ def lora_spec(lora_config: Optional[Dict[str, Any]]) -> LoraSpec:
         train_attn=bool(cfg.get("train_attn", True)),
         train_mlp=bool(cfg.get("train_mlp", True)),
         train_unembed=bool(cfg.get("train_unembed", True)),
+        seed=None if cfg.get("seed") is None else int(cfg["seed"]),
     )
 
 
@@ -137,3 +141,20 @@ def adapt(model, spec: LoraSpec) -> None:
             module.unfreeze(keys=["lora_a", "lora_b"], recurse=False)
 
     model.apply_to_modules(thaw)
+
+
+def seed_factors(model, seed: int, name_of: Callable[[str, Any], str]) -> None:
+    """Draw every LoRA layer's A factor again from `seed`, uniform in +-1/sqrt(its rows) as mlx-lm draws it: a
+    linear's input width, an embedding's vocabulary. B stays 0. Each factor's key is automodel's factor_seed of
+    the seed and the factor's name (`name_of(path, module)`, its PEFT key), so a factor does not depend on which
+    other layers are adapted. The keys are explicit because mlx-lm's draw reads MLX's global generator, and
+    mx.random.state has no setter (item assignment raises TypeError, and rebinding the attribute does not
+    reach the generator), so that generator cannot be seeded and restored; this draw does not read it."""
+    import mlx.core as mx
+    from mlx_lm.tuner.lora import LoRAEmbedding, LoRALinear
+
+    for path, module in model.named_modules():
+        if isinstance(module, (LoRALinear, LoRAEmbedding)):
+            bound = 1 / math.sqrt(module.lora_a.shape[0])
+            key = mx.random.key(factor_seed(seed, name_of(path, module)))
+            module.lora_a = mx.random.uniform(low=-bound, high=bound, shape=module.lora_a.shape, key=key)

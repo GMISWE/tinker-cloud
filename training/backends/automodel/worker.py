@@ -35,7 +35,6 @@ micro-batch of padding rows still runs its forward and backward.
 Rendezvous takes two calls: rank 0's rendezvous_address() picks a port on its
 node, then every rank's setup() joins it and builds the model.
 """
-import hashlib
 import math
 import socket
 import time
@@ -66,7 +65,7 @@ from .config import AutomodelConfig
 from .converter import Batch
 from .errors import NonFiniteGradNorm, StateMismatch
 from .losses import compute_loss
-from .lora import LoraSpec
+from .lora import LoraSpec, factor_seed
 from .peft import build_overrides, lora_in_automodel, peft_config
 
 OptimState = Dict[str, torch.Tensor]   # one parameter's state in the tenant's family (adapter.STATE_KEYS)
@@ -495,8 +494,7 @@ def _init_lora(params, seed: int) -> None:
     for name, p in params:
         full = torch.empty(p.shape, dtype=torch.float32)
         if ".lora_A." in name:
-            digest = hashlib.sha256(f"{seed}:{name}".encode()).digest()
-            gen = torch.Generator().manual_seed(int.from_bytes(digest[:8], "little") >> 1)
+            gen = torch.Generator().manual_seed(factor_seed(seed, name))
             torch.nn.init.kaiming_uniform_(full, a=math.sqrt(5), generator=gen)
         else:
             full.zero_()
