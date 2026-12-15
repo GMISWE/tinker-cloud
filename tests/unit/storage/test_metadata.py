@@ -1,6 +1,7 @@
 """MetadataStorage builds every path from ids that arrive in requests: each stays under its directory."""
 import pytest
 
+from tinkercloud.training.checkpoints.store import CheckpointKind, CheckpointSaveOptions, CheckpointStore
 from tinkercloud.training.storage.metadata import MetadataReadError, MetadataStorage
 
 
@@ -116,28 +117,45 @@ def test_after_the_boot_sweep_a_model_that_was_listed_only_for_a_leftover_is_gon
     assert not d.exists()
 
 
-def test_list_skips_corrupted_json_and_non_dict_runs(storage):
+@pytest.mark.parametrize("payload", [b"{", b"\xff\xfe", b"[]"])
+def test_listings_raise_metadata_read_error_on_unreadable_record(storage, payload):
     storage.save_training_run("good", {"base_model": "b"})
-    (storage.training_runs_dir / "bad.json").write_text("{")
-    (storage.training_runs_dir / "list.json").write_text("[]")
-    runs = storage.list_training_runs(base_model="b", limit=10)
-    assert [r["base_model"] for r in runs] == ["b"]
-
-    storage.save_checkpoint("m", "good", {"v": 1})
-    (storage.checkpoints_dir / "m" / "bad.json").write_text("{")
-    ckpts = storage.list_checkpoints("m")
-    assert [c["checkpoint_name"] for c in ckpts] == ["good"]
-
-
-def test_list_does_not_swallow_unexpected_errors(storage, monkeypatch):
-    storage.save_training_run("m", {"base_model": "b"})
-    storage.save_checkpoint("m", "c", {"v": 1})
-
-    def boom(_fp):
-        raise RuntimeError("unexpected bug")
-
-    monkeypatch.setattr("tinkercloud.training.storage.metadata.json.load", boom)
-    with pytest.raises(RuntimeError, match="unexpected bug"):
+    (storage.training_runs_dir / "bad.json").write_bytes(payload)
+    with pytest.raises(MetadataReadError, match="bad.json"):
         storage.list_training_runs(limit=10)
-    with pytest.raises(RuntimeError, match="unexpected bug"):
+
+    storage.save_checkpoint("m", "good", {"step": 7})
+    (storage.checkpoints_dir / "m" / "bad.json").write_bytes(payload)
+    with pytest.raises(MetadataReadError, match="bad.json"):
         storage.list_checkpoints("m")
+
+
+def test_checkpoint_sweeps_skip_damaged_model_and_continue(tmp_path):
+    meta = MetadataStorage(tmp_path / "meta")
+    store = CheckpointStore(tmp_path / "ckpts", meta)
+
+    # One damaged model record alongside one pending and one expired healthy model.
+    (meta.checkpoints_dir / "m_bad").mkdir(parents=True)
+    (meta.checkpoints_dir / "m_bad" / "weights--broken.json").write_text("{")
+
+    pending_ref = store.begin_save(
+        "m_pending",
+        CheckpointKind.WEIGHTS,
+        "p1",
+        options=CheckpointSaveOptions(ttl_seconds=None, overwrite=True, user_metadata=None),
+        optimizer_config={"type": "adamw"},
+    ).ref
+    expired_ref = store.begin_save(
+        "m_expired",
+        CheckpointKind.WEIGHTS,
+        "e1",
+        options=CheckpointSaveOptions(ttl_seconds=0, overwrite=True, user_metadata=None),
+        optimizer_config={"type": "adamw"},
+    ).ref
+    store.complete(expired_ref)
+
+    assert store.sweep_pending() == 1
+    assert store.get(pending_ref)["status"] == "failed"
+
+    assert store.sweep_expired() == 1
+    assert store.get(expired_ref) is None
