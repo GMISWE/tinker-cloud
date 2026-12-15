@@ -100,8 +100,11 @@ class UnloadModelRequest(BaseModel):
     type: str = Field(default="unload_model", description="Request type")
 
 
+# The longest a stored thing is kept: a checkpoint's ttl, and the age past which cleanup_futures removes a future.
+TEN_YEARS_S = 10 * 365 * 24 * 3600
+
 # ttl bounds the SDK documents for checkpoint saves: 1 hour to 10 years.
-CheckpointTTL = Annotated[Optional[int], Field(ge=3600, le=10 * 365 * 24 * 3600)]
+CheckpointTTL = Annotated[Optional[int], Field(ge=3600, le=TEN_YEARS_S)]
 
 
 class SaveWeightsRequest(BaseModel):
@@ -245,12 +248,15 @@ class CancelFutureRequest(BaseModel):
 
 # The SDK gives up after 120 minutes without progress; retain finished futures above that window.
 MIN_CLEANUP_AGE_HOURS = 3
+# Ten years, CheckpointTTL's bound: the cutoff is now minus this many hours, and past about 17 million hours
+# that is before year 1, where datetime raises.
+MAX_CLEANUP_AGE_HOURS = TEN_YEARS_S // 3600
 
 
 class CleanupFuturesRequest(BaseModel):
     """Request to clean up futures aged from their last status update."""
 
-    max_age_hours: int = Field(default=24, ge=MIN_CLEANUP_AGE_HOURS,
+    max_age_hours: int = Field(default=24, ge=MIN_CLEANUP_AGE_HOURS, le=MAX_CLEANUP_AGE_HOURS,
                                description="Finished future retention in hours after the last status update")
 
 
