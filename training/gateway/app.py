@@ -53,6 +53,7 @@ from ..models.responses import (
     SessionHeartbeatResponse,
     SessionSearchResponse,
     SessionSummary,
+    str_metadata,
 )
 from ..utils.helpers import BASE_MODEL_SAMPLING_UNSUPPORTED, valid_engine_name
 from . import routing
@@ -60,7 +61,7 @@ from .decide import Decider, Headers, Reject, Route
 from .sockets import refuses
 from .forward import Body, EngineNotConnected, EngineResponse, EngineUnreachable, Pool, forward
 from .reaper import ModelReaper
-from .search import search, status_of, str_metadata
+from .search import search, status_of
 from .registry import EngineRow, Registry, RegistryConflict, RegistryUnavailable
 from .sessions import SamplerCache, SessionStore
 

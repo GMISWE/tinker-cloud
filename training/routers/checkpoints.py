@@ -388,6 +388,7 @@ async def _create_via_load(
                 lora_config=source["lora_config"], parallelism_config=None,
                 metadata_storage=metadata_storage, training_clients=training_clients,
                 training_runs_metadata=training_runs_metadata, optimizer_config=optimizer_config,
+                user_metadata=request.user_metadata,
             )
         except Exception:
             # the gateway recorded the model at submit; a create that fails is reported before the future
