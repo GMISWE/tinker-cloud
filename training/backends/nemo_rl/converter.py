@@ -129,6 +129,8 @@ class NemoRLDataConverter(DataConverter):
                     seq_len, int(masks.sum().item()),
                 )
 
+            target_tokens = _extract_target_tokens(datum)
+            bound, unit = (seq_len, "tokens") if target_tokens is None else (len(target_tokens), "target positions")
             for field_name, dest in (
                 ("advantages", advantages),
                 ("log_probs", prev_logprobs),
@@ -137,9 +139,9 @@ class NemoRLDataConverter(DataConverter):
             ):
                 values = _extract_field(datum, field_name)
                 if values is not None:
-                    if len(values) > seq_len:
+                    if len(values) > bound:
                         name = _FIELD_NAME_MAP.get(field_name, field_name)
-                        raise ValueError(f"datum {i}: {name} has {len(values)} entries for {seq_len} tokens")
+                        raise ValueError(f"datum {i}: {name} has {len(values)} entries for {bound} {unit}")
                     _place_right_aligned(dest[i], values, seq_len)
 
         from nemo_rl.distributed.batched_data_dict import BatchedDataDict

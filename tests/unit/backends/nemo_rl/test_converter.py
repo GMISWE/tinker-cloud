@@ -33,11 +33,13 @@ def test_sft_rejects_mismatched_lengths(sft_converter, field, count):
 
 
 @pytest.mark.parametrize("field", ["advantages", "logprobs", "ref_logprobs"])
-def test_rl_rejects_more_entries_than_tokens(sft_converter, field):
-    """The right-alignment kept the last 4 and dropped the rest, and the pass trained on them."""
+def test_rl_rejects_more_entries_than_target_positions(sft_converter, field):
+    """4 entries for 3 targets fit the rebuilt sequence of 4 tokens: a bound by the sequence took them and
+    the loss's [:, 1:] dropped the first. 3 entries pass."""
     datum = rl_datum([10, 20, 30], [20, 30, 40], [-1.0] * 3, [1.0] * 3, ref_logprobs=[-1.0] * 3)
-    datum.loss_fn_inputs[field].values = [0.5] * 5
-    with pytest.raises(ValueError, match=f"datum 0: {field} has 5 entries for 4 tokens"):
+    sft_converter.forward_backward_to_backend([datum], "importance_sampling", {})
+    datum.loss_fn_inputs[field].values = [0.5] * 4
+    with pytest.raises(ValueError, match=f"datum 0: {field} has 4 entries for 3 target positions"):
         sft_converter.forward_backward_to_backend([datum], "importance_sampling", {})
 
 

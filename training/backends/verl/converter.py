@@ -33,16 +33,20 @@ def _tensor_data(tensor, dtype) -> Optional[torch.Tensor]:
     return torch.tensor(tensor.values, dtype=dtype).flatten()
 
 
-def _per_position(tensor, name: str, index: int, positions: int) -> Optional[torch.Tensor]:
-    """A per-position RL input as a float tensor; None stays None.
+def _per_position(datum: Datum, index: int, positions: int, *names: str) -> Optional[torch.Tensor]:
+    """The first of `names` the client sent, as a float tensor; None when it sent none.
 
     Raises:
-        ValueError: it has more entries than the datum has target positions.
+        ValueError: it does not have one entry per target position.
     """
-    values = _tensor_data(tensor, torch.float32)
-    if values is not None and len(values) > positions:
-        raise ValueError(f"datum {index}: {name} has {len(values)} entries for {positions} target positions")
-    return values
+    for name in names:
+        tensor = datum.loss_fn_inputs.get(name)
+        if tensor is not None:
+            values = _tensor_data(tensor, torch.float32)
+            if len(values) != positions:
+                raise ValueError(f"datum {index}: {name} has {len(values)} entries for {positions} target positions")
+            return values
+    return None
 
 
 def _shaped(tensor, dtype, name: str, index: int) -> torch.Tensor:
@@ -173,12 +177,12 @@ class VerlDataConverter(DataConverter):
                 weights[i, : n - 1] = w
             if t is not None:
                 target_tokens[i, : n - 1] = t
-            adv = _per_position(_loss_input(data[i], "advantages"), "advantages", i, n - 1)
+            adv = _per_position(data[i], i, n - 1, "advantages")
             if adv is not None:
-                advantages[i, : len(adv)] = adv
-            lp = _per_position(_loss_input(data[i], "logprobs", "log_probs"), "logprobs", i, n - 1)
+                advantages[i, : n - 1] = adv
+            lp = _per_position(data[i], i, n - 1, "logprobs", "log_probs")
             if lp is not None:
-                old_log_probs[i, : len(lp)] = lp
+                old_log_probs[i, : n - 1] = lp
 
         out = {
             "input_ids": input_ids,
