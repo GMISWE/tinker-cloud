@@ -39,7 +39,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from ..storage.metadata import MetadataStorage
+from ..storage.metadata import MetadataReadError, MetadataStorage
 
 logger = logging.getLogger(__name__)
 
@@ -343,7 +343,12 @@ class CheckpointStore:
         """Boot: a save that was in flight when the process died never finished."""
         n = 0
         for model_id in self.model_ids():
-            for rec in self.records(model_id):
+            try:
+                recs = self.records(model_id)
+            except MetadataReadError as e:
+                logger.error("Skipping pending sweep for %s: %s", model_id, e)
+                continue
+            for rec in recs:
                 if rec["status"] == CheckpointStatus.PENDING.value:
                     ref = CheckpointRef.make(rec["model_id"], rec["kind"], rec["name"])
                     self.fail(ref, "server restarted while the save was in flight")
@@ -355,7 +360,12 @@ class CheckpointStore:
         n = 0
         now = datetime.now(timezone.utc)
         for model_id in self.model_ids():
-            for rec in self.records(model_id):
+            try:
+                recs = self.records(model_id)
+            except MetadataReadError as e:
+                logger.error("Skipping expired sweep for %s: %s", model_id, e)
+                continue
+            for rec in recs:
                 if rec["status"] != CheckpointStatus.PENDING.value and is_expired(rec, now):
                     ref = CheckpointRef.make(rec["model_id"], rec["kind"], rec["name"])
                     try:

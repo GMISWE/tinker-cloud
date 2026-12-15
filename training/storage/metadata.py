@@ -222,17 +222,19 @@ class MetadataStorage:
             try:
                 with open(metadata_path, "r") as f:
                     metadata = json.load(f)
-
-                # Apply filters
-                if model_id and metadata.get("model_id") != model_id:
-                    continue
-                if base_model and metadata.get("base_model") != base_model:
-                    continue
-
-                runs.append(metadata)
-            except (OSError, json.JSONDecodeError, AttributeError) as e:
+                if not isinstance(metadata, dict):
+                    raise TypeError(f"expected JSON object, got {type(metadata).__name__}")
+            except Exception as e:
                 logger.error(f"Failed to load {metadata_path}: {e}")
+                raise MetadataReadError(f"Failed to load {metadata_path}") from e
+
+            # Apply filters
+            if model_id and metadata.get("model_id") != model_id:
                 continue
+            if base_model and metadata.get("base_model") != base_model:
+                continue
+
+            runs.append(metadata)
 
         return runs
 
@@ -331,10 +333,13 @@ class MetadataStorage:
 
             try:
                 with open(checkpoint_path, "r") as f:
-                    checkpoints.append(json.load(f))
-            except (OSError, json.JSONDecodeError) as e:
+                    checkpoint = json.load(f)
+                if not isinstance(checkpoint, dict):
+                    raise TypeError(f"expected JSON object, got {type(checkpoint).__name__}")
+                checkpoints.append(checkpoint)
+            except Exception as e:
                 logger.error(f"Failed to load {checkpoint_path}: {e}")
-                continue
+                raise MetadataReadError(f"Failed to load {checkpoint_path}") from e
 
         return checkpoints
 
