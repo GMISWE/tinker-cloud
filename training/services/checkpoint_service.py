@@ -136,11 +136,11 @@ class CheckpointService:
         metadata_storage: MetadataStorage,
         optimizer: bool = False,
     ) -> Dict[str, Any]:
-        """Load a completed training checkpoint into a live model: weights, plus
+        """Load a completed checkpoint into a live model: weights, plus
         optimizer state when asked (the backend refuses rather than partially
-        resumes)."""
+        resumes). Which checkpoints a load may read: CheckpointStore.resolve_resume."""
         handle = self._client(training_clients, model_id)["backend_handle"]
-        root = self.store.require(ref, kind=CheckpointKind.WEIGHTS)
+        root = self.store.resolve_resume(ref, optimizer)
         logger.info("[%s] Loading %s for %s from %s", request_id,
                     "weights + optimizer state" if optimizer else "weights", model_id, ref.uri)
         await self.backend.load_checkpoint(handle, root, optimizer=optimizer)

@@ -393,9 +393,25 @@ class CheckpointStore:
             for p in sorted(root.rglob("*")) if p.is_file()
         }
 
-    def resolve_resume(self, uri: str) -> Path:
-        """The root a training resume (create_model / load_weights) may load."""
-        return self.require(CheckpointRef.parse(uri), kind=CheckpointKind.WEIGHTS)
+    def resolve_resume(self, ref: CheckpointRef, optimizer: bool) -> Path:
+        """The root a training load (load_weights, into a model or a new one) may read: a weights checkpoint, or,
+        weights only, a LoRA run's sampler_weights checkpoint. Tinker's docs: "A LoRA sampler checkpoint can also
+        start a new training run with `create_training_client_from_state`, with weights only. Loading one with the
+        optimizer returns `400`, and so does loading a full fine-tune sampler checkpoint." A persistent sampler save
+        writes what save_state writes (both are the backend's save_checkpoint with persist=True); an ephemeral one
+        writes nothing."""
+        if ref.kind is not CheckpointKind.SAMPLER_WEIGHTS:
+            return self.require(ref, kind=CheckpointKind.WEIGHTS)
+        root = self.require(ref)
+        if optimizer:
+            raise CheckpointKindMismatch(f"{ref.uri} is a sampler_weights checkpoint, which loads weights only: "
+                                         "load it with optimizer=false")
+        if self.get(ref)["ephemeral"]:
+            raise CheckpointKindMismatch(f"{ref.uri} is an ephemeral sampler save, which holds no weights to load")
+        if not self.metadata.load_training_run(ref.model_id)["is_lora"]:
+            raise CheckpointKindMismatch(f"{ref.uri} is a full fine-tune's sampler_weights checkpoint: "
+                                         "only a LoRA one starts a run")
+        return root
 
     def list(self, model_id: str, with_size: bool = True) -> List[Dict[str, Any]]:
         """Persistent records of a model, newest first, each with its uri and
