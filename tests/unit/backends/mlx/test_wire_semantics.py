@@ -170,6 +170,34 @@ def test_top_k_filters_before_top_p():
     assert drawn == {0}
 
 
+def test_a_small_temperature_on_float16_logprobs_draws_the_most_likely_token():
+    # Catches a division in float16: 1e-8 rounds to 0 there, the scaled values are -inf or NaN, and the draw is the
+    # last id (the 4-bit Qwen2.5-0.5B drew padding id 151935 at every step at temperature 1e-5).
+    mx.random.seed(0)
+    logprobs = mx.log(mx.array([0.35, 0.3, 0.2, 0.15])).astype(mx.float16)
+    drawn = {mlx_backend._draw(logprobs, {"temperature": 1e-8}) for _ in range(20)}
+    assert drawn == {0}
+
+
+def test_a_temperature_below_float32s_smallest_normal_draws_the_most_likely_token():
+    # Catches a temperature below float32's smallest normal being divided by: Metal flushes 1e-38 to 0, the most
+    # likely token's 0 / 0 is NaN, and the draw is the last id.
+    mx.random.seed(0)
+    logprobs = mx.log(mx.array([0.35, 0.3, 0.2, 0.15]))
+    drawn = {mlx_backend._draw(logprobs, {"temperature": 1e-38}) for _ in range(20)}
+    assert drawn == {0}
+
+
+def test_a_flat_distribution_near_float32s_smallest_normal_draws_the_most_likely_token():
+    # Catches a division without the shift: at 1.2e-38 every unshifted log-probability of 100 near-equal tokens
+    # passes float32's range, logsumexp of all -inf is NaN, and the draw is the last id.
+    mx.random.seed(0)
+    probs = mx.array([0.012] + [0.988 / 99] * 99)
+    logprobs = mx.log(probs)
+    drawn = {mlx_backend._draw(logprobs, {"temperature": 1.2e-38}) for _ in range(20)}
+    assert drawn == {0}
+
+
 def test_top_k_one_draws_the_most_likely_token_at_any_temperature():
     # the defect: top_k unread, so temperature 2 draws from the full distribution
     backend, handle = _open()
