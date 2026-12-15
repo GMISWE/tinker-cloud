@@ -177,13 +177,14 @@ class CheckpointService:
 
     def latest_checkpoints(self, model_id: str) -> Dict[str, Optional[Checkpoint]]:
         """A run's newest loadable checkpoint of each kind a TrainingRun names:
-        completed and not expired, so the path it reports still resolves."""
+        completed and not expired when selected."""
         latest: Dict[str, Optional[Checkpoint]] = {"last_checkpoint": None, "last_sampler_checkpoint": None}
         field_of = {CheckpointKind.WEIGHTS: "last_checkpoint", CheckpointKind.SAMPLER_WEIGHTS: "last_sampler_checkpoint"}
         for rec in self.store.list(model_id, with_size=False):   # newest first
             field = field_of.get(CheckpointKind(rec["kind"]))   # None: a run names no external checkpoint
             if field is None or latest[field] is not None:
                 continue
+            # Another checkpoint's size walk can outlast this one's TTL.
             if rec["status"] != CheckpointStatus.COMPLETED.value or is_expired(rec):
                 continue
             latest[field] = self._checkpoint(rec)
