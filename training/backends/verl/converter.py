@@ -40,12 +40,12 @@ def _per_position(datum: Datum, index: int, positions: int, *names: str) -> Opti
         ValueError: it does not have one entry per target position.
     """
     for name in names:
-        tensor = datum.loss_fn_inputs.get(name)
-        if tensor is not None:
-            values = _tensor_data(tensor, torch.float32)
-            if len(values) != positions:
-                raise ValueError(f"datum {index}: {name} has {len(values)} entries for {positions} target positions")
-            return values
+        values = _tensor_data(datum.loss_fn_inputs.get(name), torch.float32)
+        if values is None:
+            continue
+        if len(values) != positions:
+            raise ValueError(f"datum {index}: {name} has {len(values)} entries for {positions} target positions")
+        return values
     return None
 
 
