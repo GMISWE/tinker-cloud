@@ -15,6 +15,10 @@ from ..core.tensor_values import is_array, list_or_array
 # Preserve booleans so the registry can reject them instead of seeing 0.0/1.0.
 LossFnConfig = Dict[str, Union[float, str, bool]]
 
+# Token ids as the wire carries them. StrictInt: a bool, a string or a float is refused, not taken as an id
+# (lax int read `true` as id 1 and `"7"` or `7.0` as id 7).
+TokenIds = List[StrictInt]
+
 
 class LoraConfig(BaseModel):
     """LoRA (Low-Rank Adaptation) configuration."""
@@ -198,10 +202,9 @@ class SamplingParams(BaseModel):
     # only limit, enforced per request (SampleRequestError) against the engine.
     max_tokens: int = Field(..., ge=1, description="Maximum tokens to generate (required)")
     # The SDK's forms: one string, strings, or token ids. normalize_stop leaves strings here and ids in
-    # stop_token_ids. StrictInt: a bool in either field, or a string or float in stop_token_ids, is refused, not
-    # taken as an id.
-    stop: Optional[Union[str, List[StrictInt], List[str]]] = Field(default=None, description="Stop sequences")
-    stop_token_ids: Optional[List[StrictInt]] = Field(default=None, description="Stop token IDs")
+    # stop_token_ids.
+    stop: Optional[Union[str, TokenIds, List[str]]] = Field(default=None, description="Stop sequences")
+    stop_token_ids: Optional[TokenIds] = Field(default=None, description="Stop token IDs")
     # SDK SamplingParams carries seed; without this field pydantic silently
     # drops it and seeded sampling is non-reproducible (found in verl M2 G8)
     seed: Optional[int] = Field(default=None, description="Random seed for reproducible generation")
@@ -310,7 +313,7 @@ class ModelInputChunk(BaseModel):
     """Chunk in model input - text or image."""
     type: str = Field(default="encoded_text", description="Chunk type: encoded_text or image")
     # text fields (used when type == "encoded_text")
-    tokens: Optional[List[int]] = Field(default=None, description="Token IDs")
+    tokens: Optional[TokenIds] = Field(default=None, description="Token IDs")
     # image fields (used when type == "image")
     data: Optional[str] = Field(default=None, description="Base64-encoded image bytes")
     format: Optional[str] = Field(default=None, description="Image format: png/jpeg")
@@ -332,8 +335,8 @@ class ModelInputChunk(BaseModel):
 class ModelInput(BaseModel):
     """Flexible model input format."""
     chunks: Optional[List[ModelInputChunk]] = Field(default=None, description="Chunked input")
-    tokens: Optional[List[int]] = Field(default=None, description="Direct tokens")
-    input_ids: Optional[List[int]] = Field(default=None, description="Input IDs")
+    tokens: Optional[TokenIds] = Field(default=None, description="Direct tokens")
+    input_ids: Optional[TokenIds] = Field(default=None, description="Input IDs")
 
 
 class Datum(BaseModel):
@@ -387,15 +390,15 @@ class ForwardBackwardInput(BaseModel):
 
 class PromptChunk(BaseModel):
     """Chunk in prompt."""
-    tokens: List[int] = Field(..., description="Token IDs")
+    tokens: TokenIds = Field(..., description="Token IDs")
     type: str = Field(default="encoded_text", description="Chunk type")
 
 
 class PromptInput(BaseModel):
     """Flexible prompt format."""
     chunks: Optional[List[PromptChunk]] = Field(default=None, description="Chunked format")
-    tokens: Optional[List[int]] = Field(default=None, description="Direct tokens")
-    input_ids: Optional[List[int]] = Field(default=None, description="Input IDs")
+    tokens: Optional[TokenIds] = Field(default=None, description="Direct tokens")
+    input_ids: Optional[TokenIds] = Field(default=None, description="Input IDs")
 
     def get_tokens(self) -> List[int]:
         """Extract tokens from whichever format was provided. Raises ValueError when
@@ -551,7 +554,7 @@ class ASampleRequest(BaseModel):
 
 class SampleRequest(BaseModel):
     """Sync sampling request (new format)."""
-    prompts: List[List[int]] = Field(..., description="List of tokenized prompts")
+    prompts: List[TokenIds] = Field(..., description="List of tokenized prompts")
     num_samples: int = Field(default=1, ge=1, le=100, description="Number of samples")
     sampling_params: Optional[SamplingParams] = Field(default=None, description="Sampling parameters")
     base_model: Optional[str] = Field(default=None, description="Base model")
