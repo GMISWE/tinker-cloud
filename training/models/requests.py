@@ -88,6 +88,12 @@ class DeleteModelRequest(BaseModel):
     model_id: str = Field(..., description="Model ID to delete")
 
 
+# A sequence number a request carries into an SQLite INTEGER column: a per-model seq_id into the futures table,
+# load_weights' model_seq_id into session_models. Past SQLite's 64-bit range the insert raises OverflowError, a
+# 500, so the request refuses it. The proto wire carries seq_id as an int32; JSON takes any integer.
+SeqId = Annotated[Optional[int], Field(ge=-2**63, le=2**63 - 1)]
+
+
 class UnloadModelRequest(BaseModel):
     """Request to unload a model (Tinker SDK compatible).
 
@@ -96,7 +102,7 @@ class UnloadModelRequest(BaseModel):
     """
 
     model_id: str = Field(..., description="Model ID to unload")
-    seq_id: Optional[int] = Field(default=None, description="Per-model sequence number (idempotent retries)")
+    seq_id: SeqId = Field(default=None, description="Per-model sequence number (idempotent retries)")
     type: str = Field(default="unload_model", description="Request type")
 
 
@@ -109,7 +115,7 @@ class SaveWeightsRequest(BaseModel):
 
     model_id: str = Field(..., description="Model ID")
     path: Optional[str] = Field(default=None, description="Checkpoint name/path")
-    seq_id: Optional[int] = Field(default=None, description="Per-model sequence number (idempotent retries)")
+    seq_id: SeqId = Field(default=None, description="Per-model sequence number (idempotent retries)")
     ttl_seconds: CheckpointTTL = Field(
         default=None,
         description="Checkpoint lifetime in seconds (None = never expires)",
@@ -123,7 +129,7 @@ class SaveWeightsExternalRequest(BaseModel):
 
     model_id: str = Field(..., description="Model ID")
     path: str = Field(..., min_length=1, description="Name of the external weights checkpoint")
-    seq_id: Optional[int] = Field(default=None, description="Per-model sequence number (idempotent retries)")
+    seq_id: SeqId = Field(default=None, description="Per-model sequence number (idempotent retries)")
     ttl_seconds: CheckpointTTL = Field(
         default=None,
         description="Checkpoint lifetime in seconds (None = never expires)",
@@ -151,9 +157,9 @@ class LoadWeightsRequest(BaseModel):
     `{session_id}:train:{model_seq_id}` with the checkpoint's base model and LoRA config."""
 
     model_id: Optional[str] = Field(default=None, description="Model to load into (legacy addressing)")
-    seq_id: Optional[int] = Field(default=None, description="Sequence ID for ordering")
+    seq_id: SeqId = Field(default=None, description="Sequence ID for ordering")
     session_id: Optional[str] = Field(default=None, description="Create-via-load: the session that owns the new model")
-    model_seq_id: Optional[int] = Field(default=None, description="Create-via-load: the new model's sequence id in its session")
+    model_seq_id: SeqId = Field(default=None, description="Create-via-load: the new model's sequence id in its session")
     base_model: Optional[str] = Field(default=None, description="Create-via-load: must be the checkpoint's base model")
     user_metadata: Optional[Dict[str, Any]] = Field(default=None, description="Create-via-load: accepted and not stored, as on create_model")
     weights_access_token: Optional[str] = Field(default=None, description="Another account's token; no accounts are served")
@@ -417,7 +423,7 @@ class SaveWeightsForSamplerRequest(BaseModel):
     model_id: str = Field(..., description="Model ID")
     name: Optional[str] = Field(default=None, description="Checkpoint name (deprecated, use path)")
     path: Optional[str] = Field(default=None, description="Checkpoint path/name")
-    seq_id: Optional[int] = Field(default=None, description="Sequence ID for ordering")
+    seq_id: SeqId = Field(default=None, description="Sequence ID for ordering")
     sampling_session_seq_id: Optional[int] = Field(default=None, description="Sampling session sequence ID for ephemeral saves")
     # the SDK (>= 0.38) always sends it; "snapshot" is its default (types/sampling_client_kind.py)
     kind: Literal["snapshot", "inflight"] = Field(default="snapshot", description="snapshot: fixed weights; inflight: the model's shared, moving weights")
@@ -439,14 +445,14 @@ class ForwardRequest(BaseModel):
     """Forward pass request (new format)."""
     model_id: str = Field(..., description="Model ID")
     forward_input: ForwardInput = Field(..., description="Forward pass data")
-    seq_id: Optional[int] = Field(default=None, description="Per-model sequence number (idempotent retries)")
+    seq_id: SeqId = Field(default=None, description="Per-model sequence number (idempotent retries)")
 
 
 class ForwardBackwardRequest(BaseModel):
     """Forward-backward pass request (supports both old and new formats)."""
     model_id: str = Field(..., description="Model ID")
     forward_backward_input: Optional[ForwardBackwardInput] = Field(default=None, description="Training data (new format)")
-    seq_id: Optional[int] = Field(default=None, description="Per-model sequence number (idempotent retries)")
+    seq_id: SeqId = Field(default=None, description="Per-model sequence number (idempotent retries)")
     # Old format fields (for backward compatibility with HTTP tests)
     data: Optional[List[ForwardBackwardDatum]] = Field(default=None, description="Training data (old format)")
     loss_fn: Optional[str] = Field(default=None, description="Loss function (old format)")
@@ -503,7 +509,7 @@ class OptimStepRequest(BaseModel):
     optimizer_params: Optional[Dict[str, Any]] = Field(
         default=None, description="Another family's step parameters, named by `type` (SDK DimuonParams)")
     step_num: Optional[int] = Field(default=None, ge=0, description="Step number for logging")
-    seq_id: Optional[int] = Field(default=None, description="Per-model sequence number (idempotent retries)")
+    seq_id: SeqId = Field(default=None, description="Per-model sequence number (idempotent retries)")
 
     def optim_params(self) -> OptimParams:
         """The one family's parameters this step carries. Raises ValueError (a
