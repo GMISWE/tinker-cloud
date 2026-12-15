@@ -70,10 +70,15 @@ def parse_forward_backward_request(body: bytes) -> Tuple[Dict[str, Any], bool]:
 
     loss_fn_config: Optional[Dict[str, Any]] = None
     if msg.loss_fn_config_v2:
-        loss_fn_config = {
-            k: (v.text if v.WhichOneof("value") == "text" else v.number)
-            for k, v in msg.loss_fn_config_v2.items()
-        }
+        loss_fn_config = {}
+        for key, value in msg.loss_fn_config_v2.items():
+            which = value.WhichOneof("value")
+            if which == "number":
+                loss_fn_config[key] = value.number
+            elif which == "text":
+                loss_fn_config[key] = value.text
+            else:
+                raise WireError(f"loss_fn_config_v2[{key!r}] needs a number or text")
     elif msg.loss_fn_config:
         loss_fn_config = dict(msg.loss_fn_config)
 

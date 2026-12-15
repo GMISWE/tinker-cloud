@@ -129,6 +129,20 @@ def test_loss_fn_config_v2(server, model):
     assert r.status_code == 400 and "must be a number" in r.text
 
 
+def test_loss_config_entry_needs_a_value_even_when_zero_is_valid(server, model):
+    """An unset LossConfigValue was read as a zero lower clip threshold and the pass ran with it."""
+    msg = pb.ForwardBackwardRequest.FromString(_fb_body(model, [1, 2, 3], seq_id=1, loss_fn="ppo"))
+    entry = msg.loss_fn_config_v2["clip_low_threshold"]
+    r = server.post_raw("/api/v1/forward_backward", msg.SerializeToString(), PROTO)
+    assert r.status_code == 422 and "clip_low_threshold" in r.text, r.text
+
+    entry.number = 0.0
+    r = server.post_raw("/api/v1/forward_backward", msg.SerializeToString(), PROTO)
+    assert r.status_code == 200, r.text
+    out = _fb_output(_retrieve(server, r.json()["request_id"], ACCEPT_PROTO))
+    assert out.metrics.get("clip_low_threshold:unique") == 0.0
+
+
 def test_malformed_and_unsupported_proto_bodies_are_422(server, model):
     r = server.post_raw("/api/v1/forward_backward", b"\xff\xff", PROTO)
     assert r.status_code == 422, r.text
