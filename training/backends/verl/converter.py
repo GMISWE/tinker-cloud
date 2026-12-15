@@ -75,9 +75,10 @@ def _cross_entropy_targets(data: List[Datum], seqs: List[torch.Tensor]):
     targets: List[Optional[torch.Tensor]] = []
     weights: List[Optional[torch.Tensor]] = []
     for i, (datum, seq) in enumerate(zip(data, seqs)):
-        t, w = _loss_input(datum, "target_tokens"), _loss_input(datum, "weights")
-        t = None if t is None else _shaped(t, torch.long, "target_tokens", i)
-        w = None if w is None else _shaped(w, torch.float32, "weights", i)
+        target = datum.loss_fn_inputs.get("target_tokens")
+        weight = datum.loss_fn_inputs.get("weights")
+        t = None if target is None else _shaped(target, torch.long, "target_tokens", i)
+        w = None if weight is None else _shaped(weight, torch.float32, "weights", i)
         for name, values in (("target_tokens", t), ("weights", w)):
             if values is not None and values.shape[0] != seq.numel() - 1:
                 raise ValueError(f"datum {i}: {name} has {values.shape[0]} rows for {seq.numel() - 1} target positions")
@@ -94,15 +95,6 @@ def _cross_entropy_targets(data: List[Datum], seqs: List[torch.Tensor]):
         raise ValueError("target_tokens differs across the datums of one call: trailing shapes "
                          f"{sorted(trailing)} (() is one target per position)")
     return targets, weights
-
-
-def _loss_input(datum: Datum, *names):
-    """The first of `names` the client sent in loss_fn_inputs, else None."""
-    for name in names:
-        v = datum.loss_fn_inputs.get(name)
-        if v is not None:
-            return v
-    return None
 
 
 def _extract_tokens(datum: Datum) -> torch.Tensor:
@@ -122,7 +114,7 @@ def _extract_tokens(datum: Datum) -> torch.Tensor:
 
 def _full_tokens(datum: Datum) -> torch.Tensor:
     tokens = _extract_tokens(datum)
-    target = _loss_input(datum, "target_tokens")
+    target = datum.loss_fn_inputs.get("target_tokens")
     if target is not None and len(target.values):
         # SFT shape: model tokens are tokens[:-1]; append the final target token.
         # With [N, K] targets that is the last value sent: the appended token
@@ -172,17 +164,19 @@ class VerlDataConverter(DataConverter):
             responses[i, : n - 1] = seq[1:]
             response_mask[i, : n - 1] = 1
 
-            w, t = sent_weights[i], sent_targets[i]
-            if w is not None:
-                weights[i, : n - 1] = w
-            if t is not None:
-                target_tokens[i, : n - 1] = t
-            adv = _per_position(data[i], i, n - 1, "advantages")
-            if adv is not None:
-                advantages[i, : n - 1] = adv
-            lp = _per_position(data[i], i, n - 1, "logprobs", "log_probs")
-            if lp is not None:
-                old_log_probs[i, : n - 1] = lp
+            if loss_fn == "cross_entropy":
+                w, t = sent_weights[i], sent_targets[i]
+                if w is not None:
+                    weights[i, : n - 1] = w
+                if t is not None:
+                    target_tokens[i, : n - 1] = t
+            else:
+                adv = _per_position(data[i], i, n - 1, "advantages")
+                if adv is not None:
+                    advantages[i, : n - 1] = adv
+                lp = _per_position(data[i], i, n - 1, "logprobs", "log_probs")
+                if lp is not None:
+                    old_log_probs[i, : n - 1] = lp
 
         out = {
             "input_ids": input_ids,
