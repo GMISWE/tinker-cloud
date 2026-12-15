@@ -471,13 +471,24 @@ class ForwardBackwardRequest(BaseModel):
 
 
 class AdamParams(BaseModel):
-    """One AdamW step's hyperparameters (SDK `AdamParams`, sent as `adam_params`)."""
+    """One AdamW step's hyperparameters (SDK `AdamParams`, sent as `adam_params`).
+
+    The bounds are the ones torch.optim.AdamW's constructor checks. They are checked here because a backend
+    writes each step's values into its live optimizer's param_groups (automodel's worker optim_step), which
+    the constructor's checks never see. A value that is not finite is refused (allow_inf_nan=False, as on
+    DimuonParams).
+
+    eps is the one bound stricter than the constructor's, which takes 0. A fresh LoRA has B = 0, so A's gradient
+    is exactly 0 on the first step, and with eps = 0 the update m / (sqrt(v) + eps) is 0/0: a NaN is written into
+    A, and the gradient-norm guard does not see it, the norm being a finite 0. Derived from the update rule, not run."""
+    model_config = ConfigDict(allow_inf_nan=False)
+
     type: Literal["adamw"] = "adamw"   # the SDK's adam_params carry no type: the field names the family
-    learning_rate: float = Field(default=0.0001, description="Learning rate")
-    beta1: float = Field(default=0.9, description="Beta1 coefficient")
-    beta2: float = Field(default=0.95, description="Beta2 coefficient")
-    eps: float = Field(default=1e-12, description="Epsilon for numerical stability")
-    weight_decay: float = Field(default=0.0, description="Weight decay")
+    learning_rate: float = Field(default=0.0001, ge=0, description="Learning rate")
+    beta1: float = Field(default=0.9, ge=0, lt=1, description="Beta1 coefficient")
+    beta2: float = Field(default=0.95, ge=0, lt=1, description="Beta2 coefficient")
+    eps: float = Field(default=1e-12, gt=0, description="Epsilon for numerical stability")
+    weight_decay: float = Field(default=0.0, ge=0, description="Weight decay")
     # the SDK defines 0 (no clipping) and positive norms; a negative one is a caller bug
     grad_clip_norm: float = Field(default=0.0, ge=0, description="Gradient clip norm (0.0 = no clipping)")
 
@@ -508,7 +519,8 @@ class OptimStepRequest(BaseModel):
     def optim_params(self) -> OptimParams:
         """The one family's parameters this step carries. Raises ValueError (a
         400): both keys or neither, a family optimizer_params cannot name, or a
-        field outside the family's constraints."""
+        DimuonParams field outside its constraints. AdamParams' own constraints
+        are checked where the body is parsed: a 422 that never reaches here."""
         if (self.adam_params is None) == (self.optimizer_params is None):
             raise ValueError("optim_step takes exactly one of adam_params (adamw) and optimizer_params (dimuon)")
         if self.adam_params is not None:

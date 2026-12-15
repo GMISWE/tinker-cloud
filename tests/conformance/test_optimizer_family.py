@@ -83,6 +83,44 @@ def test_a_negative_adam_clip_is_422_naming_the_field(server, adamw):
     assert r.status_code == 200, r.text
 
 
+# one case per bound: deleting the bound lets its case through to the optimizer
+@pytest.mark.parametrize("field,value,bound", [
+    ("learning_rate", -1e-4, "greater_than_equal"),   # a gradient ascent step
+    ("beta1", 1.0, "less_than"),                      # bias correction 1 - beta1**t is 0: the update divides by it
+    ("beta1", -0.1, "greater_than_equal"),
+    ("beta2", 1.0, "less_than"),
+    ("beta2", -0.1, "greater_than_equal"),
+    ("eps", 0.0, "greater_than"),                     # a fresh LoRA's first step is 0/0: B = 0 makes A's gradient 0
+    ("weight_decay", -0.1, "greater_than_equal"),
+])
+def test_adam_params_outside_adamws_domain_are_422_naming_the_field(server, adamw, field, value, bound):
+    """Catches a bound deleted from AdamParams: automodel's worker writes a step's values into its AdamW's
+    param_groups, past the constructor's checks. The 422 holds one error, on the field and its bound: every body
+    also carries learning_rate, so a body that only names the field passes a refusal of the wrong one."""
+    r = _step(server, adamw.model_id, {"adam_params": {"learning_rate": 1e-3, field: value}})
+    assert r.status_code == 422, (r.status_code, r.text)
+    assert [(e["loc"], e["type"]) for e in r.json()["detail"]] == [(["body", "adam_params", field], bound)], r.text
+
+
+def test_adam_params_on_adamws_bounds_are_accepted(server, adamw):
+    """Catches a bound made strict. The bounds AdamW includes, each a value a test steps with: a strict bound
+    refuses learning_rate 0 (test_loss_fns.py, test_ordering.py) or tests/gpu/test_automodel_worker.py's linear
+    step (betas and weight_decay 0)."""
+    r = _step(server, adamw.model_id, {"adam_params": {"learning_rate": 0.0, "beta1": 0.0, "beta2": 0.0,
+                                                       "weight_decay": 0.0}})
+    assert r.status_code == 200, r.text
+
+
+def test_an_infinite_adam_learning_rate_is_422_naming_the_field(server, adamw):
+    """Catches a finite check that refuses NaN alone: `learning_rate >= 0` passes inf, so only
+    allow_inf_nan=False refuses it. The body carries model_id, so this is the only error."""
+    body = '{"model_id": "%s", "adam_params": {"learning_rate": Infinity}}' % adamw.model_id
+    r = server.post_raw("/api/v1/optim_step", body.encode(), {"Content-Type": "application/json"})
+    assert r.status_code == 422, (r.status_code, r.text)
+    assert [(e["loc"], e["type"], e["input"]) for e in r.json()["detail"]] == [
+        (["body", "adam_params", "learning_rate"], "finite_number", "inf")], r.text
+
+
 def test_both_or_neither_parameter_key_is_400(server, dimuon):
     r = _step(server, dimuon.model_id, {"adam_params": {"learning_rate": 1e-3},
                                         "optimizer_params": {"type": "dimuon", "learning_rate": 1e-3}})

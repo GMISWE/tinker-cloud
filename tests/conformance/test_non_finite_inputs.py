@@ -80,18 +80,18 @@ def test_a_non_finite_loss_config_number_is_400_naming_the_key(server, model, ar
     assert "loss_fn_config['clip_high_threshold'] must be finite" in r.json()["error"]
 
 
-@pytest.mark.parametrize("body,error", [
-    # the refused value itself is NaN
+@pytest.mark.parametrize("body,errors", [
+    # Catches an echo that cannot write NaN: the refused value itself is NaN
     ('{"model_id": "MODEL", "adam_params": {"learning_rate": 1e-3, "grad_clip_norm": NaN}}',
-     (["body", "adam_params", "grad_clip_norm"], "greater_than_equal", "nan")),
-    # the refused value is the body, which holds Infinity two levels down: a conversion of the top level alone
-    # passes the case above and fails this one
-    ('{"adam_params": {"learning_rate": Infinity}}',
-     (["body", "model_id"], "missing", {"adam_params": {"learning_rate": "inf"}})),
+     [(["body", "adam_params", "grad_clip_norm"], "finite_number", "nan")]),
+    # Catches an echo that converts the top level alone: the refused value is the body, for its missing
+    # model_id, and it holds Infinity two levels down in optimizer_params, which no finite check reads
+    ('{"optimizer_params": {"type": "dimuon", "learning_rate": Infinity}}',
+     [(["body", "model_id"], "missing", {"optimizer_params": {"type": "dimuon", "learning_rate": "inf"}})]),
 ])
-def test_a_body_refused_for_a_field_is_422_naming_it_when_it_holds_a_non_finite_number(server, model, body, error):
+def test_a_body_refused_for_a_field_is_422_naming_it_when_it_holds_a_non_finite_number(server, model, body, errors):
     """FastAPI's 422 echoes the input it refused; JSON has no NaN or Infinity, so the echo raised and the client
     was answered 500. The echo writes each such number as its name."""
     r = server.post_raw("/api/v1/optim_step", body.replace("MODEL", model).encode(), {"Content-Type": "application/json"})
     assert r.status_code == 422, (r.status_code, r.text)
-    assert [(e["loc"], e["type"], e["input"]) for e in r.json()["detail"]] == [error], r.text
+    assert [(e["loc"], e["type"], e["input"]) for e in r.json()["detail"]] == errors, r.text
