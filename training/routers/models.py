@@ -102,7 +102,9 @@ async def create_model(
                 request_id=request_id,
                 base_model=request.base_model,
                 lora_config=request.lora_config.dict() if request.lora_config else None,
-                parallelism_config=request.parallelism_config.dict() if request.parallelism_config else None,
+                # Only a supplied num_gpus overrides the count in ModelService and the Miles builder.
+                parallelism_config=(request.parallelism_config.model_dump(exclude_none=True)
+                                    if request.parallelism_config else None),
                 metadata_storage=metadata_storage,
                 training_clients=training_clients,
                 training_runs_metadata=training_runs_metadata,
