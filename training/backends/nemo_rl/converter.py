@@ -53,8 +53,8 @@ class NemoRLDataConverter(DataConverter):
         if not data:
             return self._empty_batched_data_dict()
 
-        full_tokens_B = [tokens for tokens, _ in map(_full_sequence_tokens, data)]
-        max_seq_len = max(len(t) for t in full_tokens_B)
+        sequences = [_full_sequence_tokens(datum) for datum in data]
+        max_seq_len = max(len(tokens) for tokens, _ in sequences)
         batch_size = len(data)
 
         input_ids = torch.zeros(batch_size, max_seq_len, dtype=torch.long)
@@ -62,12 +62,12 @@ class NemoRLDataConverter(DataConverter):
         token_mask = torch.zeros(batch_size, max_seq_len, dtype=torch.float32)
         sample_mask = torch.ones(batch_size, dtype=torch.float32)
 
-        for i, (datum, full_tokens) in enumerate(zip(data, full_tokens_B)):
+        for i, (datum, (full_tokens, appended_target)) in enumerate(zip(data, sequences)):
             seq_len = len(full_tokens)
             input_ids[i, :seq_len] = full_tokens
             input_lengths[i] = seq_len
 
-            masks = _extract_loss_masks(datum, seq_len)
+            masks = _extract_loss_masks(datum, seq_len, appended_target, i)
             token_mask[i, :seq_len] = masks
 
         from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -120,7 +120,7 @@ class NemoRLDataConverter(DataConverter):
             input_ids[i, :seq_len] = full_tokens
             input_lengths[i] = seq_len
 
-            masks = _extract_loss_masks(datum, seq_len)
+            masks = _extract_loss_masks(datum, seq_len, appended_target, i)
             token_mask[i, :seq_len] = masks
 
             if i == 0:
@@ -129,7 +129,6 @@ class NemoRLDataConverter(DataConverter):
                     seq_len, int(masks.sum().item()),
                 )
 
-            bound, unit = (seq_len - 1, "target positions") if appended_target else (seq_len, "tokens")
             for name, dest in (
                 ("advantages", advantages),
                 ("logprobs", prev_logprobs),
@@ -139,9 +138,8 @@ class NemoRLDataConverter(DataConverter):
                 tensor = datum.loss_fn_inputs.get(name)
                 if tensor is None:
                     continue
+                _validate_loss_input_length(name, len(tensor.values), seq_len, appended_target, i)
                 values = torch.tensor(tensor.values, dtype=torch.float32)
-                if len(values) > bound:
-                    raise ValueError(f"datum {i}: {name} has {len(values)} entries for {bound} {unit}")
                 _place_right_aligned(dest[i], values, seq_len)
 
         from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -467,19 +465,21 @@ def _extract_images(datum: Datum) -> list:
             if chunk.type == "image" and chunk.data is not None]
 
 
-def _extract_loss_masks(datum: Datum, seq_len: int) -> torch.Tensor:
-    """loss_fn_inputs["mask"] padded to seq_len; all-ones when the client sent
-    none (the cookbook's RL datums strip the mask and rely on zero advantages)."""
+def _extract_loss_masks(datum: Datum, seq_len: int, appended_target: bool, index: int) -> torch.Tensor:
+    """Reject masks longer than the input bound and right-align valid masks.
+    Use all ones when omitted (the cookbook strips the mask and relies on
+    zero advantages)."""
     mask = datum.loss_fn_inputs.get("mask")
     if mask is None:
         return torch.ones(seq_len, dtype=torch.float32)
+    count = len(mask.values)
+    _validate_loss_input_length("mask", count, seq_len, appended_target, index)
     masks = torch.tensor(mask.values, dtype=torch.float32)
-    # If masks are response-length, expand to full sequence length
-    if len(masks) < seq_len:
+    if count < seq_len:
         full = torch.zeros(seq_len, dtype=torch.float32)
-        full[seq_len - len(masks):] = masks
+        _place_right_aligned(full, masks, seq_len)
         return full
-    return masks[:seq_len]
+    return masks
 
 
 def _full_sequence_tokens(datum: Datum) -> tuple[torch.Tensor, bool]:
@@ -489,6 +489,12 @@ def _full_sequence_tokens(datum: Datum) -> tuple[torch.Tensor, bool]:
     if target_tokens is not None and len(target_tokens) > 0:
         return torch.cat([tokens, target_tokens[-1:]]), True
     return tokens, False
+
+
+def _validate_loss_input_length(name: str, count: int, seq_len: int, appended_target: bool, index: int) -> None:
+    bound, unit = (seq_len - 1, "target positions") if appended_target else (seq_len, "tokens")
+    if count > bound:
+        raise ValueError(f"datum {index}: {name} has {count} entries for {bound} {unit}")
 
 
 def _place_right_aligned(row: torch.Tensor, values: torch.Tensor, seq_len: int) -> None:
