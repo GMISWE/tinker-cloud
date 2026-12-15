@@ -1,11 +1,14 @@
 """One fake-backend engine process for the engine tests: started on its own socket with the backend's
 trace and gate under a temp dir, a source model created and saved, stopped with SIGTERM."""
 import contextlib
+import http.server
 import json
 import os
 import signal
+import socketserver
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Iterator, Optional, Tuple
@@ -15,6 +18,46 @@ import httpx
 REPO = Path(__file__).resolve().parents[3]
 KEY = {"X-API-Key": "k"}
 SOURCE = "model_t_0123456789abcdef"
+
+
+class GatewayStub(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    """Record failed-create callbacks and optionally delay the first one's response."""
+    daemon_threads = True
+
+    def __init__(self, path: str, report_status: int = 200) -> None:
+        self.reports: list = []
+        self.hold = threading.Event()
+        self.released = threading.Event()
+        self.report_status = report_status
+        super().__init__(path, _GatewayHandler)
+
+
+class _GatewayHandler(http.server.BaseHTTPRequestHandler):
+    server: GatewayStub
+
+    def _answer(self) -> None:
+        length = int(self.headers.get("content-length") or 0)
+        self.rfile.read(length)
+        status = 200
+        if self.command == "DELETE" and "/models/" in self.path:
+            self.server.reports.append(self.path.rsplit("/", 1)[1])
+            if len(self.server.reports) == 1 and self.server.hold.is_set():
+                self.server.released.wait(timeout=30)
+            status = self.server.report_status
+        body = b"{}"
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST = do_DELETE = _answer
+
+    def address_string(self) -> str:
+        return "engine"
+
+    def log_message(self, format, *args) -> None:
+        pass
 
 
 def env(tmp: Path) -> dict:

@@ -88,6 +88,22 @@ def test_a_create_goes_to_the_engine_its_base_model_names_and_an_unlisted_one_is
     run(main())
 
 
+def test_create_conflict_is_reported_even_when_the_other_base_model_engine_is_down(tmp_path):
+    async def main():
+        t = Two(str(tmp_path))
+        async with t.serving() as h:
+            sid = await h.create_session()
+            path = "/api/v1/create_model"
+            first = await h.post_json(path, _create(sid, "fake/a"))
+            assert first.status_code == 200, first.text
+            t.down("b")
+            conflict = await h.post_json(path, _create(sid, "fake/b"))
+            assert conflict.status_code == 409 and "model_seq_id 0" in conflict.json()["error"], conflict.text
+            assert (await h.post_json(path, _create(sid, "fake/b", 1))).status_code == 503
+            assert t.b.requests == []
+    run(main())
+
+
 def test_without_a_table_one_engine_of_any_name_serves_every_base_model_and_a_second_name_is_409(tmp_path):
     """Catches the unset table tied to the backend's name (an engine named otherwise left running unregistered),
     and a second engine admitted beside the first."""
