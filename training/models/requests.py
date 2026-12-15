@@ -359,6 +359,29 @@ class Datum(BaseModel):
     loss_fn_inputs: Dict[str, TensorData] = Field(..., description="Loss function inputs")
 
 
+def _model_input_holds_tokens(model_input: ModelInput) -> bool:
+    """Whether the form a converter reads holds a token. The form is the chunks when the list is not empty,
+    else `tokens` when it is not None, else `input_ids`, as verl's and automodel's converters pick it:
+    `{"tokens": [], "input_ids": [1]}` is read as its empty `tokens`. The tokens of a chunk list are those of
+    its text chunks: an image chunk counts as no token, even one that carries `tokens`, as nemo_rl's and
+    megatron_bridge's converters skip it and automodel's, torchtitan's and mlx's refuse image input.
+    nemo_rl's and megatron_bridge's `_extract_tokens` fall through to `tokens` when no text chunk holds a
+    token list; such a chunk list is refused here, so that fall-through is no longer reached."""
+    if model_input.chunks:
+        return any(chunk.tokens for chunk in model_input.chunks if chunk.type != "image")
+    if model_input.tokens is not None:
+        return bool(model_input.tokens)
+    return bool(model_input.input_ids)
+
+
+def refuse_empty_model_inputs(data: Sequence[Datum]) -> None:
+    """Raises ValueError (a 400) naming the first datum whose model_input holds no token, as
+    PromptInput.get_tokens refuses a prompt."""
+    for i, datum in enumerate(data):
+        if not _model_input_holds_tokens(datum.model_input):
+            raise ValueError(f"model_input of datum {i} holds no tokens")
+
+
 # The loss inputs in which NaN is refused: no loss can guard against it (a clamp keeps NaN, and NaN times
 # a zero advantage is NaN). -inf stays a value of `logprobs`: a sampler returns it for a token whose
 # logprob was not finite, and the RL losses clamp and count it.
