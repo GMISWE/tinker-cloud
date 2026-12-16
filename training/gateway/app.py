@@ -401,7 +401,7 @@ def sdk_face(gateway: Gateway) -> FastAPI:
             session = store.get_session(request.session_id)
             if session is None:   # finished, then reaped between the two reads
                 raise HTTPException(status_code=404, detail=f"Session not found: {request.session_id}")
-            raise HTTPException(status_code=410, detail=f"Session finished ({session.finish_reason}): {request.session_id}")
+            raise HTTPException(status_code=410, detail=session.finished_message())
         return SessionHeartbeatResponse()
 
     @app.post("/api/v1/create_sampling_session", response_model=CreateSamplingSessionResponse)
@@ -409,8 +409,9 @@ def sdk_face(gateway: Gateway) -> FastAPI:
         """A sampler names its owning model: a tinker:// model_path does, through the engine that
         holds the checkpoint. A bare base_model is a base-model sampler when the engine serves that
         base model; the engine's verdict (400 when it does not) is the answer."""
-        if not store.exists(request.session_id):
-            raise HTTPException(status_code=404, detail=f"Session not found: {request.session_id}")
+        inactive = gateway.decider.inactive_session(request.session_id)
+        if inactive is not None:
+            raise HTTPException(status_code=inactive.status, detail=inactive.message)
         if not request.model_path and not request.base_model:
             raise HTTPException(status_code=400, detail="Provide sampling_session_id or a tinker:// model_path")
         model_id = routing.model_of_path(request.model_path) if request.model_path else None
