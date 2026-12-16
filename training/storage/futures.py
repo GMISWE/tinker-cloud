@@ -54,8 +54,8 @@ def _canonical(value: Any) -> Any:
 
 
 class DuplicateSeqId(ValueError):
-    """A (model_id, seq_id) pair was reused with a different request; `request_id` is the one filed
-    there, `status` its status."""
+    """A create or per-model sequence key was reused with a different request; `request_id` is
+    the one filed there, `status` its status."""
 
     def __init__(self, message: str, request_id: str, status: str) -> None:
         super().__init__(message)
@@ -64,7 +64,7 @@ class DuplicateSeqId(ValueError):
 
 
 class Filed(NamedTuple):
-    """The request filed under a (model_id, seq_id), read in one locked statement."""
+    """The request filed under a create or per-model sequence key, read in one locked statement."""
     request_id: str
     status: str
     create_failed: bool   # the model create this request runs raised (mark_create_failed)
@@ -117,6 +117,7 @@ class FuturesStorage:
         cur.execute("CREATE INDEX IF NOT EXISTS idx_futures_status ON futures(status)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_futures_created ON futures(created_at)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_futures_model ON futures(model_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_futures_create ON futures(model_id) WHERE operation = 'create_model'")
         cur.execute("""
             CREATE UNIQUE INDEX IF NOT EXISTS idx_futures_model_seq
             ON futures(model_id, seq_id) WHERE seq_id IS NOT NULL
@@ -162,6 +163,21 @@ class FuturesStorage:
         DuplicateSeqId."""
         with self._lock:
             return self._filed(model_id, seq_id, operation, self.payload_hash(payload))
+
+    def filed_create(self, model_id: str, payload: Dict[str, Any]) -> Optional[Filed]:
+        """A create owns its model ID, not any of the client's training sequence numbers."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT request_id, payload_hash, status, create_failed FROM futures "
+                "WHERE model_id = ? AND operation = 'create_model' ORDER BY created_at, request_id LIMIT 1",
+                (model_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        request_id, phash, status, create_failed = row
+        if phash != self.payload_hash(payload):
+            raise DuplicateSeqId(f"Model {model_id} is taken by a create with a different body", request_id, status)
+        return Filed(request_id, status, bool(create_failed))
 
     def _filed(self, model_id: str, seq_id: int, operation: str, phash: str) -> Optional[Filed]:
         # caller holds the lock
@@ -270,6 +286,13 @@ class FuturesStorage:
                 if fut is not None:
                     self._cache_put(fut)
             return dict(fut) if fut is not None else None
+
+    def has_pending_unload(self, model_id: str) -> bool:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT 1 FROM futures WHERE model_id = ? AND operation = 'unload_model' AND status = 'pending' LIMIT 1",
+                (model_id,),
+            ).fetchone() is not None
 
     def list_futures(self, model_id: Optional[str] = None, status: Optional[str] = None,
                      limit: int = 100) -> List[Dict[str, Any]]:

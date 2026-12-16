@@ -4,6 +4,11 @@ import asyncio
 import re
 
 import orjson
+import pytest
+
+from training.gateway import app as gateway_app
+from training.gateway.decide import Route
+from training.gateway.forward import EngineUnreachable
 
 from .support import MODEL, Harness, run, serve_uds
 
@@ -66,6 +71,113 @@ def test_the_model_is_recorded_before_the_engine_answers_and_dropped_on_its_404(
                 assert (await h.control.delete(f"/engines/fake/models/{r3}")).status_code == 204
                 assert (await h.control.delete(f"/engines/fake/models/{r3}")).status_code == 404
                 assert (await h.get(f"/api/v1/sessions/{sid}")).json()["training_run_ids"] == []
+        finally:
+            await h.close()
+    run(main())
+
+
+def test_create_resend_uses_the_same_model_id_and_a_different_body_conflicts(tmp_path):
+    async def main():
+        h = Harness(str(tmp_path))
+        try:
+            async with serve_uds(h.engine, h.engine_socket):
+                await h.register()
+                sid = await h.create_session()
+                path = "/api/v1/create_model"
+                body = _create(sid)
+                first = await h.post_json(path, body)
+                assert first.status_code == 200, first.text
+                retry = await h.post_json(path, dict(reversed(list(body.items()))))
+                assert retry.status_code == 200 and retry.json() == first.json(), retry.text
+                other = await h.post_json(path, {**body, "lora_config": {"rank": 4}})
+                assert other.status_code == 409 and "model_seq_id 0" in other.json()["error"], other.text
+                model_id = first.json()["model_id"]
+                assert [r["headers"]["x-model-id"] for r in h.engine.requests if r["path"] == path] == [model_id, model_id]
+                assert h.store.model_ids() == [model_id]
+        finally:
+            await h.close()
+    run(main())
+
+
+@pytest.mark.parametrize("engine_name", ["fake", "replacement"])
+def test_create_resend_after_gateway_503_when_the_first_connect_failed(tmp_path, engine_name):
+    async def main():
+        h = Harness(str(tmp_path), engines=None)
+        try:
+            async with serve_uds(h.engine, h.engine_socket):
+                assert (await h.register()).status_code == 200
+            sid = await h.create_session()
+            path = "/api/v1/create_model"
+            first = await h.post_json(path, _create(sid))
+            assert first.status_code == 503, first.text
+            assert not [r for r in h.engine.requests if r["path"] == path]
+            assert h.store.model_ids() == []
+            socket = str(tmp_path / f"{engine_name}.sock")
+            async with serve_uds(h.engine, socket):
+                assert (await h.register(engine_name, socket)).status_code == 200
+                retry = await h.post_json(path, _create(sid))
+                assert retry.status_code == 200 and retry.json()["model_id"].startswith(f"model_{engine_name}_"), retry.text
+                assert h.store.model_ids() == [retry.json()["model_id"]]
+        finally:
+            await h.close()
+    run(main())
+
+
+def test_a_refused_connect_does_not_release_an_earlier_unanswered_create(tmp_path, monkeypatch):
+    forward = gateway_app.forward
+
+    async def lose_answer(*args, **kwargs):
+        await forward(*args, **kwargs)
+        raise EngineUnreachable("create response lost")
+
+    async def main():
+        h = Harness(str(tmp_path), engines=None)
+        try:
+            sid = await h.create_session()
+            path = "/api/v1/create_model"
+            body = _create(sid)
+            async with serve_uds(h.engine, h.engine_socket):
+                assert (await h.register()).status_code == 200
+                with monkeypatch.context() as patch:
+                    patch.setattr(gateway_app, "forward", lose_answer)
+                    first = await h.post_json(path, body)
+                assert first.status_code == 503, first.text
+                model_id = h.engine.requests[-1]["headers"]["x-model-id"]
+            refused = await h.post_json(path, body)
+            assert refused.status_code == 503, refused.text
+            assert h.store.model_ids() == [model_id]
+            socket = str(tmp_path / "replacement.sock")
+            async with serve_uds(h.engine, socket):
+                assert (await h.register("replacement", socket)).status_code == 200
+                retry = await h.post_json(path, body)
+                assert retry.status_code == 503 and "'fake'" in retry.json()["error"], retry.text
+                assert [r["path"] for r in h.engine.requests].count(path) == 1
+        finally:
+            await h.close()
+    run(main())
+
+
+def test_a_same_body_reservation_on_a_new_engine_makes_a_stale_route_retriable(tmp_path, monkeypatch):
+    async def main():
+        h = Harness(str(tmp_path))
+        try:
+            async with serve_uds(h.engine, h.engine_socket):
+                assert (await h.register()).status_code == 200
+                sid = await h.create_session()
+                decide = h.gateway.decider.decide
+
+                def reserve_after_route(*args):
+                    decision = decide(*args)
+                    assert isinstance(decision, Route) and decision.record is not None
+                    r = decision.record
+                    model_id = r.model_id.replace("model_fake_", "model_replacement_", 1)
+                    assert h.store.add_model(sid, model_id, r.model_seq_id, r.base_model, "replacement", r.create_hash) == model_id
+                    return decision
+
+                monkeypatch.setattr(h.gateway.decider, "decide", reserve_after_route)
+                retry = await h.post_json("/api/v1/create_model", _create(sid))
+                assert retry.status_code == 503, retry.text
+                assert not h.engine.requests
         finally:
             await h.close()
     run(main())

@@ -16,6 +16,7 @@ from typing import Dict, Literal, Optional
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 
+from ..storage.futures import DuplicateSeqId
 from ..services.checkpoint_service import CheckpointService
 from ..services.model_service import CreateInProgress, DeleteInProgress, ModelService
 from ..core.task_manager import TaskManager
@@ -78,15 +79,35 @@ async def create_model(
     Create a new training model with Ray actors and GPU resources.
     This operation is asynchronous - use retrieve_future to check status.
 
-    The gateway mints the model id and records the model under its session before the
-    request reaches here; the engine creates the model under that id.
+    The gateway records the model before the request reaches here. Resends carry its
+    model id and get the original request's future.
     """
-    request_id = generate_request_id()
     if not x_model_id:
         raise HTTPException(status_code=400, detail=f"{MODEL_ID_HEADER} is required: model ids are minted by the gateway")
     if engine_name_of(x_model_id) != engine_name():
         raise HTTPException(status_code=400, detail=f"{MODEL_ID_HEADER} {x_model_id!r} does not name this engine ({engine_name()})")
     model_id = x_model_id
+    payload = request.model_dump()
+    futures_storage = task_manager.futures_storage
+    try:
+        first = futures_storage.filed_create(model_id, payload)
+    except DuplicateSeqId as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    if first is not None:
+        if first.create_failed:
+            # The resend may have recorded the failed model at the gateway again.
+            await report_create_failed(http_request, model_id)
+            return AsyncOperationResponse(request_id=first.request_id, model_id=model_id)
+        if first.status == "pending":
+            return AsyncOperationResponse(request_id=first.request_id, model_id=model_id)
+    if model_id in training_clients:
+        if futures_storage.has_pending_unload(model_id):
+            raise HTTPException(status_code=409, detail=f"Model {model_id} is being unloaded")
+        if first is not None:
+            return AsyncOperationResponse(request_id=first.request_id, model_id=model_id)
+        raise HTTPException(status_code=400, detail=f"Model {model_id} already exists but its create future expired")
+    if first is not None or metadata_storage.load_training_run(model_id) is not None:
+        raise HTTPException(status_code=400, detail=f"Model {model_id} was deleted, or freed by an engine restart")
 
     # The family is fixed for the model's life; a family the
     # backend does not serve fails here, not by training under another one.
@@ -95,6 +116,7 @@ async def create_model(
         service.require_optimizer(request.optimizer_config)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    request_id = generate_request_id()
 
     async def execute():
         try:
@@ -113,18 +135,18 @@ async def create_model(
                 user_metadata=request.user_metadata,
             )
         except Exception:
-            # the gateway recorded the model at submit; a create that fails is reported before the future is
+            # A resend can arrive while the report is still on its way.
+            futures_storage.mark_create_failed(request_id)
             await report_create_failed(http_request, model_id)
             raise
 
-    # The gateway recorded the model at submit, so a delete while the create runs is refused, not answered
-    # 404. A delete that reaches the engine before this request does (the create still in transit) gets 404.
+    # Do not await between looking up the first future and filing a new one.
     service.submit_create(
         task_manager,
         request_id=request_id,
         operation="create_model",
         model_id=model_id,
-        payload=request.dict(),
+        payload=payload,
         task_func=execute,
     )
 

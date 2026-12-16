@@ -3,6 +3,7 @@ Helper utilities for the training API.
 
 This module provides common helper functions used across the training API.
 """
+import hashlib
 import logging
 import re
 import uuid
@@ -24,9 +25,10 @@ def set_engine_name(name: str) -> None:
     _ENGINE_NAME = valid_engine_name(name)
 
 
-def mint_id(kind: str, engine: str) -> str:
-    """`<kind>_<engine>_<hex16>`: the shape `engine_name_of` reads back."""
-    return f"{kind}_{engine}_{uuid.uuid4().hex[:16]}"
+def mint_id(kind: str, engine: str, *, key: Optional[bytes] = None) -> str:
+    """An engine-routed ID, deterministic when the caller supplies a stable key."""
+    token = uuid.uuid4().hex if key is None else hashlib.sha256(key).hexdigest()
+    return f"{kind}_{engine}_{token[:16]}"
 
 
 def engine_name() -> str:
