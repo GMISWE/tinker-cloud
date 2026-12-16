@@ -46,12 +46,17 @@ SHARD_KEYS = {"adamw": ("exp_avg", "exp_avg_sq"), "dimuon": ("momentum",)}
 _WRAPPER_SEGMENTS = ("_orig_mod.", "_checkpoint_wrapped_module.")
 
 
+def strip_wrappers(name: str) -> str:
+    """A module name without the segments torch.compile and activation checkpointing add."""
+    for segment in _WRAPPER_SEGMENTS:
+        name = name.replace(segment, "")
+    return name
+
+
 def peft_key(name: str) -> str:
     """`model.layers.0.self_attn.q_proj.lora_A.weight` ->
     `base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight`."""
-    for segment in _WRAPPER_SEGMENTS:
-        name = name.replace(segment, "")
-    return PEFT_PREFIX + name
+    return PEFT_PREFIX + strip_wrappers(name)
 
 
 # `<module>.lora_A.weight`, or `<module>.lora_A.<slice>.weight` on a per-slice module
