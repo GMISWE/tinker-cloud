@@ -186,14 +186,11 @@ async def retrieve_future(
     # Pending: long-poll on the operation's task, then re-check once.
     # get_task returning None means the task finished (or predates a
     # restart) — the re-read below covers that race.
+    # asyncio.wait returns when the task ends or the hold elapses. It raises neither the task's error
+    # (the task records its own failure in storage) nor a timeout, and it leaves the task running.
     task = TaskManager.get_task(request_id)
     if task is not None:
-        try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=LONG_POLL_HOLD_S)
-        except asyncio.TimeoutError:
-            pass
-        except Exception:  # noqa: BLE001, S110  (#192)
-            pass  # task errors are recorded in storage as status=failed
+        await asyncio.wait({task}, timeout=LONG_POLL_HOLD_S)
     refreshed = futures_storage.get_future(request_id)
     if refreshed and refreshed["status"] != "pending":
         return await _respond(refreshed)
