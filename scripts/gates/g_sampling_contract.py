@@ -69,7 +69,9 @@ def main():
             st = sample(max_tokens=64, seed=42, temperature=0.0, stop=[stop_id]).sequences[0]
             check("token stop: last token is stop id", st.tokens and st.tokens[-1] == stop_id and st.stop_reason == "stop",
                   f"len={len(st.tokens)} last={st.tokens[-1] if st.tokens else None} stop_id={stop_id} stop_reason={st.stop_reason}")
-            check("token stop: greedy prefix matches free sample", st.tokens == f.tokens[:5], f"{st.tokens[:6]} vs {f.tokens[:6]}")
+            # the stop id can also come before index 4: a correct engine stops at its first occurrence
+            check("token stop: greedy prefix matches free sample", st.tokens == f.tokens[:f.tokens.index(stop_id) + 1],
+                  f"{st.tokens[:6]} vs {f.tokens[:6]}")
             check("len(tokens)==len(logprobs) stopped", len(st.tokens) == len(st.logprobs))
         else:
             check("token stop", False, f"free sample too short ({len(f.tokens)}) to pick a stop id")
