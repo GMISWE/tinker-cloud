@@ -9,6 +9,7 @@ import re
 from argparse import Namespace
 
 import pytest
+import tinker.types as tinker_types
 
 from tinkercloud.training.backends.miles import builder
 
@@ -105,6 +106,31 @@ def test_pad_multiplier_is_overridable(monkeypatch):
     monkeypatch.setenv("SLIME_DATA_PAD_MULT", "1024")
     cli = _build(builder)
     assert _flag_value(cli, "--data-pad-size-multiplier") == "1024"
+
+
+def test_the_boot_optimizer_is_the_sdks_contract_on_the_cli(cli):
+    # Catches a CLI that carries none of the optimizer. A step sets miles' learning rate only, so the actors would
+    # clip every step at the parse default 1.0, where the SDK's default asks for no clipping, and run a beta2 that is
+    # not the SDK's. eps is the cookbook's 1e-8, not the SDK's 1e-12 (config.BOOT_ADAM_EPS).
+    sdk = tinker_types.AdamParams()
+    flags = ("--clip-grad", "--adam-beta1", "--adam-beta2", "--adam-eps")
+    boot = {flag: _flag_value(cli, flag) for flag in flags}
+    assert {flag: value and float(value) for flag, value in boot.items()} == {
+        "--clip-grad": sdk.grad_clip_norm, "--adam-beta1": sdk.beta1, "--adam-beta2": sdk.beta2, "--adam-eps": 1e-8,
+    }
+
+
+def test_the_boot_clip_is_overridable(monkeypatch):
+    # Catches a deployment that cannot boot the clip its clients send (the cookbook's SDK reference for agents uses 1.0).
+    monkeypatch.setenv("SLIME_CLIP_GRAD", "1.0")
+    assert _flag_value(_build(builder), "--clip-grad") == "1.0"
+
+
+def test_no_optimizer_arg_is_set_after_parsing(builder_src):
+    # Catches a post-parse optimizer arg: it never reaches the actors, but the server's handle.args keeps it, so the
+    # step check would compare a client's AdamParams with values the actors do not run.
+    hits = re.findall(r"^\s*args\.(?:adam_beta1|adam_beta2|adam_eps|clip_grad)\s*=.*$", builder_src, flags=re.MULTILINE)
+    assert not hits, "the builder sets optimizer args after parsing:\n  " + "\n  ".join(h.strip() for h in hits)
 
 
 @pytest.fixture(scope="module")

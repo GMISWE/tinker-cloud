@@ -9,7 +9,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from ..base import ArgumentBuilder
 from ...utils.model_config import detect_num_gpus, load_model_config
-from .config import MilesConfig
+from .config import ADAM_DEFAULTS, BOOT_ADAM_EPS, MilesConfig
 from .model_setup import (
     auto_detect_all_parallelism,
     compute_sglang_mem_fraction,
@@ -267,6 +267,12 @@ class MilesArgumentBuilder(ArgumentBuilder):
             # Weight decay - must be in minimal_args so Megatron's parse_args sees it
             # (Megatron defaults to 0.01; set to 0 for RL where weight decay fights policy updates)
             '--weight-decay', str(self.cfg.weight_decay),
+            # The rest of the optimizer the actors boot with (config.ADAM_DEFAULTS, BOOT_ADAM_EPS): a step sets the
+            # learning rate only.
+            '--clip-grad', str(self.cfg.clip_grad),
+            '--adam-beta1', str(ADAM_DEFAULTS.beta1),
+            '--adam-beta2', str(ADAM_DEFAULTS.beta2),
+            '--adam-eps', str(BOOT_ADAM_EPS),
             # Note: --normalize-advantages defaults to False, which is correct
             # (tinker-cookbook already centers advantages within groups)
             # Parallelism — actor-num-gpus-per-node must be set here so parse_args()
@@ -500,9 +506,6 @@ class MilesArgumentBuilder(ArgumentBuilder):
         # via adam_params.learning_rate (Tinker API pattern)
         args.optimizer = "adam"
         args.lr = 1e-6
-        args.adam_beta1 = 0.9
-        args.adam_beta2 = 0.98
-        args.adam_eps = 1e-8
         wd = self.cfg.weight_decay
         args.weight_decay = wd
         args.start_weight_decay = wd

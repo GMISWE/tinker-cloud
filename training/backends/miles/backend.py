@@ -281,6 +281,10 @@ def _boot_clip_range(args) -> tuple:
     return 1.0 - args.eps_clip, 1.0 + args.eps_clip_high
 
 
+# A call's value is the actors' boot value when it is within this of it.
+_BOOT_MATCH_TOLERANCE = 1e-9
+
+
 def _check_miles_clip_config(h: "MilesHandle", loss_fn: str, loss_fn_config: Optional[Dict[str, float]]) -> None:
     """eps_clip is read once at actor boot and both RL losses share the clamp:
     importance_sampling needs a range that cannot bind, ppo exactly the call's range."""
@@ -296,12 +300,35 @@ def _check_miles_clip_config(h: "MilesHandle", loss_fn: str, loss_fn_config: Opt
                        "SLIME_EPS_CLIP_HIGH before create_model (default boot is unclipped)",
         )
     low, high = clip_thresholds(loss_fn, loss_fn_config)
-    if abs(low - boot_low) > 1e-9 or abs(high - boot_high) > 1e-9:
+    if abs(low - boot_low) > _BOOT_MATCH_TOLERANCE or abs(high - boot_high) > _BOOT_MATCH_TOLERANCE:
         raise UnsupportedFeatureError(
             f"ppo clip thresholds ({low}, {high})", backend="miles",
             suggestion=f"this actor group was booted with ({boot_low:g}, {boot_high:g}); "
                        f"set SLIME_EPS_CLIP={1 - low:g} SLIME_EPS_CLIP_HIGH={high - 1:g} before create_model",
         )
+
+
+# AdamParams field, the Megatron arg the actors boot it into, and the MilesConfig field that sets the boot value.
+_BOOT_ADAM_FIELDS = (
+    ("grad_clip_norm", "clip_grad", "clip_grad"),
+    ("beta1", "adam_beta1", None),
+    ("beta2", "adam_beta2", None),
+    ("weight_decay", "weight_decay", "weight_decay"),
+)
+
+
+def _check_miles_adam_params(h: "MilesHandle", optim_params: OptimParams) -> None:
+    """A step sets the learning rate only: the clip, betas and weight decay are the actors' boot values, so a step
+    asking for others is refused rather than taken with the boot's. eps is not checked (config.BOOT_ADAM_EPS)."""
+    for field_name, arg, knob in _BOOT_ADAM_FIELDS:
+        requested, booted = getattr(optim_params, field_name), getattr(h.args, arg)
+        if abs(requested - booted) > _BOOT_MATCH_TOLERANCE:
+            serve = (f"set {MilesConfig.ENV[knob]}={requested:g} before create_model" if knob
+                     else "miles boots the SDK's default betas")
+            raise UnsupportedFeatureError(
+                f"{field_name}={requested:g}", backend="miles",
+                suggestion=f"this actor group was booted with {field_name}={booted:g}; {serve}",
+            )
 
 
 def _refuse_topk(backend: str, topk_sample_logprobs: int, topk_prompt_logprobs: int) -> None:
@@ -1103,8 +1130,10 @@ class MilesBackend(TrainingBackend[MilesHandle]):
         handle: MilesHandle,
         optim_params: OptimParams,
     ) -> Dict[str, Any]:
-        # Miles applies the learning rate only: betas/eps are Megatron args
-        # fixed at creation.
+        # Miles applies the learning rate only: the clip, betas, eps and weight
+        # decay are Megatron args fixed at creation. A step asking for another
+        # clip, beta or weight decay is refused; eps: config.BOOT_ADAM_EPS.
+        _check_miles_adam_params(handle, optim_params)
         learning_rate = optim_params.learning_rate
 
         async def _run() -> Dict[str, Any]:
