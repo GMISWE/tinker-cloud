@@ -164,6 +164,10 @@ class Session:
     model_ids: List[str]     # in model_seq_id order
     sampler_ids: List[str]
 
+    def finished_message(self) -> str:
+        """The 410 text of every request a finished session refuses."""
+        return f"Session finished ({self.finish_reason}): {self.session_id}"
+
 
 class SessionStore:
     """The gateway's durable state. `path=None` is an in-memory store for one process (tests)."""

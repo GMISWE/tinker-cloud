@@ -250,12 +250,13 @@ class Decider:
             add.append((_PINNED_HEADER, str(sampler.pinned_version).encode()))
         return engine, add
 
-    def _reject_inactive_session(self, session_id: str) -> Optional[Reject]:
+    def inactive_session(self, session_id: str) -> Optional[Reject]:
+        """Why `session_id` takes no new model or sampler: unknown 404, finished 410; None when it takes one."""
         session = self._sessions.get_session(session_id)
         if session is None:
             return Reject(404, f"Session not found: {session_id}")
         if session.finished_at is not None:
-            return Reject(410, f"Session finished ({session.finish_reason}): {session_id}")
+            return Reject(410, session.finished_message())
         return None
 
     def _create_model(self, engine: EngineRow, doc: dict) -> Union[Route, Reject]:
@@ -266,7 +267,7 @@ class Decider:
             req = CreateModelRequest.model_validate(doc)
         except ValidationError:
             return Route(engine, [])
-        rejected = self._reject_inactive_session(req.session_id)
+        rejected = self.inactive_session(req.session_id)
         if rejected is not None:
             return rejected
         model_id = mint_id("model", engine.name)
@@ -285,7 +286,7 @@ class Decider:
         if not creates:
             return Route(engine, [])
         assert req.session_id is not None and req.model_seq_id is not None  # creates() checked both
-        rejected = self._reject_inactive_session(req.session_id)
+        rejected = self.inactive_session(req.session_id)
         if rejected is not None:
             return rejected
         if req.base_model is not None:   # None: the checkpoint's own base model, which its engine serves
