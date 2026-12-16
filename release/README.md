@@ -34,9 +34,13 @@ The exact `tinker` releases this server was run against. Read on `main` at `ae29
 (`.github/server-requirements.txt`) the way the CI `conformance` job installs it. ✅ means every test passed. To work
 against this server, install one of the releases marked ✅.
 
+The row for 0.43.0, which came out on 2026-12-09, was added on 2026-12-16. It was run twice. One run is at `ae2918f`,
+so it compares with the other rows (359 tests). The other is on `main` at `97a1716`, which has 427 conformance tests.
+
 | `tinker` | Result |
 | --- | --- |
-| 0.42.0, newest on PyPI at the reading | ✅ 359 passed |
+| 0.43.0, newest on PyPI on 2026-12-16 | ✅ 359 passed at `ae2918f`; ✅ 427 passed on `main` at `97a1716` |
+| 0.42.0 | ✅ 359 passed |
 | 0.41.0 | ✅ 359 passed |
 | 0.40.1 | ✅ 359 passed |
 | 0.40.0 | ✅ 359 passed |
