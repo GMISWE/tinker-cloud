@@ -12,6 +12,8 @@ the per-model save counter, and records what happened to each save:
     <checkpoint_base>/<model_id>/native/                   the backend's private
                                                            per-model area
                                                            (Megatron --save, ...)
+    <checkpoint_base>/<model_id>/.replaced/<id>/           a checkpoint a save in
+                                                           flight replaces
 
 Backends receive resolved directories (``root``, ``native_root``) and own what
 goes inside them; they never see a URI. Records hold identity, status, the
@@ -24,8 +26,12 @@ it outlives the saves it numbered and goes when the model is released. A
 save is ``pending`` between ``begin_save`` and ``complete``/``fail``; a read
 through ``require`` refuses anything but ``completed``, and a completed record
 past its ``expires_at`` (the client's ttl_seconds, or a later ``set_ttl``) reads
-as not found. Expired records and bytes are swept in the background. Pending
-rows left behind by a crash are marked failed at boot (``sweep_pending``).
+as not found. Expired records and bytes are swept in the background. A save
+under the name of an existing checkpoint keeps that checkpoint's record in its
+own and its bytes under ``<model_id>/.replaced/`` until it completes; one that
+fails puts both back. Pending rows left behind by a crash fail the same way at
+boot (``sweep_pending``); one whose rollback fails again stays pending, and the
+next read, save, delete or TTL change of its name retries it.
 """
 from __future__ import annotations
 
@@ -33,11 +39,12 @@ import asyncio
 import logging
 import os
 import shutil
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..storage.metadata import MetadataReadError, MetadataStorage
 
@@ -45,6 +52,11 @@ logger = logging.getLogger(__name__)
 
 SCHEME = "tinker://"
 NATIVE_DIRNAME = "native"
+# <model_id>/.replaced/<id>: the bytes of a checkpoint a save in flight replaces. No ref names it: a ref's root is
+# <model_id>/<kind>/<name>.
+REPLACED_DIRNAME = ".replaced"
+# the error of a save whose rollback is finished by a later fail() than its own
+ABANDONED_SAVE = "previous save did not finish"
 EXPIRED_SWEEP_INTERVAL_S = 60.0
 MAX_RECORD_NAME_BYTES = 255
 MAX_RECORDS_PER_MODEL = 100000   # what one listing of a model's metadata directory reads
@@ -91,7 +103,7 @@ class CheckpointFailed(CheckpointError):
 
 
 class CheckpointExists(CheckpointError):
-    """A save without overwrite names a checkpoint that is being saved, or is saved and not expired."""
+    """A save names a checkpoint still being saved, or, without overwrite, one saved and not expired."""
     # not 409: the SDK sends a 409 again, and a repeated duplicate save cannot succeed
     status_code = 400
 
@@ -182,7 +194,8 @@ class CheckpointSaveOptions:
     """Options carried from a save request to the store.
 
     `ttl_seconds=None` means no expiry. `overwrite=False` refuses pending or
-    unexpired completed records. `user_metadata` replaces the old value.
+    unexpired completed records; `overwrite=True` refuses a save still in
+    flight. `user_metadata` replaces the old value.
     """
 
     ttl_seconds: Optional[int]
@@ -217,12 +230,44 @@ def _expires_at(ttl_seconds: Optional[int]) -> Optional[str]:
     return (datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)).isoformat()
 
 
+def _settled(record: Dict[str, Any], status: CheckpointStatus, error: Optional[str]) -> Dict[str, Any]:
+    """A pending record as `status`, without what it carried for its save (begin_save)."""
+    out = {k: v for k, v in record.items() if k not in ("replaces", "replaced_root")}
+    out.update(status=status.value, error=error, completed_at=datetime.utcnow().isoformat())
+    return out
+
+
+def _discard_replaced(path: Path) -> None:
+    """Only unreferenced bytes: a cleanup error must not fail a completed save or the next boot."""
+    try:
+        if path.exists():
+            shutil.rmtree(path)
+    except OSError as e:
+        logger.warning("Could not remove replaced checkpoint bytes at %s: %s", path, e)
+
+
+def _discard_unheld(replaced: Path, held: Set[str]) -> None:
+    """The bytes under a model's .replaced/ that no pending record names (`held`: their replaced_root), best
+    effort as _discard_replaced: a rollback still to be retried puts its bytes back from there."""
+    if not held:
+        _discard_replaced(replaced)
+        return
+    try:
+        leftovers = [path for path in replaced.iterdir() if path.name not in held]
+    except OSError as e:
+        logger.warning("Could not list replaced checkpoint bytes at %s: %s", replaced, e)
+        return
+    for path in leftovers:
+        _discard_replaced(path)
+
+
 # --- store -------------------------------------------------------------------
 
 class CheckpointStore:
     def __init__(self, base: Path, metadata: MetadataStorage):
         self.base = Path(base)
         self.metadata = metadata
+        self._in_flight: set[CheckpointRef] = set()
 
     # layout ------------------------------------------------------------------
 
@@ -259,12 +304,26 @@ class CheckpointStore:
         native artifact is never overwritten by a later save. A model saved
         before the counter record existed counts from its records' steps."""
         steps = [int(r["step"]) for r in self.records(model_id) if r.get("step") is not None]
-        counter = self.metadata.load_checkpoint(model_id, COUNTER_RECORD)   # raises on a corrupt file
+        counter = self.metadata.load_checkpoint(model_id, COUNTER_RECORD, missing_ok=True)   # raises on a corrupt file
         if counter is not None:
             steps.append(int(counter["step"]))
         return max(steps, default=0) + 1
 
     # lifecycle ---------------------------------------------------------------
+
+    def _abandoned(self, ref: CheckpointRef, rec: Optional[Dict[str, Any]]) -> bool:
+        """A pending record no writer in this engine holds: its save's rollback did not finish (an error
+        in fail(), or a crash), so the name stays pending until a fail() does. Only a ticket still held
+        by a writer can settle its own pending record."""
+        return rec is not None and rec["status"] == CheckpointStatus.PENDING.value and ref not in self._in_flight
+
+    def _before_change(self, ref: CheckpointRef) -> Optional[Dict[str, Any]]:
+        """Retry an interrupted rollback before changing the name; if it fails again, so does the change."""
+        rec = self.get(ref)
+        if self._abandoned(ref, rec):
+            self.fail(ref, ABANDONED_SAVE)
+            return self.get(ref)
+        return rec
 
     def begin_save(
         self,
@@ -278,28 +337,51 @@ class CheckpointStore:
         optimizer_config: Dict[str, Any],
     ) -> SaveTicket:
         """Record a pending save and hand back where to write. An existing
-        live name is refused unless overwrite is true; its old counter value
-        is not reused when replaced. ``optimizer_config`` is the model's
-        optimizer family record."""
+        live name is refused unless overwrite is true. A persistent save
+        under the name of an existing checkpoint keeps that checkpoint's
+        record in its own (``replaces``) and moves its bytes aside, under
+        ``.replaced/<replaced_root>``, until the save completes or fails. The
+        replaced checkpoint's counter value is not reused.
+        ``optimizer_config`` is the model's optimizer family record."""
         ref = CheckpointRef.make(model_id, kind, name)
-        existing = self.get(ref)
+        existing = self._before_change(ref)
         if not options.overwrite and existing is not None and _blocks_save(existing):
             raise CheckpointExists(f"Checkpoint already exists: {ref.uri}")
+        if existing is not None and existing["status"] == CheckpointStatus.PENDING.value:
+            # a model's saves run one at a time (services/ordering.py), so this is a caller's bug; the save in
+            # flight would settle this save's record
+            raise CheckpointExists(f"Checkpoint is still being saved: {ref.uri}")
         root = self.root(ref)
         step = self.next_step(model_id) if persist else None
         if persist:
+            # Miles names native artifacts after this step even if the save later rolls back.
             self.metadata.save_checkpoint(model_id, COUNTER_RECORD, {"step": step})
-            if root.exists():
-                shutil.rmtree(root)
-            root.mkdir(parents=True, exist_ok=True)
+        kept = uuid.uuid4().hex if persist and existing is not None and root.exists() else None
+        # written before the bytes move, so a crash in between leaves fail() what to put back
         self._write(ref, {
             "model_id": ref.model_id, "kind": ref.kind.value, "name": ref.name,
             "status": CheckpointStatus.PENDING.value, "step": step, "ephemeral": not persist,
             "weight_version": weight_version, "error": None, "completed_at": None,
             "expires_at": _expires_at(options.ttl_seconds), "user_metadata": options.user_metadata,
-            "optimizer_config": optimizer_config,
+            "optimizer_config": optimizer_config, "replaces": existing if persist else None, "replaced_root": kept,
         })
+        if persist:
+            try:
+                if kept is not None:
+                    aside = self._replaced_dir(ref.model_id, kept)
+                    aside.parent.mkdir(parents=True, exist_ok=True)
+                    root.rename(aside)
+                elif root.exists():
+                    shutil.rmtree(root)   # bytes no record names
+                root.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                self.try_fail(ref, f"the checkpoint's directory could not be prepared: {e.strerror or type(e).__name__}")
+                raise
+        self._in_flight.add(ref)
         return SaveTicket(ref=ref, root=root, step=step)
+
+    def _replaced_dir(self, model_id: str, kept: str) -> Path:
+        return self.model_dir(model_id) / REPLACED_DIRNAME / kept
 
     def optimizer_config(self, ref: CheckpointRef) -> Dict[str, Any]:
         """The optimizer family recorded with a checkpoint, as weights_info
@@ -314,33 +396,78 @@ class CheckpointStore:
         return rec["optimizer_config"]
 
     def complete(self, ref: CheckpointRef) -> None:
-        self._set_status(ref, CheckpointStatus.COMPLETED, None)
+        """The save finished: its record says so, and the bytes of the
+        checkpoint it replaced, kept aside since begin_save, go."""
+        rec = self._end_save(ref)
+        self._write(ref, _settled(rec, CheckpointStatus.COMPLETED, None))
+        kept = rec.get("replaced_root")   # absent on a record written before the field: nothing was kept
+        if kept is not None:
+            _discard_replaced(self._replaced_dir(ref.model_id, kept))
+
+    def try_fail(self, ref: CheckpointRef, error: str) -> bool:
+        """Roll back while handling an error without masking the original exception. False when the
+        rollback did not finish: the record stays pending (_abandoned)."""
+        try:
+            self.fail(ref, error)
+            return True
+        except Exception:
+            logger.exception("Could not roll back %s; the next read, save, delete or TTL change of it retries", ref.uri)
+            return False
 
     def fail(self, ref: CheckpointRef, error: str) -> None:
-        self._set_status(ref, CheckpointStatus.FAILED, error)
+        """The save will not complete. One that replaced a checkpoint puts
+        that checkpoint back as it was: its bytes at the root in place of the
+        save's, and its record. Any other save is marked failed, its partial
+        bytes left under the root. Repeating it after a crash part way through
+        it, or through begin_save, ends the same (sweep_pending)."""
+        rec = self._end_save(ref)
+        replaced = rec.get("replaces")   # absent on a record written before the field: nothing to put back
+        if replaced is None:
+            self._write(ref, _settled(rec, CheckpointStatus.FAILED, error))
+            return
+        root, kept = self.root(ref), rec["replaced_root"]
+        aside = None if kept is None else self._replaced_dir(ref.model_id, kept)
+        # kept bytes that are not aside are at the root: begin_save had not moved them, or a fail() before this one
+        # had moved them back
+        if aside is None or aside.exists():
+            if root.exists():
+                shutil.rmtree(root)   # the save's bytes
+            if aside is not None:
+                aside.rename(root)
+        self._write(ref, replaced)
+
+    def _end_save(self, ref: CheckpointRef) -> Dict[str, Any]:
+        # The writer has stopped even if reading or settling its record now fails.
+        self._in_flight.discard(ref)
+        rec = self.get(ref)
+        if rec is None:
+            raise CheckpointNotFound(f"no record for {ref.uri}")
+        return rec
 
     def set_ttl(self, ref: CheckpointRef, ttl_seconds: Optional[int]) -> bool:
         """Expire a persistent checkpoint ``ttl_seconds`` from now, or never
-        (None). False when there is nothing to set it on: no record, an
+        (None). A save in flight raises CheckpointPending: rollback would lose
+        the change. False when there is nothing to set it on: no record, an
         ephemeral one, or one already past its expires_at (it reads as gone)."""
-        rec = self.get(ref)
-        if rec is None or rec["ephemeral"] or is_expired(rec):
+        rec = self._before_change(ref)
+        if rec is None or rec["ephemeral"]:
+            return False
+        if rec["status"] == CheckpointStatus.PENDING.value:
+            raise CheckpointPending(f"Checkpoint is still being created, so its TTL cannot be changed yet: {ref.uri}")
+        if is_expired(rec):
             return False
         rec["expires_at"] = _expires_at(ttl_seconds)
         self._write(ref, rec)
         return True
 
-    def _set_status(self, ref: CheckpointRef, status: CheckpointStatus, error: Optional[str]) -> None:
-        rec = self.get(ref)
-        if rec is None:
-            raise CheckpointNotFound(f"no record for {ref.uri}")
-        rec["status"] = status.value
-        rec["error"] = error
-        rec["completed_at"] = datetime.utcnow().isoformat()
-        self._write(ref, rec)
-
     def sweep_pending(self) -> int:
-        """Boot: a save that was in flight when the process died never finished."""
+        """Boot, before any save starts: a save that was in flight when the
+        process died never finished, so it fails (``fail``), and a checkpoint
+        it replaced comes back. A rollback that fails is logged and its record
+        left pending (``try_fail``), for the next read or change of the name to
+        retry; the boot goes on. For models this engine still has records for,
+        retry cleanup of .replaced/ bytes left by completed saves, keeping
+        those a pending record still names. Returns the rollbacks that finished."""
         n = 0
         for model_id in self.model_ids():
             try:
@@ -348,11 +475,15 @@ class CheckpointStore:
             except MetadataReadError as e:
                 logger.error("Skipping pending sweep for %s: %s", model_id, e)
                 continue
+            held: Set[str] = set()
             for rec in recs:
                 if rec["status"] == CheckpointStatus.PENDING.value:
                     ref = CheckpointRef.make(rec["model_id"], rec["kind"], rec["name"])
-                    self.fail(ref, "server restarted while the save was in flight")
-                    n += 1
+                    if self.try_fail(ref, "server restarted while the save was in flight"):
+                        n += 1
+                    elif rec.get("replaced_root") is not None:
+                        held.add(rec["replaced_root"])
+            _discard_unheld(self.model_dir(model_id) / REPLACED_DIRNAME, held)
         return n
 
     def sweep_expired(self) -> int:
@@ -392,6 +523,12 @@ class CheckpointStore:
         if kind is not None and ref.kind != kind:
             raise CheckpointKindMismatch(f"{ref.uri} is a {ref.kind.value} checkpoint; {kind.value} required")
         rec = self.get(ref)
+        if self._abandoned(ref, rec):   # retried here too, or the name would answer 425 until its next change
+            try:
+                self.fail(ref, ABANDONED_SAVE)
+                rec = self.get(ref)
+            except (OSError, MetadataReadError, CheckpointError) as e:   # one line per read, not a traceback
+                logger.warning("Could not roll back %s (%s); it stays pending and the next read retries it", ref.uri, e)
         if rec is None:
             raise CheckpointNotFound(f"Checkpoint not found: {ref.uri}")
         status = rec["status"]
@@ -505,7 +642,7 @@ class CheckpointStore:
         stays, marked failed so nothing loads a half-deleted checkpoint. The
         client can retry the delete, and so can the expiry sweep when the
         checkpoint has expired."""
-        rec = self.get(ref)
+        rec = self._before_change(ref)
         if rec is None:
             return False
         if rec["status"] == CheckpointStatus.PENDING.value:
@@ -544,6 +681,7 @@ class CheckpointStore:
             if rec["ephemeral"]:
                 ref = CheckpointRef.make(rec["model_id"], rec["kind"], rec["name"])
                 self.metadata.delete_checkpoint(ref.model_id, ref.record_key)
+                self._in_flight.discard(ref)
                 n += 1
-        self.metadata.delete_checkpoint(model_id, COUNTER_RECORD)
+        self.metadata.delete_checkpoint(model_id, COUNTER_RECORD, missing_ok=True)
         return n

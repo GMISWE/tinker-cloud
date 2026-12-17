@@ -279,7 +279,8 @@ class MetadataStorage:
     def load_checkpoint(
         self,
         model_id: str,
-        checkpoint_name: str
+        checkpoint_name: str,
+        missing_ok: bool = False
     ) -> Optional[Dict[str, Any]]:
         """
         Load checkpoint metadata.
@@ -287,6 +288,7 @@ class MetadataStorage:
         Args:
             model_id: Model identifier
             checkpoint_name: Checkpoint name
+            missing_ok: An absent record is expected (a model's save counter before its first save): no warning
 
         Returns:
             Checkpoint metadata dict or None if not found
@@ -294,7 +296,8 @@ class MetadataStorage:
         checkpoint_path = _contained(self.checkpoints_dir, model_id, f"{checkpoint_name}.json")
 
         if not checkpoint_path.exists():
-            logger.warning(f"Checkpoint {checkpoint_name} not found for model {model_id}")
+            if not missing_ok:
+                logger.warning(f"Checkpoint {checkpoint_name} not found for model {model_id}")
             return None
 
         try:
@@ -350,7 +353,8 @@ class MetadataStorage:
     def delete_checkpoint(
         self,
         model_id: str,
-        checkpoint_name: str
+        checkpoint_name: str,
+        missing_ok: bool = False
     ) -> bool:
         """
         Delete checkpoint metadata.
@@ -358,6 +362,7 @@ class MetadataStorage:
         Args:
             model_id: Model identifier
             checkpoint_name: Checkpoint name
+            missing_ok: An absent record is expected (the counter of a model that never saved): no warning
 
         Returns:
             True if deleted, False if not found
@@ -365,7 +370,8 @@ class MetadataStorage:
         checkpoint_path = _contained(self.checkpoints_dir, model_id, f"{checkpoint_name}.json")
 
         if not checkpoint_path.exists():
-            logger.warning(f"Checkpoint {checkpoint_name} not found for deletion")
+            if not missing_ok:
+                logger.warning(f"Checkpoint {checkpoint_name} not found for deletion")
             return False
 
         try:
