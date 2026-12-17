@@ -100,7 +100,7 @@ The tables below are generated from the config models: change a field's descript
 | Variable | Flag | Default | Meaning |
 |---|---|---|---|
 | `TINKERCLOUD_CONTROL_SOCKET` | `--control-socket` | `/run/tinkercloud/control.sock` | unix socket engines register and report on |
-|  | `--pool` | `4096` | max connections to one engine, per worker |
+|  | `--pool` | unset | max connections to one engine, per worker; unset: as many as the engine socket's queue holds (somaxconn) less one, shared by the workers |
 |  | `--client` | `aiohttp` | engine-facing HTTP client (httpx: the measurement baseline) |
 | `TINKERCLOUD_GATEWAY_WORKERS` | `--workers` | `1` | worker processes |
 

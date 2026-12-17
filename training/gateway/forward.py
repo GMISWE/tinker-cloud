@@ -24,6 +24,7 @@ import yarl
 
 from ..config import GatewayConfig
 from ..utils.helpers import BASE_MODEL_HEADER, MODEL_ID_HEADER, PINNED_VERSION_HEADER
+from . import sockets
 from .registry import EngineRow, Registry
 
 logger = logging.getLogger(__name__)
@@ -125,18 +126,38 @@ def make_client(kind: str, uds: str, pool: int, connect_timeout_s: float, keepal
     raise ValueError(f"unknown engine client {kind!r}")
 
 
+def engine_pool(gateway: GatewayConfig) -> int:
+    """Connections each gateway worker may hold to one engine: the workers' pools together stay one below the
+    engine socket's queue, the slot left for the gateway's own liveness probe (`sockets.refuses`). On macOS a
+    connect past a full queue is refused as a dead engine's is, so a larger pool marks a live engine DOWN under a
+    burst. `pool_size` unset takes the most that fits; a set one that does not fit is refused."""
+    queued = min(sockets.ENGINE_BACKLOG, sockets.listen_limit())
+    most = (queued - 1) // gateway.workers
+    if most < 1:
+        raise ValueError(f"--workers {gateway.workers} share the host's socket queue of {queued} (somaxconn), less "
+                         f"one for the gateway's probe: fewer than one connection to an engine each")
+    if gateway.pool_size is None:
+        return most
+    if gateway.pool_size > most:
+        raise ValueError(f"--pool {gateway.pool_size} with {gateway.workers} worker(s) opens up to "
+                         f"{gateway.pool_size * gateway.workers} connections to one engine; the host queues {queued} "
+                         f"on a socket (somaxconn) and the gateway keeps one for its probe, so --pool may be at most {most}")
+    return gateway.pool_size
+
+
 class Pool:
     """One client per engine, opened on first use and closed when the engine's row is dropped."""
 
     def __init__(self, gateway: GatewayConfig, registry: Registry) -> None:
         self._gw = gateway
+        self._size = engine_pool(gateway)
         self._clients: Dict[str, EngineClient] = {}
         registry.on_drop(self._drop)
 
     def client_for(self, row: EngineRow) -> EngineClient:
         client = self._clients.get(row.name)
         if client is None:   # this worker's first request since the engine's row appeared or was replaced
-            client = make_client(self._gw.client, row.socket, self._gw.pool_size, self._gw.connect_timeout_s, self._gw.keepalive_s)
+            client = make_client(self._gw.client, row.socket, self._size, self._gw.connect_timeout_s, self._gw.keepalive_s)
             self._clients[row.name] = client
         return client
 

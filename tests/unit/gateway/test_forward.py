@@ -1,4 +1,5 @@
-"""Pass-through fidelity, prefix routing and an engine that is not there, for both engine clients (aiohttp, and the httpx baseline)."""
+"""Pass-through fidelity, prefix routing and an engine that is not there, for both engine clients (aiohttp, and the httpx
+baseline); and how many connections the gateway holds to an engine."""
 import asyncio
 import os
 import time
@@ -6,6 +7,7 @@ import time
 import orjson
 import pytest
 
+from training.gateway import sockets
 from training.proto import tinker_public_pb2 as pb
 
 from .support import API_KEY, VARIANTS, Harness, run, serve_uds
@@ -230,6 +232,31 @@ def test_the_aiohttp_client_reuses_an_idle_connection(tmp_path):
                 assert (await h.post("/api/v1/echo", b"x")).status_code == 200
                 (key, idle), = connector._conns.items()
                 assert len(idle) == 1 and idle[0][0] is not proto
+        finally:
+            await h.close()
+    run(main())
+
+
+@pytest.mark.parametrize("queued, workers, pool", [
+    (128, 1, 127),     # macOS's kern.ipc.somaxconn, one worker: the single process the mac target runs
+    (128, 2, 63),      # two gateway workers share the one engine socket's queue
+    (4096, 1, 4095),   # Linux's net.core.somaxconn: the bound follows the host, not macOS's 128
+])
+def test_the_engine_pool_leaves_a_slot_of_the_hosts_socket_queue_free(tmp_path, monkeypatch, queued, workers, pool):
+    """Catches a pool larger than the engine socket's listen queue. On macOS a connect past a full queue is refused
+    (ECONNREFUSED, where Linux answers EAGAIN), and `refuses()` takes that for a dead engine: with the pool at 4096
+    against macOS's queue of 128, a burst of 256 samples marked the live engine DOWN and its models answered 404
+    until a restart. The workers' pools together stay one below the queue, the slot the gateway's own liveness probe
+    connects with."""
+    monkeypatch.setattr(sockets, "listen_limit", lambda: queued)
+
+    async def main():
+        h = Harness(str(tmp_path), "aiohttp", workers=workers)
+        try:
+            async with serve_uds(h.engine, h.engine_socket):
+                await h.register()
+                assert (await h.post("/api/v1/echo", b"x")).status_code == 200
+                assert h.gateway.pool._clients["fake"]._session.connector.limit == pool
         finally:
             await h.close()
     run(main())

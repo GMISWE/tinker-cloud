@@ -3,16 +3,36 @@ import errno
 import glob
 import os
 import socket
+import subprocess
+import sys
 import uuid
+
+# The listen backlog each engine socket asks for; the kernel holds no more than `listen_limit()` of it.
+ENGINE_BACKLOG = 4096
 
 
 class SocketBusy(RuntimeError):
     """Another process accepts on the path."""
 
 
+def listen_limit() -> int:
+    """The most pending connections this host's kernel queues on one listening socket, read live: `listen()` takes
+    no more, whatever it asks for. Not `socket.SOMAXCONN`, the C header's value when Python was built."""
+    if sys.platform == "linux":
+        with open("/proc/sys/net/core/somaxconn") as f:
+            return int(f.read())
+    if sys.platform == "darwin":
+        return int(subprocess.run(["/usr/sbin/sysctl", "-n", "kern.ipc.somaxconn"],
+                                  capture_output=True, text=True, check=True).stdout)
+    raise RuntimeError(f"no socket queue limit is known for platform {sys.platform!r}")
+
+
 def refuses(path: str) -> bool:
     """True when nothing listens on `path`: the file is gone, or a connect is refused. A listener whose
-    backlog is full (the connect would block) is listening; a non-blocking connect never waits."""
+    backlog is full (the connect would block) is listening; a non-blocking connect never waits.
+    That is Linux (EAGAIN). On macOS a connect past a full backlog is refused (ECONNREFUSED) like a dead
+    listener's, so the gateway's pool stays below an engine's backlog (`forward.engine_pool`) and a refusal
+    still means nothing listens."""
     probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     probe.setblocking(False)
     try:
@@ -26,7 +46,7 @@ def refuses(path: str) -> bool:
     return False
 
 
-def bind_engine_socket(directory: str, name: str, backlog: int = 4096) -> socket.socket:
+def bind_engine_socket(directory: str, name: str, backlog: int = ENGINE_BACKLOG) -> socket.socket:
     """Bind a fresh `<directory>/<name>.<hex>.sock` for this start of engine `name`, after removing the
     name's earlier socket files that nothing listens on. Each start has its own path, so the gateway can
     tell a refused connect on an earlier start from this one (its registration names this path)."""
