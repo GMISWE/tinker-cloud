@@ -17,8 +17,9 @@ from ..core.tensor_values import is_array, list_or_array
 LossFnConfig = Dict[str, Union[float, str, bool]]
 
 # Token ids as the wire carries them. StrictInt: a bool, a string or a float is refused, not taken as an id
-# (lax int read `true` as id 1 and `"7"` or `7.0` as id 7).
-TokenIds = List[StrictInt]
+# (lax int read `true` as id 1 and `"7"` or `7.0` as id 7). ge=0: no vocabulary has a negative id; a torch
+# embedding raises IndexError on one and MLX counts it from the end of the vocabulary.
+TokenIds = List[Annotated[StrictInt, Field(ge=0)]]
 
 
 class LoraConfig(BaseModel):
