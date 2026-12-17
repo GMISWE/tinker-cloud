@@ -253,15 +253,6 @@ class FuturesStorage:
                 self._cache_put(fut)
         return True
 
-    def set_result_proto(self, request_id: str, result_proto: bytes) -> None:
-        """Attach the proto view of a completed result built after completion."""
-        with self._lock:
-            self._conn.execute("UPDATE futures SET result_proto = ? WHERE request_id = ?",
-                               (result_proto, request_id))
-            fut = self._cache.get(request_id)
-            if fut is not None:
-                fut["result_proto"] = result_proto
-
     def get_future(self, request_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
             fut = self._cache.get(request_id)

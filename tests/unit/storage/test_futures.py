@@ -210,12 +210,6 @@ def test_result_proto_is_stored_beside_the_json(store, tmp_path):
     # survives cache eviction (read back from the row)
     store._cache.clear()
     assert store.get_future("r1")["result_proto"] == b"\x0a\x01x"
-    # attached after completion (lazy build on first proto retrieve)
-    store.save_future("r2", "sample", {}, model_id="m")
-    store.update_status("r2", "completed", {"sequences": []})
-    store.set_result_proto("r2", b"pb")
-    store._cache.clear()
-    assert store.get_future("r2")["result_proto"] == b"pb"
 
 
 def test_pre_proto_schema_is_rebuilt(tmp_path):

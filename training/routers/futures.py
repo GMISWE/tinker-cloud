@@ -32,7 +32,7 @@ from ..core.dependencies import (
 from ..core.task_manager import TaskManager
 from ..proto import PROTO_CONTENT_TYPE
 from ..proto.response_conv import (
-    FORWARD_BACKWARD_OPERATIONS, PROTO_RESULT_OPERATIONS, forward_backward_json, serialize_result,
+    FORWARD_BACKWARD_OPERATIONS, PROTO_RESULT_OPERATIONS, forward_backward_json,
 )
 
 # Hold a pending retrieve on the operation's task instead of answering 408
@@ -56,19 +56,14 @@ router = APIRouter(
 )
 
 
-async def _completed_response(fut: Dict[str, Any], accept: str, futures_storage: FuturesStorage) -> Response:
+async def _completed_response(fut: Dict[str, Any], accept: str) -> Response:
     """A completed future's result: proto bytes when the client accepts proto
     and the operation has that view (SDK >= 0.25 rejects JSON for sample and
     forward/forward_backward results), else its JSON."""
     if fut["operation"] in PROTO_RESULT_OPERATIONS and PROTO_CONTENT_TYPE in accept.lower():
-        blob = fut.get("result_proto")
-        if blob is None:
-            # Build lazily if not already stored on the future.
-            try:
-                blob = await asyncio.to_thread(serialize_result, fut["operation"], fut.get("result") or {})
-            except Exception as e:
-                raise HTTPException(status_code=500, detail=f"result has no proto encoding: {e}") from e
-            futures_storage.set_result_proto(fut["request_id"], blob)
+        blob = fut["result_proto"]
+        if blob is None:   # the task stores the view at completion; a row without one is a server bug
+            raise RuntimeError(f"completed {fut['operation']} future {fut['request_id']} has no proto view")
         return Response(content=blob, media_type=PROTO_CONTENT_TYPE)
     if fut["operation"] in FORWARD_BACKWARD_OPERATIONS:   # stored with its array tensors in the proto view only
         return JSONResponse(content=await asyncio.to_thread(forward_backward_json, fut["result"], fut["result_proto"]))
@@ -156,7 +151,7 @@ async def retrieve_future(
                     f"[retrieve_future] {request_id} completed: "
                     f"{stats['count']} polls over {duration:.2f}s"
                 )
-            return await _completed_response(fut, accept, futures_storage)
+            return await _completed_response(fut, accept)
 
         if request_id in poll_tracking:
             stats = poll_tracking.pop(request_id)
