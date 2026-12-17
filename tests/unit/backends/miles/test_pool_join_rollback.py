@@ -1,8 +1,12 @@
-"""A pool join that fails is rolled back on a best-effort basis: the rollback failing for a Ray or a pool
-reason is logged and the join's own error is raised, while a bug in the rollback surfaces."""
+"""A pool join. A tenant whose LoRA targets or dropout differ from the pool's is refused before it registers: the
+pool builds one MultiLoRA at boot and takes only rank and alpha per adapter. A join that fails is rolled back on a
+best-effort basis: the rollback failing for a Ray or a pool reason is logged and the join's own error is raised,
+while a bug in the rollback surfaces."""
 import asyncio
+import re
 import sys
 import types
+from argparse import Namespace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -11,6 +15,7 @@ from ray.exceptions import RayActorError
 
 from tinkercloud.training.backends.base import BackendError
 from tinkercloud.training.backends.miles.backend import MilesBackend, MilesPool
+from tinkercloud.training.models.requests import LoraConfig
 
 JOIN_FAILED = RayActorError()
 
@@ -45,14 +50,31 @@ class Pool:
             return await fn()
 
         self.scheduler = SimpleNamespace(submit_barrier=submit_barrier)
+        # booted with the SDK's default flags and the API's default dropout
+        boot = Namespace(target_modules=["linear_qkv", "linear_proj", "linear_fc1", "linear_fc2"], lora_dropout=0.0)
         self.pool = MilesPool(train_group=self.train_group, rollout_manager=None, placement_group=None,
-                              controller=self.controller, args=None, hf_path="fake", base_model="base")
+                              controller=self.controller, args=boot, hf_path="fake", base_model="base")
         self.pool.scheduler = self.scheduler
 
 
-def _join(fake, native_root):
+def _join(fake, native_root, **lora):
     return asyncio.run(MilesBackend()._join_pool(
-        fake.pool, "m", "req", "base", {"rank": 8, "alpha": 16}, False, None, native_root))
+        fake.pool, "m", "req", "base", LoraConfig(rank=8, alpha=16, **lora).model_dump(), False, None, native_root))
+
+
+@pytest.mark.parametrize("lora, asked", [
+    ({"train_mlp": False}, "['linear_qkv', 'linear_proj'] at dropout 0.0"),
+    ({"dropout": 0.1}, "['linear_qkv', 'linear_proj', 'linear_fc1', 'linear_fc2'] at dropout 0.1"),
+], ids=["targets", "dropout"])
+def test_a_tenant_asking_for_another_lora_layout_is_refused_before_it_registers(lora, asked, tmp_path):
+    """Catches a tenant trained on the pool's targets or dropout in place of its own, with no sign: every slot of the
+    pool's MultiLoRA shares them."""
+    fake = Pool()
+    with pytest.raises(BackendError, match=re.escape(
+            "[miles] create_model: Multi-LoRA pool adapts ['linear_qkv', 'linear_proj', 'linear_fc1', 'linear_fc2'] "
+            f"at dropout 0.0; cannot create a LoRA of {asked} on it (one LoRA layout per pool)")):
+        _join(fake, tmp_path, **lora)
+    fake.controller.register_adapter.remote.assert_not_awaited()
 
 
 def test_a_failed_join_is_rolled_back_and_raises_its_own_error(tmp_path):
