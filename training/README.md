@@ -4,32 +4,41 @@ FastAPI implementation of the Tinker training API over pluggable backends. One
 server process serves one backend, chosen at startup; clients never change.
 
 ```
-tinker SDK ──HTTP──▶ routers/ ──▶ services/ ──▶ backends/<backend>/ ──▶ Ray actors (GPUs)
-                        │              │
-                   models/ (pydantic)  core/ (TaskManager, ordering, loss registry, validators)
-                                       storage/ (futures, sessions, checkpoint metadata)
+tinker SDK ──HTTP──▶ gateway/ ──unix socket──▶ engine: routers/ ──▶ services/ ──▶ backends/<backend>/ ──▶ Ray actors (GPUs)
+                     sessions, samplers,                 │              │
+                     health; forwards the rest      models/ (pydantic)  core/ (TaskManager, ordering, loss registry, validators)
+                                                                        storage/ (futures, checkpoint metadata)
 ```
+
+`python -m training` runs the gateway and one engine in one process. The split form is `python -m training.gateway`
+plus one `python -m training.engine` per engine; `TINKERCLOUD_ENGINES` tells the gateway which engine serves which
+base model.
 
 ## Layout
 
 | Path | Role |
 |---|---|
 | `api.py` | `create_app(config)`: wires storage, the selected backend, services and routers onto `app.state`; startup/shutdown hooks (Ray init, session reaper, model teardown). The entry points load the configuration and call it. |
-| `__main__.py` | CLI: `python -m training [--backend B] [--host H] [--port P]`. |
+| `__main__.py` | CLI: `python -m training [--backend B] [--host H] [--port P]`: the gateway and one engine in one process. |
+| `gateway/` | The SDK's HTTP face: answers the session, sampler and health routes, forwards every other request to an engine over its unix socket, and takes engine registrations on a control socket. Imports no backend, Ray or torch. |
+| `engine/` | One engine: the routers below on a unix socket, its own Ray head when the backend needs Ray, registered with the gateway. |
 | `env_config.py` | `EnvConfig`: a typed config model whose fields take a CLI flag, else an environment variable, else a default. |
-| `config.py` | `TrainingConfig` (server, storage, Ray, auth, backend selection), an `EnvConfig`; `load_config` builds it once per process. |
-| `routers/` | Thin HTTP handlers, one module per area: `training`, `models`, `sampling`, `checkpoints`, `session`, `futures`, `health`. |
-| `services/` | Backend-agnostic orchestration: `model_service`, `training_service`, `sampling_service`, `checkpoint_service`, `session_service`, `ordering` (per-model program order and barriers). |
-| `backends/` | `base.py` ABCs (`TrainingBackend`, `ArgumentBuilder`, `DataConverter`), `factory.py` (`SUPPORTED_BACKENDS`), one package per backend: `miles/`, `nemo_rl/`, `verl/`, `megatron_bridge/`, `fake/` (deterministic CPU backend for the protocol suite). |
+| `config.py` | `TrainingConfig` (server, storage, Ray, auth, backend selection, engine, gateway), an `EnvConfig`; `load_config` builds it once per process. |
+| `settings_doc.py` | Renders the settings tables of `docs/configuration.md` from the config models. |
+| `routers/` | The engine's HTTP handlers, one module per area: `training`, `models`, `sampling`, `checkpoints`, `futures`, `health`, `billing`; `body_encoding` decodes a zstd request body. |
+| `services/` | Backend-agnostic orchestration: `model_service`, `training_service`, `sampling_service`, `checkpoint_service`, `ordering` (per-model program order and barriers). |
+| `backends/` | `base.py` ABCs (`TrainingBackend`, `ArgumentBuilder`, `DataConverter`), `factory.py` (`SUPPORTED_BACKENDS`), one package per backend: `miles/`, `nemo_rl/`, `verl/`, `automodel/`, `megatron_bridge/`, `torchtitan/`, `mlx/`, `fake/` (deterministic CPU backend for the protocol suite). |
 | `core/` | Backend-agnostic: `task_manager` (async futures + result validation), `loss_registry` (`loss_fn` / `loss_fn_config`), `validators`, `dependencies`. |
 | `models/` | Pydantic request and response models; `responses.RESULT_MODELS` is what every async result is validated against. |
-| `storage/` | `FuturesStorage` (SQLite, seq_id idempotency), `SessionStorage`, `MetadataStorage` (checkpoints). |
+| `storage/` | `FuturesStorage` (SQLite, seq_id idempotency), `SampleFutureStore`, `MetadataStorage` (training runs and checkpoints), `EngineDir` (an engine's own state directory). |
+| `checkpoints/` | `store`: where each checkpoint lives and what happened to each save; `interchange`: the PEFT adapter saved next to each backend's native checkpoint. |
+| `proto/` | Protobuf request and response bodies. |
 | `utils/` | Auth, id/helpers, backend-agnostic model helpers (`model_config.py`). |
 | `test_data/` | The Miles boot-time fallback dataset (see its README). |
 
 Adding a backend: `backends/<name>/{backend,builder,converter,config}.py`,
 register in `config.BACKEND_CLASSES`. Nothing under `core/`, `services/` or
-`utils/` may import from a backend package (specs/DESIGN-NOTES D7).
+`utils/` may import from a backend package.
 
 ## Endpoints
 
@@ -69,20 +78,14 @@ and `create_app(config)`; `create_app` refuses a configuration without a URL sig
 
 ## Configuration
 
-`TrainingConfig` takes each setting from its flag, else its environment variable, else its default (see
-the table in the repository README).
-Backend knobs are declared fields on `backends/miles/config.py` (`MilesConfig`,
-`SLIME_*` / `TINKERCLOUD_MILES_*`) and `backends/nemo_rl/config.py`
-(`NemoRLConfig`, `NEMORL_*` / `NRL_*`); `TINKERCLOUD_BACKEND_OVERRIDES` (a JSON
-object keyed by field name) wins over the environment, and the effective values
-with their sources are logged at startup.
+The settings, the server's and each backend's: `docs/configuration.md`, its tables generated from the config models.
 
 ## Backend contract in one paragraph
 
 `forward_backward` on Miles runs on the GPU immediately and returns per-sample
 logprobs; on NeMo RL it buffers and `optim_step` runs `policy.train()` once over
-the buffer (the R9 deferred contract, DESIGN-NOTES D5), returning the logprobs
-with the step. Both return one logprob per target token (D-2026-08-31).
+the buffer, returning the logprobs
+with the step. Both return one logprob per target token.
 `optim_step`, saves, `load_weights` and `unload_model` are barriers in the
 per-model order; passes may overlap.
 

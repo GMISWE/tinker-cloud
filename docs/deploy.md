@@ -1,0 +1,62 @@
+# Deploy and run a recipe
+
+`scripts/deploy_tinkercloud.sh` deploys the server, the Tinker SDK and tinker-cookbook to one target. `--profile`
+picks the backend and its base image (default `nemo_rl`); the script's header lists each profile's image, GPUs and
+targets.
+
+## 1. Deploy
+
+```bash
+# Onto a Kubernetes GPU cluster
+HF_TOKEN_FILE=~/.hf_token ./scripts/deploy_tinkercloud.sh --source git --target k8s
+
+# Onto a docker GPU box
+HF_TOKEN_FILE=~/.hf_token ./scripts/deploy_tinkercloud.sh --source git --target docker
+
+# As a Slurm job (pyxis + enroot) on a cluster described by a cluster file
+SLURM_CLUSTER=~/my-cluster.yaml HF_TOKEN_FILE=~/.hf_token ./scripts/deploy_tinkercloud.sh --source git --target slurm
+
+# Onto an Apple Silicon Mac over ssh (the MLX backend; no container, no Ray)
+MAC_HOST=my-mac ./scripts/deploy_tinkercloud.sh --source git --profile mlx --target mac
+
+# Redeploy code + restart the server on an existing pod, container or job
+./scripts/deploy_tinkercloud.sh --source git --code-only
+```
+
+The server itself is `python -m training [--backend miles|nemo_rl|...]`; the deploy script runs it
+behind a Ray head. Its settings: [configuration.md](configuration.md).
+
+Common knobs:
+
+| Var | Meaning |
+|---|---|
+| `HF_TOKEN_FILE` | Local file with the HuggingFace token (required on first deploy) |
+| `API_KEY_FILE` | Local file with the server's API key: one line without whitespace (a comma list gives several keys; a client sends one of them). Unset, the target keeps the key it has; a target with none runs on the public `tml-dev-key`. The key lives under the target's `/data`: a target recreated on an empty `/data` needs `API_KEY_FILE` again. Also read by `scripts/pod_rotate_server.sh` |
+| `GPUS` | GPUs to request / declare to Ray (the profile's default: 4 for `nemo_rl`) |
+| `IMAGE` | Base image (the profile's default: `nvcr.io/nvidia/nemo-rl:v0.7.0` for `nemo_rl`) |
+| `TINKER_CLOUD_REF`, `RL_REF`, `TINKER_GMI_REF`, `COOKBOOK_REF` | Pinned git refs, default `main` (`*_REPO` to override URLs) |
+| `KUBECONFIG`, `NS`, `POD`, `NODE` | k8s target placement: kubeconfig path, namespace, pod name, node name. `KUBECONFIG` and `NS` are required, and `DEFAULT_NODE` is the node when `NODE` is unset: each from the env, or from the site file `TINKERCLOUD_SITE` (default `~/.config/tinkercloud/site.env`, shell assignments, kept out of the repository), which may also set `TUNNEL_HINT`, the command the scripts name when the API server refuses the connection. Every pod script reads them the same way (`scripts/lib/cluster.sh`) |
+| `SLURM_CLUSTER` | slurm target: the cluster file (YAML). Required keys `login` (the command that hands a script to a POSIX shell on a login node, e.g. `ssh login1`), `data_dir` (must exist on the compute nodes), `squash_dir` (the image cache), `time_limit` (quoted); optional `partition`, `account`, `hf_cache_dir`, `registry_credentials` (an enroot netrc; absent, the user's own enroot config on the node). Reading it needs `python3` with PyYAML on this machine. The job takes its node whole and is named `POD`; `scripts/lib/slurm.sh` holds the details |
+| `MAC_HOST`, `MAC_DIR` | mac target: the Mac's ssh host, and the directory there that holds the code, the uv venv, the data and `server.log` (default `tinkercloud`, under the ssh user's home). The Mac needs `uv` and `python3`. The server listens on `127.0.0.1:8000` of the Mac with the public `tml-dev-key`; `API_KEY_FILE` is refused. Every deploy replaces the code and restarts the server it started (`server.pid` there names it); a deploy is refused while another process answers on the port; `scripts/lib/mac.sh` holds the details |
+| `CONTAINER`, `DATA_DIR`, `DOCKER` | docker target: container name, host data dir mounted at `/data`, docker command (`DOCKER="sg docker -c"` if your shell lacks the docker group) |
+
+k8s note: `GPUS` must fit the node's *unallocated* `nvidia.com/gpu` (idle pods
+still hold their allocation), or kubelet rejects the pod.
+
+## 2. Run a recipe
+
+```bash
+# a target deployed with API_KEY_FILE: TINKER_API_KEY=$(cut -d, -f1 /data/tinkercloud_api_key) instead
+# docker target (k8s: same command via kubectl -n <namespace> exec <pod> -- bash -c '...')
+docker exec -d tinkercloud-nemorl bash -c '
+export TINKER_API_KEY=tml-dev-key TINKER_BASE_URL=http://localhost:8000
+python -m tinker_cookbook.recipes.math_rl.train \
+  model_name=meta-llama/Llama-3.2-1B \
+  group_size=16 \
+  groups_per_batch=8 \
+  learning_rate=1e-4 \
+  log_path=/data/trajectories/math_rl
+'
+```
+
+Which recipes have run on which backend: [release/README.md](../release/README.md#recipes).
