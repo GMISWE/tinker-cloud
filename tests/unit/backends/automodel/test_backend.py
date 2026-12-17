@@ -806,6 +806,28 @@ def test_checkpoint_load_with_optimizer_needs_optimizer_state(tmp_path):
     run(go())
 
 
+def test_checkpoint_load_refuses_another_familys_optimizer_state_before_the_ranks(tmp_path):
+    """The backend lists the optimizer directory once: a rank that listed it could see other files
+    than its peers, refuse alone and leave them in the copy. The ranks open the tenant's family's
+    file by name."""
+    async def go():
+        backend, ranks, handle = wired(tmp_path)
+        dimuon = write_root(tmp_path / "weights" / "dimuon", optimizer=False)
+        (dimuon / "optimizer").mkdir()
+        (dimuon / "optimizer" / "dimuon.safetensors").write_bytes(b"")
+        with pytest.raises(BackendError, match="holds dimuon optimizer state, but this model's optimizer is adamw"):
+            await backend.load_checkpoint(handle, dimuon, optimizer=True)
+        both = write_root(tmp_path / "weights" / "both")
+        (both / "optimizer" / "dimuon.safetensors").write_bytes(b"")
+        with pytest.raises(BackendError, match="holds adamw and dimuon optimizer state"):
+            await backend.load_checkpoint(handle, both, optimizer=True)
+        assert ranks.loads == [] and not ranks.stopped and handle.weight_version == 0
+        await backend.load_checkpoint(handle, dimuon, optimizer=False)   # the adapter alone still fits
+        assert ranks.loads == [(dimuon / "hf_adapter", None)]
+        await backend.close()
+    run(go())
+
+
 def test_checkpoint_load_publishes_the_next_version_before_it_returns(tmp_path, routed):
     async def go():
         vllm = Vllm()

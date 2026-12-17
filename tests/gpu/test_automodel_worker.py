@@ -12,6 +12,8 @@ pickled by value. An fp32-compute variant needs attn_implementation="sdpa";
 FlashAttention takes only fp16/bf16.
 """
 
+import re
+
 import pytest
 
 pytest.importorskip("nemo_automodel", reason="needs the Automodel training env")
@@ -445,13 +447,13 @@ def test_dimuon_steps_lower_the_loss_and_keep_momentum_state():
     assert all(set(st) == {"momentum"} for st in state.values())
 
 
-def test_dimuon_checkpoint_round_trip_and_family_mismatch(tmp_path):
+def test_dimuon_checkpoint_round_trip(tmp_path):
     """save_state after one Muon step writes optimizer/dimuon.safetensors with
     exactly the momentum keys; a fresh Muon tenant that loads it reproduces the
     weights and momentum exactly and, in the same group, the next step exactly
     and a fresh group (another process) reproduces it exactly too (the worker
-    primes dion's compiled kernels at setup, worker._prime_muon); an AdamW
-    tenant refuses the file, and a Muon tenant refuses an AdamW file."""
+    primes dion's compiled kernels at setup, worker._prime_muon). The backend
+    refuses another family's file before the ranks see it (test_backend.py)."""
     from safetensors.torch import load_file
 
     x, _ = requests()
@@ -496,19 +498,51 @@ def test_dimuon_checkpoint_round_trip_and_family_mismatch(tmp_path):
         grp.kill()
     assert equal_states(r2, s2)
 
-    grp = group(2, 2, {"a": SEED})          # an AdamW tenant
+
+def test_a_checkpoint_of_other_shapes_is_refused_before_anything_is_copied(tmp_path):
+    """A checkpoint with this model's keys and another model's shapes (its last LoRA
+    parameter one column wider; an adapter of another base model has this model's keys when
+    its modules are named alike) is refused with StateMismatch on every rank: the tenant keeps
+    the weights it had, and both tenants of the group train on. The same for optimizer state
+    one column wider. Before the shape check the adapter's copy raised at the last parameter,
+    after every other one had taken the checkpoint's values, and the backend released the
+    group; the optimizer state was taken as it came, for the next step to fail on."""
+    from safetensors.torch import load_file, save_file
+
+    def wider(t):
+        return torch.cat([t, torch.zeros_like(t[..., :1])], dim=-1)
+
+    x, _ = requests()
+    batch = coalesce([x], 2)
+    root = tmp_path / "ckpt"
+    grp = group(2, 2, {"a": SEED + 1, "t": SEED})
     try:
-        with pytest.raises(StateMismatch, match="dimuon.*adamw"):
-            grp.each("load_state", "a", adapter, str(opt_dir))
-        grp.fwd_bwd("a", batch)
-        grp.optim("a", ADAM)
-        grp.each("save_state", "a", str(tmp_path / "adamw"))
-    finally:
-        grp.kill()
-    grp = group(2, 2, {"t": (SEED, LORA_DIMUON)})
-    try:
-        with pytest.raises(StateMismatch, match="adamw.*dimuon"):
-            grp.each("load_state", "t", adapter, str(tmp_path / "adamw" / OPTIMIZER_DIRNAME))
+        grp.fwd_bwd("t", batch)
+        grp.optim("t", ADAM)
+        grp.each("save_state", "t", str(root))
+        grp.fwd_bwd("t", batch)
+        grp.optim("t", ADAM)   # the weights move on from the checkpoint's: a partial copy would show
+        before = grp.lora("t")
+        last = peft_key(list(before)[-1])   # the parameter load_state copies last
+        adapter = ci.find_hf_adapter(str(root))
+        assert adapter is not None
+        weights = load_file(f"{adapter}/{ci.ADAPTER_WEIGHTS_FILE}")
+        weights[last] = wider(weights[last])
+        (tmp_path / "wide").mkdir()
+        save_file(weights, str(tmp_path / "wide" / ci.ADAPTER_WEIGHTS_FILE))
+        with pytest.raises(StateMismatch, match=re.escape(f"{last}: shape")):
+            grp.each("load_state", "t", str(tmp_path / "wide"), None)
+        assert equal_states(grp.lora("t"), before)
+        state = load_file(str(root / OPTIMIZER_DIRNAME / OPTIMIZER_FILES["adamw"]))
+        state[f"{last}.exp_avg"] = wider(state[f"{last}.exp_avg"])
+        (tmp_path / "wide_optimizer").mkdir()
+        save_file(state, str(tmp_path / "wide_optimizer" / OPTIMIZER_FILES["adamw"]))
+        with pytest.raises(StateMismatch, match=re.escape(f"{last}.exp_avg: shape")):
+            grp.each("load_state", "t", adapter, str(tmp_path / "wide_optimizer"))
+        assert equal_states(grp.lora("t"), before)
+        for tenant in ("t", "a"):
+            grp.fwd_bwd(tenant, batch)
+            grp.optim(tenant, ADAM)
     finally:
         grp.kill()
 
