@@ -21,13 +21,13 @@ class MegatronBridgeConfig(EnvConfig):
     model_size: str = Field("evo2_1b_base", description="Evo2 size preset")
     seq_length: int = Field(1024, ge=1, description="Classifier and backbone sequence length")
     pool: str = Field("mean", description="Sequence pooling for the head")
-    classifier_dropout: float = Field(0.1, ge=0.0, le=1.0)
-    lr: float = Field(5e-4, gt=0)
-    min_lr: float = Field(5e-5, ge=0)
-    warmup_iters: int = Field(30, ge=0)
-    train_iters: int = Field(1000, ge=1)
-    global_batch_size: int = Field(32, ge=1)
-    micro_batch_size: int = Field(8, ge=1)
+    classifier_dropout: float = Field(0.1, ge=0.0, le=1.0, description="The recipe's classifier_dropout: dropout of the classification head")
+    lr: float = Field(5e-4, gt=0, description="The recipe's peak learning rate")
+    min_lr: float = Field(5e-5, ge=0, description="The recipe's min_lr: the floor of its learning-rate schedule")
+    warmup_iters: int = Field(30, ge=0, description="The recipe's warmup_iters")
+    train_iters: int = Field(1000, ge=1, description="The recipe's train_iters: the length of its learning-rate schedule")
+    global_batch_size: int = Field(32, ge=1, description="The recipe's global_batch_size")
+    micro_batch_size: int = Field(8, ge=1, description="The recipe's micro_batch_size")
 
     ENV = {
         "base_ckpt_dir": "MEGATRON_BRIDGE_BASE_CKPT_DIR",

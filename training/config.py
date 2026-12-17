@@ -79,9 +79,12 @@ _RECORD_DIRS = ("training_runs", "checkpoints")
 class StorageConfig(EnvConfig):
     """Storage configuration."""
 
-    metadata_dir: Path = Field(default=Path("/data/metadata"), description="Base directory for metadata storage")
+    metadata_dir: Path = Field(default=Path("/data/metadata"), description="The gateway's sessions and engines DBs; each engine's futures DB and its training-run and "
+                                  "checkpoint records under engines/<name>/ (an engine of a one-engine deployment moves the ones an "
+                                  "earlier release left at the root there)")
     checkpoint_base: Path = Field(default=Path("/data/checkpoints"),
-                                  description="Root under which every model's checkpoints and native area live")
+                                  description="Root of every model's checkpoints "
+                                  "(`<model>/{weights,sampler_weights,external_weights}/<name>/`) and native area (`<model>/native/`)")
     futures_db_name: str = Field(default="futures.db", description="SQLite database filename")
     max_future_age_hours: int = Field(default=24, description="Maximum age for futures before cleanup")
 
@@ -118,7 +121,7 @@ class RayConfig(EnvConfig):
                                    "deploy's head runs no Ray Client server, so only a driver address (`auto`, "
                                    "`<ip>:<port>`) reaches it")
     auth_mode: Optional[str] = Field(default=None, description="RAY_AUTH_MODE as Ray reads it; `token` admits only processes "
-                                     "holding the deployment's token")
+                                     "holding the deployment's token. Production refuses any other value")
     dashboard_url: Optional[str] = Field(default=None, description="Ray dashboard URL for monitoring")
     namespace: str = Field(default="default", description="Ray namespace for isolation")
     timeout: int = Field(default=30, description="Connection timeout in seconds")
@@ -153,7 +156,8 @@ _HTTP_TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 class AuthConfig(EnvConfig):
     """Authentication configuration."""
 
-    api_key: str = Field(default=DEV_API_KEY, description="API key for authentication")
+    api_key: str = Field(default=DEV_API_KEY, description="The API keys a request may carry, comma-separated. Production refuses an "
+                         "empty list or one that holds the development key `tml-dev-key`")
     api_key_header: str = Field(default="X-API-Key", description="Header name for API key")
     enabled: bool = Field(default=True, description="Enable API key authentication")
 
@@ -203,7 +207,9 @@ class ExternalWeightsConfig(EnvConfig):
     # Unset: load_config gives a per-process random key, so URLs die with the process (fine for one dev server; a
     # restart or a second replica invalidates them); create_app refuses a config without one. Production refuses to
     # start without it.
-    url_signing_key: str = Field(default="", description="HMAC key for signed download URLs")
+    url_signing_key: str = Field(default="", description="HMAC key for the signed download URLs of "
+                                  "`save_weights_external` exports. Unset: a random key per process, so a URL dies with the process. "
+                                  "Production refuses it unset")
     url_ttl_s: int = Field(default=3600, ge=60, description="Lifetime of a signed download URL in seconds")
     # The origin clients reach the server at. Unset: the request's own base URL,
     # which is wrong behind a proxy that rewrites Host.
@@ -221,7 +227,7 @@ class ExternalWeightsConfig(EnvConfig):
 class BackendConfig(EnvConfig):
     """Backend selection and configuration."""
 
-    backend_type: str = Field(default="miles", description="training backend; one of BACKEND_CLASSES")
+    backend_type: str = Field(default="miles", description=f"The training backend: {', '.join(BACKEND_CLASSES)}")
     # JSON object; keys are the backend's config fields (training/backends/<b>/config.py),
     # applied over the environment. NeMo RL passes unknown keys through as raw
     # MasterConfig overrides; every other backend rejects them at startup.
@@ -412,7 +418,8 @@ class TrainingConfig(EnvConfig):
     """Main training API configuration."""
 
     deployment: Literal["development", "production"] = Field(default=
-        "development", description="production: the settings a deployment must choose refuse their development defaults")
+        "development", description="`production` refuses to start with a development default: the rows that "
+                                     "say 'Production refuses'")
     server: ServerConfig = Field(default_factory=ServerConfig, description="Server configuration")
     storage: StorageConfig = Field(default_factory=StorageConfig, description="Storage configuration")
     ray: RayConfig = Field(default_factory=RayConfig, description="Ray cluster configuration")
@@ -421,16 +428,20 @@ class TrainingConfig(EnvConfig):
     engine: EngineConfig = Field(default_factory=EngineConfig, description="This process as an engine")
     gateway: GatewayConfig = Field(default_factory=GatewayConfig, description="Gateway process settings")
     engines: Optional[EnginesTable] = Field(default=
-        None, description=f"The engines the gateway routes to ({ENGINES_ENV}, a JSON list); None: the gateway admits "
-                          "one engine of any name, serving every base model")
+        None, description="The engines the gateway routes to, a JSON list of `{name, backend, gpus, base_models}`: "
+                          "names unique, GPUs disjoint, each base model on one engine, every engine of two or more "
+                          "naming its `base_models`. Unset: one engine of any name, serving every base model")
     external_weights: ExternalWeightsConfig = Field(default_factory=ExternalWeightsConfig,
                                                     description="Signed download URLs for external weights")
     supported_models: Tuple[ModelInfo, ...] = Field(default_factory=_default_models, description="List of supported models")
     # base_model is the client's choice, so by default no model's repository code runs
     # (utils/model_config.py: remote_code_trusted, check_remote_code).
     trust_remote_code_models: FrozenSet[str] = Field(default=
-        frozenset(), description="Model ids / paths whose repository code transformers may import, matched exactly "
-                                 "(comma-separated)")
+        frozenset(), description="Model ids or paths, comma-separated and matched exactly as the backend loads them, "
+                                 "whose repository code transformers may import (`trust_remote_code`). A model whose "
+                                 "config, tokenizer or processor config declares custom code (an `auto_map` at any "
+                                 "depth) is refused unless listed. The automodel backend applies the list to its "
+                                 "tokenizer loads only")
     allow_partial_batches: bool = Field(default=
         False, description="Allow forward_backward batches that are not divisible by data-parallel size")
     # The SDK heartbeats every 10 s; a session silent longer than the timeout
