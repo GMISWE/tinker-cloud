@@ -1,7 +1,13 @@
 """SDK 0.39 checkpoint search, from a real SDK save through cursor paging on the CPU backend."""
 import pytest
 import tinker
+from packaging.version import Version
 from tinker import types
+
+# CI also runs the suite on the oldest SDK it supports (tests/conformance/SDK_MIN). 0.38.0 has neither
+# types.CheckpointSearchRequest nor RestClient.search_checkpoints; 0.39.0 has both.
+pytestmark = pytest.mark.skipif(Version(tinker.__version__) < Version("0.39"),
+                                reason="SDK checkpoint search arrived in tinker 0.39")
 
 
 def test_search_checkpoints_finds_saved_metadata_with_sdk(service_client):

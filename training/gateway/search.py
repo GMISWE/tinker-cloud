@@ -5,7 +5,7 @@ newest first, a (created_at, session_id) cursor. Pure: the route adds checkpoint
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from ..models.requests import LOCAL_OWNER, SessionSearchRequest, SessionStatusQuery, require_known_projects
+from ..models.requests import SessionSearchRequest, SessionStatusQuery, owner_is_local, require_known_projects
 from ..models.responses import str_metadata
 from .sessions import Session
 
@@ -58,10 +58,8 @@ def search(sessions: List[Session], req: SessionSearchRequest) -> Tuple[List[Ses
     """`sessions` newest first; returns one page and the next cursor (None once exhausted).
     Raises UnknownProject for a project id this server does not have."""
     require_known_projects(req.project_ids or [])   # None: every listable project (SDK)
-    if req.owner.type == "user":
-        assert req.owner.owner_urns is not None  # SearchOwner's validator pairs them
-        if LOCAL_OWNER not in req.owner.owner_urns:
-            return [], None
+    if not owner_is_local(req.owner):
+        return [], None
     matches = [s for s in sessions
                if _after_cursor(s, req) and _identity_matches(s, req) and _metadata_matches(s, req.user_metadata)
                and _status_matches(status_of(s), req.statuses)]
