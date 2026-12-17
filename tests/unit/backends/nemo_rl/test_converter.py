@@ -111,6 +111,32 @@ def test_sft_counts_expanded_image_tokens(cpu_converter, count):
         assert result["input_lengths"].tolist() == [5]
 
 
+@pytest.mark.parametrize("forward_only", [True, False], ids=["forward", "rl"])
+def test_mask_cannot_exceed_its_sequence(sft_converter, forward_only):
+    """The old slice hid an overlong mask even when it fit the batch width."""
+    if forward_only:
+        convert, args = sft_converter.forward_to_backend, ({},)
+    else:
+        convert, args = sft_converter.forward_backward_to_backend, ("importance_sampling", {})
+
+    longer = rl_datum([50, 60, 70, 80], [60, 70, 80, 90], [-1.0] * 4, [1.0] * 4)
+    full = rl_datum([10, 20, 30], [20, 30, 40], [-1.0] * 3, [1.0] * 3, mask=[0.0, 1.0, 0.0, 1.0])
+    short = rl_datum([10, 20, 30], [20, 30, 40], [-1.0] * 3, [1.0] * 3, mask=[1.0, 0.0])
+    no_mask = rl_datum([10, 20, 30], [20, 30, 40], [-1.0] * 3, [1.0] * 3)
+    out = convert([longer, full, short, no_mask], *args)
+    assert out["input_lengths"].tolist() == [5, 4, 4, 4]
+    assert out["token_mask"].tolist() == [
+        [1.0, 1.0, 1.0, 1.0, 1.0],
+        [0.0, 1.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0, 1.0, 0.0],
+    ]
+
+    full.loss_fn_inputs["mask"].values = [0.0, 1.0, 0.0, 1.0, 1.0]
+    with pytest.raises(ValueError, match="datum 1: mask has 5 entries for 4 tokens"):
+        convert([longer, full], *args)
+
+
 @pytest.mark.skipif(not HAS_NEMO_RL, reason="NeMo RL not installed")
 class TestNemoRLDataConverter:
     """Test NemoRLDataConverter with synthetic data."""

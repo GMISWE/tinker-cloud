@@ -67,7 +67,7 @@ class NemoRLDataConverter(DataConverter):
             input_ids[i, :seq_len] = full_tokens
             input_lengths[i] = seq_len
 
-            masks = _extract_loss_masks(datum, seq_len)
+            masks = _extract_loss_masks(datum, seq_len, i)
             token_mask[i, :seq_len] = masks
 
         from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -120,7 +120,7 @@ class NemoRLDataConverter(DataConverter):
             input_ids[i, :seq_len] = full_tokens
             input_lengths[i] = seq_len
 
-            masks = _extract_loss_masks(datum, seq_len)
+            masks = _extract_loss_masks(datum, seq_len, i)
             token_mask[i, :seq_len] = masks
 
             if i == 0:
@@ -467,19 +467,21 @@ def _extract_images(datum: Datum) -> list:
             if chunk.type == "image" and chunk.data is not None]
 
 
-def _extract_loss_masks(datum: Datum, seq_len: int) -> torch.Tensor:
+def _extract_loss_masks(datum: Datum, seq_len: int, index: int) -> torch.Tensor:
     """loss_fn_inputs["mask"] padded to seq_len; all-ones when the client sent
     none (the cookbook's RL datums strip the mask and rely on zero advantages)."""
     mask = datum.loss_fn_inputs.get("mask")
     if mask is None:
         return torch.ones(seq_len, dtype=torch.float32)
+    count = len(mask.values)
+    if count > seq_len:
+        raise ValueError(f"datum {index}: mask has {count} entries for {seq_len} tokens")
     masks = torch.tensor(mask.values, dtype=torch.float32)
-    # If masks are response-length, expand to full sequence length
-    if len(masks) < seq_len:
+    if count < seq_len:
         full = torch.zeros(seq_len, dtype=torch.float32)
-        full[seq_len - len(masks):] = masks
+        full[seq_len - count:] = masks
         return full
-    return masks[:seq_len]
+    return masks
 
 
 def _full_sequence_tokens(datum: Datum) -> tuple[torch.Tensor, bool]:
