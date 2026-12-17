@@ -1,6 +1,9 @@
-"""Checkpoint listings and export results with a store on disk."""
+"""CheckpointService with an on-disk store: interrupted saves, export results, listing and latest checkpoints."""
 import asyncio
 from datetime import datetime, timedelta, timezone
+from functools import partial
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -75,6 +78,78 @@ def test_external_save_reports_bytes_even_if_ttl_elapses_during_export(store, mo
             await backend.close()
 
     asyncio.run(main())
+
+
+@pytest.fixture(params=[(W, CheckpointService.save_weights), (S, CheckpointService.save_weights_for_sampler),
+                        (E, CheckpointService.save_weights_external)], ids=["weights", "sampler", "external"])
+def resave(request, store):
+    """An existing checkpoint, the backend write, and a call that overwrites the same name."""
+    kind, save = request.param
+    ref = _save(store, "m", kind, "latest", "2026-01-01T00:00:01", b"old")
+    write = AsyncMock()
+    service = CheckpointService(SimpleNamespace(save_checkpoint=write, export_external_weights=write), store)
+    clients = {"m": {"backend_handle": SimpleNamespace(weight_version=2), "optimizer_config": ADAMW}}
+    return ref, write, partial(save, service, "m", "request", "latest", SAVE_OPTIONS, clients)
+
+
+def test_a_failed_completion_write_rolls_back_and_allows_a_retry(store, resave, monkeypatch):
+    """The backend returned but the completed record could not be committed. The name used to stay pending."""
+    ref, _, save = resave
+    write = store._write
+
+    def fail_completion(key, rec):
+        if rec["status"] == "completed" and rec["step"] == 2:
+            raise OSError("completion failed")
+        write(key, rec)
+
+    monkeypatch.setattr(store, "_write", fail_completion)
+    with pytest.raises(OSError, match="completion failed"):
+        asyncio.run(save())
+    assert (store.require(ref) / "w.bin").read_bytes() == b"old"
+    asyncio.run(save())
+    assert store.get(ref)["step"] == 3
+
+
+def test_a_cancelled_save_restores_the_checkpoint_and_propagates_cancellation(store, resave):
+    """CancelledError bypasses an except Exception around the backend call."""
+    ref, write, save = resave
+
+    async def cancel_in_flight():
+        started = asyncio.Event()
+
+        async def blocked(handle, root, step, persist=True):
+            (root / "w.bin").write_bytes(b"partial")
+            started.set()
+            await asyncio.Future()
+
+        write.side_effect = blocked
+        task = asyncio.create_task(save())
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(cancel_in_flight())
+    assert (store.require(ref) / "w.bin").read_bytes() == b"old"
+    assert store.get(ref)["step"] == 1
+
+
+def test_an_unwritable_rollback_keeps_the_backend_error_and_does_not_block_delete(store, resave, monkeypatch):
+    """A second failure while writing the old record must not turn a dead save into a live one."""
+    ref, write, save = resave
+    write.side_effect = RuntimeError("backend failed")
+    original = store._write
+
+    def fail_rollback(key, rec):
+        if rec["status"] == "completed":
+            raise OSError("rollback failed")
+        original(key, rec)
+
+    with monkeypatch.context() as m:
+        m.setattr(store, "_write", fail_rollback)
+        with pytest.raises(RuntimeError, match="backend failed"):
+            asyncio.run(save())
+    assert store.delete(ref) and not store.root(ref).exists()
 
 
 class TestListAll:
