@@ -6,6 +6,7 @@ import pytest
 from training.gateway import sockets
 from training.gateway.app import build_faces
 from training.gateway.registry import Registry
+from training.gateway.serve import preflight
 
 from .support import config
 
@@ -38,3 +39,16 @@ def test_more_workers_than_the_engine_sockets_queue_has_slots_fail_at_startup(mo
                "fewer than one connection to an engine each")
     with pytest.raises(ValueError, match="^" + re.escape(message) + "$"):
         build_faces(cfg, Registry())
+
+
+def test_a_pool_that_does_not_fit_stops_the_gateway_before_any_worker_starts(monkeypatch, capsys, tmp_path):
+    """Catches the refusal reaching only the workers: each spawned worker builds its own faces, so a split gateway
+    would start, lose every worker to the same error and print it once per worker. The parent says it once."""
+    monkeypatch.setattr(sockets, "listen_limit", lambda: 128)
+    cfg = config("aiohttp", pool_size=200).replace(("storage", "metadata_dir"), tmp_path)
+    with pytest.raises(SystemExit) as exited:
+        preflight(cfg)
+    assert exited.value.code == 1
+    assert capsys.readouterr().err == (
+        "gateway: --pool 200 with 1 worker(s) opens up to 200 connections to one engine; the host queues 128 on a "
+        "socket (somaxconn) and the gateway keeps one for its probe, so --pool may be at most 127\n")
