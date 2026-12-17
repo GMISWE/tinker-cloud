@@ -4,6 +4,7 @@ Request models for the training API.
 This module defines Pydantic models for all API request payloads,
 providing validation and documentation.
 """
+import math
 from typing import Annotated, Any, Dict, Iterable, List, Literal, Optional, Sequence, Union
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt, ValidationError, validator, model_validator
@@ -398,6 +399,22 @@ def refuse_nan_inputs(data: Sequence[Datum]) -> None:
             # NaN is the one value that differs from itself; an array compares elementwise
             if (values != values).any() if is_array(values) else any(v != v for v in values):
                 raise ValueError(f"loss_fn_inputs[{name!r}] of datum {i} holds NaN")
+
+
+def refuse_misshapen_inputs(data: Sequence[Datum]) -> None:
+    """Raises ValueError (a 400) naming the first datum and loss input whose stated shape does not hold
+    exactly the values it carries. Only verl's converter read the shape and refused a mismatch, in the task;
+    nemo_rl's, automodel's and torchtitan's flatten the values and train on them, and check_target_rank reads
+    a target's rank from the shape."""
+    for i, datum in enumerate(data):
+        for name, tensor in datum.loss_fn_inputs.items():
+            if tensor.shape is None:   # no shape on the wire: a flat list
+                continue
+            if any(dim < 0 for dim in tensor.shape):
+                raise ValueError(f"loss_fn_inputs[{name!r}] of datum {i}: shape {tensor.shape} has a negative dimension")
+            if math.prod(tensor.shape) != len(tensor.values):
+                raise ValueError(f"loss_fn_inputs[{name!r}] of datum {i}: shape {tensor.shape} holds "
+                                 f"{math.prod(tensor.shape)} values; data carries {len(tensor.values)}")
 
 
 class ForwardDatum(Datum):
