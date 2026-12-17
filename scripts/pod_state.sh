@@ -15,6 +15,7 @@ set -uo pipefail
 # shellcheck source=scripts/lib/cluster.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/cluster.sh"   # KUBECONFIG, NS, kx, pod_cmd, ray_head, SERVER_PATTERN, API_PORT
 require_tunnel
+[ -n "$DEFAULT_NODE" ] || { echo "ERROR: DEFAULT_NODE is not set: export it, or set it in $CLUSTER_SITE_FILE" >&2; exit 2; }
 export KX_TIMEOUT="${KX_TIMEOUT:-60}"
 
 echo "== GPU-holding pods on $DEFAULT_NODE (allocatable: $(kx get node "$DEFAULT_NODE" -o jsonpath='{.status.allocatable.nvidia\.com/gpu}' 2>/dev/null || echo '?')) =="

@@ -6,8 +6,6 @@
 # PROFILE (env, default nemo_rl) cases the base-image-specific steps:
 #   nemo_rl  overlay RL/nemo_rl, editable-install SDK+cookbook + extra deps.
 #   miles    miles pre-installed in the image; editable-install SDK+cookbook + deps.
-#   bionemo  deploy code + scripts/evo2 only; NO nemo_rl overlay, NO SDK/cookbook
-#            installs (the bionemo image's deps are tightly pinned — don't perturb).
 #   megatron_bridge  build the bionemo-recipes evo2_megatron recipe env
 #            (megatron-bridge) so the megatron_bridge backend can import it.
 #   automodel  check both vendor envs; editable-install server+SDK+cookbook and
@@ -46,28 +44,17 @@ rm -rf /app/training /app/tests /app/gates /app/scripts /work/tinker_gmi /work/t
 mv /tmp/tinker-cloud/training /app/training
 mv /tmp/tinker-cloud/tests /app/tests
 [ -d /tmp/tinker-cloud/gates ] && mv /tmp/tinker-cloud/gates /app/gates
-[ -d /tmp/tinker-cloud/scripts/evo2 ] && { mkdir -p /app/scripts; mv /tmp/tinker-cloud/scripts/evo2 /app/scripts/evo2; }
-[ -d /tmp/tinker-cloud/scripts/automodel ] && { mkdir -p /app/scripts; mv /tmp/tinker-cloud/scripts/automodel /app/scripts/automodel; }
-mkdir -p /app/scripts && mv /tmp/tinker-cloud/scripts/gates /app/scripts/gates   # always in the bundle: a missing dir is a broken bundle
+# always in the bundle: a missing one is a broken bundle
+mkdir -p /app/scripts/lib && mv /tmp/tinker-cloud/scripts/gates /app/scripts/gates
+mv /tmp/tinker-cloud/scripts/lib/pinned_checkout.sh /app/scripts/lib/pinned_checkout.sh
 
 if [ "$PROFILE" = automodel ]; then
   # The image's Automodel source checkout (an editable install) moves to the pinned fork commit;
   # the script's header names the three checks that fail the deploy. Not the miles block's
   # fetch of a ref: that ref moves and nothing ties it to the image the packages were built for.
-  bash /app/scripts/automodel/automodel_checkout.sh /opt/Automodel /app/training/backends/automodel/docker/automodel.pin
+  bash /app/scripts/lib/pinned_checkout.sh /opt/Automodel /app/training/backends/automodel/docker/automodel.pin
   /opt/venv/bin/python -c 'import nemo_automodel, torch, ray, dion; print("training env OK: torch", torch.__version__, "ray", ray.__version__, "dion", dion.__file__)'
   /opt/vllm-env/bin/vllm-api-server --check
-fi
-
-if [ "$PROFILE" = bionemo ]; then
-  # Faithful Evo2 env: code + evo2 helpers in place; bionemo.evo2 provides the
-  # heavy stack. Skip nemo_rl overlay + SDK/cookbook (pinned-env safety).
-  # NB: `import training` pulls fastapi (absent here) — verify files, not import.
-  python3 -c 'import bionemo.evo2; print("bionemo.evo2 OK")'
-  command -v evo2_convert_to_nemo2 >/dev/null && echo "evo2 entrypoints OK"
-  test -f /app/training/backends/megatron_bridge/backend.py && echo "megatron_bridge backend OK"
-  echo SETUP_DONE
-  exit 0
 fi
 
 if [ "$PROFILE" = torchtitan ]; then

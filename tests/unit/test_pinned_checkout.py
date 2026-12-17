@@ -1,4 +1,4 @@
-"""scripts/automodel/automodel_checkout.sh moves the automodel image's Automodel checkout to the pinned fork
+"""scripts/lib/pinned_checkout.sh moves an image's source checkout (the automodel image's Automodel) to the pinned fork
 commit. It fails the deploy, leaving HEAD where it was, when the image's commit is not the pin's IMAGE, the
 pinned commit cannot be fetched, or it does not descend from IMAGE. Each test builds an image checkout and a
 fork in git on local disk."""
@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
-SCRIPT = REPO / "scripts/automodel/automodel_checkout.sh"
+SCRIPT = REPO / "scripts/lib/pinned_checkout.sh"
 PIN = REPO / "training/backends/automodel/docker/automodel.pin"
 # where the checkout script records the image's commit, relative to the checkout (read from the script)
 _RECORD_LINE = re.search(r'^record="\$repo/(\S+)"$', SCRIPT.read_text(), re.M)
