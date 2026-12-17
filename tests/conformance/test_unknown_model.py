@@ -43,3 +43,22 @@ def test_an_unload_queued_behind_the_delete_fails_naming_the_model_without_quote
     failed = server.post("/api/v1/retrieve_future", {"request_id": second.json()["request_id"]}, timeout=60)
     assert failed.status_code == 400, failed.text
     assert failed.json()["error"] == f"Model {model_id} not found", failed.text
+
+
+def test_a_save_queued_behind_the_delete_fails_naming_the_model_without_quotes(service_client, server):
+    """Catches CheckpointService._client: a save accepted while the model's delete ran failed its future with the
+    KeyError's repr, a path the unload case does not reach."""
+    model_id = service_client.create_lora_training_client(base_model="fake/tiny", rank=2).result().model_id
+    hold = server.gate / f"{model_id}.delete.hold"
+    hold.touch()
+    try:
+        unload = server.post("/api/v1/unload_model", {"model_id": model_id})
+        save = server.post("/api/v1/save_weights", {"model_id": model_id, "path": "after-delete"})
+    finally:
+        hold.unlink()
+    assert unload.status_code == 200 and save.status_code == 200, (unload.text, save.text)
+    done = server.post("/api/v1/retrieve_future", {"request_id": unload.json()["request_id"]}, timeout=60)
+    assert done.status_code == 200, done.text
+    failed = server.post("/api/v1/retrieve_future", {"request_id": save.json()["request_id"]}, timeout=60)
+    assert failed.status_code == 400, failed.text
+    assert failed.json()["error"] == f"Model {model_id} not found", failed.text
