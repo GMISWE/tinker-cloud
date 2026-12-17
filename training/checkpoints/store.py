@@ -404,6 +404,13 @@ class CheckpointStore:
             for p in sorted(root.rglob("*")) if p.is_file()
         }
 
+    def training_run(self, ref: CheckpointRef) -> Dict[str, Any]:
+        """The record of the run that saved the checkpoint: written at every create, kept past unload."""
+        run = self.metadata.load_training_run(ref.model_id)
+        if run is None:
+            raise CheckpointNotFound(f"Training run {ref.model_id} of {ref.uri} not found")
+        return run
+
     def resolve_resume(self, ref: CheckpointRef, optimizer: bool) -> Path:
         """The root a training load (load_weights, into a model or a new one) may read: a weights checkpoint, or,
         weights only, a LoRA run's sampler_weights checkpoint. Tinker's docs: "A LoRA sampler checkpoint can also
@@ -419,7 +426,7 @@ class CheckpointStore:
                                          "load it with optimizer=false")
         if self.get(ref)["ephemeral"]:
             raise CheckpointKindMismatch(f"{ref.uri} is an ephemeral sampler save, which holds no weights to load")
-        if not self.metadata.load_training_run(ref.model_id)["is_lora"]:
+        if not self.training_run(ref)["is_lora"]:
             raise CheckpointKindMismatch(f"{ref.uri} is a full fine-tune's sampler_weights checkpoint: "
                                          "only a LoRA one starts a run")
         return root

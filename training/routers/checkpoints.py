@@ -361,9 +361,7 @@ async def _create_via_load(
                                                     f"after it was created: load into a new model_seq_id")
     ref = CheckpointRef.parse(request.path)           # 400 on a malformed path
     store.resolve_resume(ref, request.optimizer)   # 404 / 425 / 500 / not loadable, before the future exists
-    source = metadata_storage.load_training_run(ref.model_id)   # written at every create, kept past unload
-    if source is None:
-        raise HTTPException(status_code=404, detail=f"Training run {ref.model_id} of {ref.uri} not found")
+    source = store.training_run(ref)   # 404 when the run's record is gone
     base_model = source["base_model"]
     if request.base_model is not None and request.base_model != base_model:
         raise HTTPException(status_code=400, detail=f"base_model {request.base_model!r} is not the checkpoint's ({base_model!r})")
