@@ -2,12 +2,13 @@
 # Install BuildKit + nerdctl on an RKE2 node, attached to RKE2's own containerd, so an image
 # built here lands in the k8s.io namespace kubelet pulls from (no registry, no import).
 # Installed into its own directory: RKE2's containerd/ctr/crictl in /usr/local/bin are untouched.
-# Usage (on the node): sudo bash h1_install_buildkit.sh
+# Usage (on the node): sudo BUILDKIT_STATE=<dir> bash node_install_buildkit.sh
+#   BUILDKIT_STATE: BuildKit's state and build cache, on a local disk with room for it (gckeepstorage below)
 set -euo pipefail
 V=2.4.1
 DIR=/opt/nerdctl-full-${V}
 SOCK=/run/k3s/containerd/containerd.sock
-STATE=/mnt/fast-disks/buildkit
+STATE="${BUILDKIT_STATE:?set BUILDKIT_STATE to a directory on a large local disk}"
 TAR=nerdctl-full-${V}-linux-amd64.tar.gz
 URL=https://github.com/containerd/nerdctl/releases/download/v${V}
 

@@ -1,10 +1,44 @@
 # shellcheck shell=bash
-# Cluster defaults shared by every script that drives a pod. One place to
-# change when the cluster moves. KUBECONFIG, NS and DEFAULT_NODE are overridable from
-# the env; every other value is fixed here.
-export KUBECONFIG="${KUBECONFIG:-$HOME/.kube/h1.config}"
-NS="${NS:-tinkercloud-nemorl}"
-DEFAULT_NODE="${DEFAULT_NODE:-hgxcn13}"
+# Cluster settings shared by every script that drives a pod. They name one site, so the repository holds none:
+# KUBECONFIG, NS and DEFAULT_NODE come from the environment or, for one the environment leaves unset, from the
+# site file, TINKERCLOUD_SITE (default ~/.config/tinkercloud/site.env; shell assignments, as in a .pin file).
+# KUBECONFIG or NS found in neither stops the script that sources this file, unless it sources it with
+# CLUSTER_SETTINGS_LATER=1 and calls require_cluster_settings itself before it reaches a cluster (the deploy script,
+# whose other targets use none). DEFAULT_NODE may stay empty: a script that reads it checks it there. TUNNEL_HINT, optional and read the same way, is the command that restores the API
+# server's tunnel. Every other value is fixed here.
+_site="${TINKERCLOUD_SITE:-$HOME/.config/tinkercloud/site.env}"
+[ -z "${TINKERCLOUD_SITE:-}" ] || [ -f "$_site" ] || { echo "ERROR: TINKERCLOUD_SITE=$_site does not exist" >&2; exit 2; }
+# the site file runs once, in a bash of its own under -eu (a subshell left of || would ignore its -e), with only its
+# own values for the four settings; what it prints goes to stderr, so stdout holds the four values, one a line, and
+# an end line
+if [ -f "$_site" ]; then
+  # shellcheck disable=SC2016  # expanded by the inner bash
+  _site_out=$(env -u KUBECONFIG -u NS -u DEFAULT_NODE -u TUNNEL_HINT bash -euc '. "$1" >&2
+    printf "%s\n" "${KUBECONFIG-}" "${NS-}" "${DEFAULT_NODE-}" "${TUNNEL_HINT-}" end' _ "$_site") \
+    || { echo "ERROR: the site file $_site failed (its error is above)" >&2; exit 2; }
+  mapfile -t _site_values <<< "$_site_out"
+  [ "${#_site_values[@]}" = 5 ] && [ "${_site_values[4]}" = end ] \
+    || { echo "ERROR: the site file $_site gives a setting that spans lines" >&2; exit 2; }
+  _i=0
+  for _var in KUBECONFIG NS DEFAULT_NODE TUNNEL_HINT; do
+    [ -n "${!_var:-}" ] || printf -v "$_var" '%s' "${_site_values[_i]:-}"
+    _i=$((_i + 1))
+  done
+  unset _site_out _site_values _i
+fi
+unset _var
+# defined, empty when unset, so a script that defers the check can read them under set -u
+KUBECONFIG=${KUBECONFIG:-} NS=${NS:-} DEFAULT_NODE=${DEFAULT_NODE:-}
+CLUSTER_SITE_FILE=$_site
+unset _site
+export KUBECONFIG
+require_cluster_settings() {
+  local var
+  for var in KUBECONFIG NS; do
+    [ -n "${!var:-}" ] || { echo "ERROR: $var is not set: export it, or set it in $CLUSTER_SITE_FILE (scripts/lib/cluster.sh)" >&2; exit 2; }
+  done
+}
+[ "${CLUSTER_SETTINGS_LATER:-}" = 1 ] || require_cluster_settings
 # Pod label naming a pod's trust domain: its NetworkPolicy admits, on every port, the pods
 # that carry the same value. A single-pod deploy gives it the pod's own name.
 # shellcheck disable=SC2034  # read by the scripts that source this file
@@ -17,7 +51,7 @@ require_tunnel() {
   local out
   out=$(kubectl version --request-timeout=5s 2>&1) && return 0
   case "$out" in
-    *refused*) echo "kubectl: connection refused under $KUBECONFIG; restore the tunnel first: ssh h1" >&2; exit 2 ;;
+    *refused*) echo "kubectl: connection refused under $KUBECONFIG; restore the tunnel first${TUNNEL_HINT:+: $TUNNEL_HINT}" >&2; exit 2 ;;
   esac
   return 0
 }

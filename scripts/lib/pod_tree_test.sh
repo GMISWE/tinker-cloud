@@ -5,6 +5,8 @@
 #   scripts/lib/pod_tree_test.sh
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
+# no case reaches a cluster; cluster.sh refuses to load without these
+export KUBECONFIG=/nonexistent NS=ns DEFAULT_NODE=node
 # shellcheck source=scripts/lib/cluster.sh
 . "$here/cluster.sh"
 fails=0

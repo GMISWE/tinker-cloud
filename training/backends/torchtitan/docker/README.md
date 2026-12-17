@@ -1,7 +1,7 @@
 # torchtitan image
 
 Two builds, on the node, with BuildKit attached to the cluster's containerd so the image lands where kubelet
-pulls from (`k8s.io` namespace, no registry; `scripts/h1_install_buildkit.sh` installs BuildKit once per node):
+pulls from (`k8s.io` namespace, no registry; `scripts/node_install_buildkit.sh` installs BuildKit once per node):
 
 ```bash
 # 1. TorchTitan's CI image, by its own script, in a checkout of pytorch/torchtitan at tag v0.4.0.

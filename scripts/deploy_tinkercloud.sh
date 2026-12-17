@@ -1,16 +1,13 @@
 #!/usr/bin/env bash
 # One-key deploy of a TinkerCloud dev environment (k8s pod, docker container, Slurm job or a Mac).
 #
-#   deploy_tinkercloud.sh [--profile nemo_rl|bionemo|megatron_bridge|miles|automodel|verl|torchtitan|mlx] \
+#   deploy_tinkercloud.sh [--profile nemo_rl|megatron_bridge|miles|automodel|verl|torchtitan|mlx] \
 #                         [--source dev|git] [--target k8s|docker|slurm|mac] [--code-only]
 #
 # Profiles (cased by BASE IMAGE — the images ship incompatible stacks)
 #   nemo_rl  (default) NeMo RL server backend. Image nvcr.io/nvidia/nemo-rl:*.
 #            Overlays RL/nemo_rl, starts a Ray head + `python3 -m training`
 #            (TINKERCLOUD_BACKEND=nemo_rl), health-checks the API port (API_PORT). GPUS=4.
-#   bionemo  cu12 NeMo2 exploration env (feature 004 P5). Image
-#            nvcr.io/nvidia/clara/bionemo-framework:* — hyena Megatron-LM + TE +
-#            bionemo.evo2 + NeMo2. Env only (code + scripts/evo2 helpers, no server).
 #   megatron_bridge  cu13 recipe env (feature 004 P5, the FAITHFUL Evo2 classifier).
 #            Image nvcr.io/nvidia/pytorch:26.04-py3. Builds the bionemo-recipes
 #            evo2_megatron recipe (megatron-bridge v0.4.1) so the megatron_bridge
@@ -45,8 +42,7 @@
 #            builds a uv venv from .github/server-requirements-macos.txt, the SDK and the cookbook. Starts
 #            `python -m training` (TINKERCLOUD_BACKEND=mlx) bound to 127.0.0.1 (lib/mac.sh) and health-checks it.
 #   Per-profile defaults (IMAGE, GPUS, NODE, BACKEND) are overridable by env vars;
-#   KUBECONFIG, NS and the node come from scripts/lib/cluster.sh.
-#   See specs/004-bionemo-classification/P5-TINKER-BACKEND.md.
+#   The k8s target's KUBECONFIG, NS and default node come from the env or the site file (scripts/lib/cluster.sh).
 #
 # Sources
 #   dev  (default when run inside the tinker-nemorl monorepo)
@@ -105,7 +101,8 @@ done
 # Sets per-profile DEFAULTS; every one is overridable by the same-named env var.
 # shellcheck source=scripts/lib/cluster.sh
 # shellcheck disable=SC1091  # sourced by path at run time: KUBECONFIG, NS, DEFAULT_NODE
-. "$SCRIPT_DIR/lib/cluster.sh"   # KUBECONFIG, NS, DEFAULT_NODE, require_tunnel, kx, EX, EX_TIMEOUT, pod_cmd, ray_head, TRUST_DOMAIN_LABEL, SERVER_PATTERN, SERVER_STOP, API_PORT, HF_TOKEN_POD_FILE, HF_TOKEN_CHECK, secret_write, DEV_API_KEY, API_KEY_POD_FILE, api_key_file_check, api_key_ready, server_boot, SERVER_BOOT_TIMEOUT, SERVER_HEALTH, pod_memory_request, recreate_hint
+CLUSTER_SETTINGS_LATER=1 . "$SCRIPT_DIR/lib/cluster.sh"   # KUBECONFIG, NS, DEFAULT_NODE, require_cluster_settings, require_tunnel, kx, EX, EX_TIMEOUT, pod_cmd, ray_head, TRUST_DOMAIN_LABEL, SERVER_PATTERN, SERVER_STOP, API_PORT, HF_TOKEN_POD_FILE, HF_TOKEN_CHECK, secret_write, DEV_API_KEY, API_KEY_POD_FILE, api_key_file_check, api_key_ready, server_boot, SERVER_BOOT_TIMEOUT, SERVER_HEALTH, pod_memory_request, recreate_hint
+[ "$TARGET" != k8s ] || require_cluster_settings   # the other targets use no cluster
 BACKEND_ENV=()   # backend knobs as KEY=VAL, exported to the server process (step 6)
 CONTAINER_USER=  # uid the container runs as; blank keeps the image's default user
 case "$PROFILE" in
@@ -117,14 +114,6 @@ case "$PROFILE" in
     POD="${POD:-tinkercloud-nemorl}"
     CONTAINER="${CONTAINER:-tinkercloud-nemorl}"
     RUN_SERVER=1 ;;   # Ray head + `python3 -m training` + health check
-  bionemo)
-    IMAGE="${IMAGE:-nvcr.io/nvidia/clara/bionemo-framework:2.7.1}"
-    BACKEND="${BACKEND:-automodel}"
-    GPUS="${GPUS:-2}"
-    NODE="${NODE:-$DEFAULT_NODE}"
-    POD="${POD:-bionemo-evo2-p5}"
-    CONTAINER="${CONTAINER:-bionemo-evo2-p5}"
-    RUN_SERVER=0 ;;   # env only (cu12 NeMo2 exploration env): code + evo2 helpers
   megatron_bridge)
     # cu13 recipe env: builds bionemo-recipes evo2_megatron (megatron-bridge) so
     # the megatron_bridge backend can import megatron.bridge + the Evo2 classifier.
@@ -201,6 +190,8 @@ case "$PROFILE" in
     RUN_SERVER=0 ;;
   *) echo "unknown --profile $PROFILE (the header of $0 lists the profiles)"; exit 1 ;;
 esac
+[ "$TARGET" != k8s ] || [ -n "$NODE" ] \
+  || { echo "ERROR: no node: export NODE or DEFAULT_NODE, or set DEFAULT_NODE in $CLUSTER_SITE_FILE (scripts/lib/cluster.sh)"; exit 2; }
 
 # --- shared config (IMAGE/GPUS/NODE/POD/CONTAINER/BACKEND set per-profile) --
 IMAGE_PULL_SECRET="${IMAGE_PULL_SECRET:-}"   # non-empty only for private-registry profiles (miles)
@@ -495,6 +486,8 @@ elif [ "$SOURCE" = git ]; then
   [ -n "$EXTRA_TAR_PATHS" ] && { echo "ERROR: --profile megatron_bridge needs --source dev (bionemo-recipes submodule)"; exit 1; }
   echo "    cloning: tinker-cloud@$TINKER_CLOUD_REF RL@$RL_REF tinker_gmi@$TINKER_GMI_REF tinker-cookbook@$COOKBOOK_REF"
   git clone -q --depth 1 --branch "$TINKER_CLOUD_REF" "$TINKER_CLOUD_REPO" "$TMP/src/tinker-cloud"
+  [ -f "$TMP/src/tinker-cloud/scripts/lib/pinned_checkout.sh" ] || {
+    echo "ERROR: tinker-cloud@$TINKER_CLOUD_REF is older than this deploy script's bundle layout; deploy it with its own scripts/deploy_tinkercloud.sh"; exit 1; }
   git clone -q --depth 1 --branch "$RL_REF"           "$RL_REPO"           "$TMP/src/RL"
   git clone -q --depth 1 --branch "$TINKER_GMI_REF"   "$TINKER_GMI_REPO"   "$TMP/src/tinker_gmi"
   git clone -q --depth 1 --branch "$COOKBOOK_REF"     "$COOKBOOK_REPO"     "$TMP/src/tinker-cookbook"
@@ -506,7 +499,7 @@ tar -C "$SRC" -czf "$TMP/code.tar.gz" \
   --exclude='.git' --exclude='__pycache__' --exclude='*.pyc' --exclude='.pytest_cache' \
   --exclude='.venv' --exclude='tinker-cookbook/attic' \
   tinker-cloud/training tinker-cloud/tests tinker-cloud/gates tinker-cloud/pyproject.toml \
-  tinker-cloud/scripts/evo2 tinker-cloud/scripts/automodel tinker-cloud/scripts/gates \
+  tinker-cloud/scripts/gates tinker-cloud/scripts/lib/pinned_checkout.sh \
   RL/nemo_rl \
   tinker_gmi/src tinker_gmi/pyproject.toml tinker_gmi/README.md \
   tinker-cookbook/tinker_cookbook tinker-cookbook/pyproject.toml tinker-cookbook/README.md \
@@ -558,7 +551,7 @@ if [ "$RUN_SERVER" = 1 ]; then
   EX "$HF_TOKEN_CHECK" || {
     echo "ERROR: no HF token in target (or the exec failed); pass HF_TOKEN_FILE=<path>"; exit 1; }
 else
-  # a profile that runs no server: the token is optional (bionemo's Evo2 checkpoint is public)
+  # a profile that runs no server: the token is optional
   EX "$HF_TOKEN_CHECK" > /dev/null || echo "    note: no HF token, or the exec failed (fine for public weights)"
 fi
 
@@ -576,16 +569,9 @@ EX "PROFILE=$PROFILE MILES_REPO='${MILES_REPO:-}' MILES_REF='${MILES_REF:-}' bas
 if [ "$RUN_SERVER" = 0 ]; then
   # env only: no Ray, no server
   case "$PROFILE" in
-    bionemo|megatron_bridge)   # no working evo2 server yet
-      echo "==> DONE: faithful Evo2 env ready (profile=$PROFILE, target=$TARGET, image=$IMAGE)"
-      echo "    code at /app/training; evo2 helpers at /app/scripts/evo2/"
-      echo "    quickstart (inside the target):"
-      echo "      export HF_HOME=/data/.cache/huggingface"
-      echo "      evo2_convert_to_nemo2 --model-path hf://arcinstitute/savanna_evo2_1b_base \\"
-      echo "        --model-size 1b --output-dir /data/evo2_1b_nemo2"
-      echo "      python /app/scripts/evo2/splice_mkdata.py     # splice_sites_all -> fasta+labels"
-      echo "      python /app/scripts/evo2/evo2_extract.py --fasta <fa> --ckpt-dir /data/evo2_1b_nemo2 --output-dir <out>"
-      echo "    see specs/004-bionemo-classification/P5-RESULTS.md" ;;
+    megatron_bridge)   # no working evo2 server yet
+      echo "==> DONE: Evo2 recipe env ready (profile=$PROFILE, target=$TARGET, image=$IMAGE)"
+      echo "    code at /app/training; the recipe's venv at /workspace/evo2_megatron/.venv" ;;
     *) echo "ERROR: profile $PROFILE runs no server and names no closing message"; exit 1 ;;
   esac
   exit 0
