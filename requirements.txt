@@ -6,9 +6,11 @@
 #
 # Only add packages NOT in the base image:
 
-# Ray - the version the automodel image runs; 2.52.0 predates the fixes for
-# GHSA-mw35-8rx3-xf9r, GHSA-hhrp-gw25-jr43 and GHSA-q5fh-2hc8-f6rq
-ray==2.56.1
+# Ray - no script or image installs this file; the pin keeps a future install off the versions
+# before the fixes for GHSA-mw35-8rx3-xf9r, GHSA-hhrp-gw25-jr43, GHSA-q5fh-2hc8-f6rq and
+# GHSA-3pfc-79r8-p8r7 (Ray Data read_numpy unpickles its input; fixed in 2.57.0). It is newer than the Ray
+# the images ship: installed on a pod, the server's Ray would no longer match the head's
+ray==2.57.2
 
 # FastAPI server
 fastapi[standard]
