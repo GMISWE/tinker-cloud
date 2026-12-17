@@ -3,8 +3,8 @@ Checkpoint Service - saves, loads, listing and deletion.
 
 The service orchestrates: the store (training/checkpoints) decides where a
 checkpoint lives and records what happened to it; the backend writes and
-reads directories it is handed. Every save is pending from begin_save until
-the backend returns, then completed or failed.
+reads directories it is handed. A save commits only when the store records
+completion. An interrupted save restores the old checkpoint or fails a new name.
 """
 import logging
 import os
@@ -50,13 +50,16 @@ class CheckpointService:
 
     async def _save(self, handle, ticket) -> None:
         try:
-            await self.backend.save_checkpoint(
-                handle, ticket.root, step=ticket.step, persist=ticket.step is not None,
-            )
-        except Exception as e:
-            self.store.fail(ticket.ref, str(e))
+            if ticket.ref.kind is CheckpointKind.EXTERNAL_WEIGHTS:
+                await self.backend.export_external_weights(handle, ticket.root, ticket.step)
+            else:
+                await self.backend.save_checkpoint(
+                    handle, ticket.root, step=ticket.step, persist=ticket.step is not None,
+                )
+            self.store.complete(ticket.ref)
+        except BaseException as e:
+            self.store.try_fail(ticket.ref, str(e) or type(e).__name__)
             raise
-        self.store.complete(ticket.ref)
 
     async def save_weights(
         self,
@@ -99,12 +102,7 @@ class CheckpointService:
             optimizer_config=client_info["optimizer_config"],
         )
         logger.info("[%s] Exporting external weights for %s to %s (step %s)", request_id, model_id, ticket.ref.uri, ticket.step)
-        try:
-            await self.backend.export_external_weights(handle, ticket.root, ticket.step)
-        except Exception as e:
-            self.store.fail(ticket.ref, str(e))
-            raise
-        self.store.complete(ticket.ref)
+        await self._save(handle, ticket)
         size_bytes = sum(os.path.getsize(p) for p in self.store.files(ticket.ref).values())
         logger.info("[%s] External weights exported: %s (%d bytes)", request_id, ticket.ref.uri, size_bytes)
         return {"path": ticket.ref.uri, "size_bytes": size_bytes, "type": "save_weights_external"}
