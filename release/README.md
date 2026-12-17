@@ -128,7 +128,7 @@ end and its metric moved the right way. "Parity" means its result matched the nu
 | `rl_basic` | Ran 2026-08-31, 30 steps | Ran 2026-08-04 | Ran 2026-08-03, 15 steps | Ran 2026-10-30, 3 steps |
 | `rl_loop` | — | Ran 2026-03 | — | — |
 | `math_rl` | ❔ | Ran 2026-09-04 | — | — |
-| `chat_sl` | — | **Parity** 2026-11-18: gpt-oss-120b, test NLL 0.5033 against 0.5032 | — | — |
+| `chat_sl` | — | **Parity** 2026-11-18: gpt-oss-120b, test NLL 0.5033 against 0.5032 ([W&B report](https://wandb.ai/zhuguoliangcs-gmi-cloud/TinkerCloud-GMICloud-GavinZhu/reports/gpt-oss-120b-on-TinkerCloud:-test-NLL-vs-Tinker--VmlldzoxODMyNzIyOQ==)) | — | — |
 | `multiplayer_rl/guess_number` | — | Ran 2026-07-06 | — | — |
 | `preference/shorter` | — | Ran 2026-07-06 | — | — |
 | `preference/dpo` | — | Runs; converges slower than the recipe's README, open | — | — |
