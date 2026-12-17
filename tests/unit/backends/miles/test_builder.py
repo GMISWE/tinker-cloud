@@ -3,7 +3,8 @@
 The DP gradient reduction must match the optimizer that consumes it, so the builder never pins use_distributed_optimizer.
 The pack length must clear the kernel's batch-invariance threshold. create_model(resume_from) is a weights-only load
 (--load with --no-load-optim / --no-load-rng / --finetune); --save is the model's own native area. Parallel-config keys
-are required, never defaulted."""
+are required, never defaulted. A LoRA's Megatron targets come from train_attn / train_mlp, and one that trains neither
+is refused."""
 import inspect
 import re
 from argparse import Namespace
@@ -12,6 +13,7 @@ import pytest
 import tinker.types as tinker_types
 
 from tinkercloud.training.backends.miles import builder
+from tinkercloud.training.models.requests import LoraConfig
 
 from .model_shapes import QWEN25_05B
 
@@ -138,11 +140,16 @@ def builder_mod():
     return builder
 
 
-def _configure(builder_mod, load_dir, save_dir=None):
+def _lora(**fields):
+    """A rank-8 LoRA config as the API hands it to the backend: every field present."""
+    return LoraConfig(rank=8, **fields).model_dump()
+
+
+def _configure(builder_mod, load_dir, save_dir=None, lora=None):
     b = builder_mod.MilesArgumentBuilder(default_save_dir="/tmp/ckpt")
     return b._configure_model_args(
         Namespace(), base_model="/tmp/model", megatron_checkpoint_path="/tmp/mcore",
-        lora_config={"rank": 8}, debug_train_only=False, load_dir=load_dir,
+        lora_config=_lora() if lora is None else lora, debug_train_only=False, load_dir=load_dir,
         model_config=QWEN25_05B, parallel_config={"tensor_parallel_size": 1, "pipeline_parallel_size": 1, "context_parallel_size": 1, "num_gpus": 1}, save_dir=save_dir,
     )
 
@@ -168,6 +175,25 @@ def test_miles_parallel_config_keys_are_required():
     with pytest.raises(KeyError, match="tensor_parallel_size"):
         b._configure_model_args(
             Namespace(), base_model="/tmp/model", megatron_checkpoint_path="/tmp/mcore",
-            lora_config={"rank": 8}, debug_train_only=False, load_dir=None,
+            lora_config=_lora(), debug_train_only=False, load_dir=None,
             model_config=QWEN25_05B, parallel_config={"num_gpus": 4}, save_dir=None,
         )
+
+
+def test_an_mlp_only_lora_adapts_the_mlp_only(builder_mod):
+    # Catches an ignored train_attn: an MLP-only adapter (as the cookbook's partial-LoRA test trains) would adapt
+    # attention too.
+    assert _configure(builder_mod, None, lora=_lora(train_attn=False)).target_modules == ["linear_fc1", "linear_fc2"]
+
+
+def test_a_lora_that_trains_neither_attention_nor_mlp_is_refused(builder_mod):
+    # Catches an empty target list reaching the actors: Megatron Bridge's ModuleMatcher reads no targets as every
+    # linear layer, so "train nothing" would train everything.
+    with pytest.raises(ValueError, match=re.escape(
+            "lora_config trains neither attention nor MLP: the adapter would have no parameters")):
+        _configure(builder_mod, None, lora=_lora(train_attn=False, train_mlp=False))
+
+
+def test_a_model_without_lora_has_no_lora_targets(builder_mod):
+    # Catches a boot without LoRA that reads the LoRA flags: build_args hands it an empty lora_config.
+    assert _configure(builder_mod, None, lora={}).target_modules == []

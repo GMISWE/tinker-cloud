@@ -22,6 +22,7 @@ from ..base import BackendError, BackendHandle, SampleRequestError, TrainingBack
 from ...utils.model_config import read_raw_hf_config
 from ..objectives import classification_spec
 from ...models.requests import Datum, OptimParams
+from .builder import MilesArgumentBuilder, megatron_lora_targets
 from .config import NO_CLIP_EPS_HIGH, MilesConfig
 from ...core import routing
 from ...core.loss_registry import clip_thresholds
@@ -374,7 +375,6 @@ class MilesBackend(TrainingBackend[MilesHandle]):
     @property
     def builder(self):
         if self._builder is None:
-            from .builder import MilesArgumentBuilder
             self._builder = MilesArgumentBuilder(config=self.config)
         return self._builder
 
@@ -439,8 +439,10 @@ class MilesBackend(TrainingBackend[MilesHandle]):
         native_root: Optional[Path] = None,
     ) -> MilesHandle:
         """Register a new tenant adapter into the live pool (caller holds
-        _pool_admin). The pool's boot args govern parallelism/batch shape;
-        only the tenant's LoRA rank/alpha are per-adapter."""
+        _pool_admin). The pool's boot args govern parallelism/batch shape and
+        the LoRA's targets and dropout: one MultiLoRA serves every slot, so a
+        tenant asking for other targets or dropout is refused. Only the
+        tenant's LoRA rank/alpha are per-adapter."""
         if base_model != pool.base_model:
             raise BackendError(
                 f"Multi-LoRA pool serves base model {pool.base_model!r}; "
@@ -456,6 +458,13 @@ class MilesBackend(TrainingBackend[MilesHandle]):
             raise BackendError(
                 "Resuming from a checkpoint into a multi-LoRA pool is not "
                 "supported yet (adapter-scoped resume unimplemented)",
+                backend="miles", operation="create_model",
+            )
+        targets, dropout = megatron_lora_targets(lora_config), lora_config["dropout"]
+        if (targets, dropout) != (pool.args.target_modules, pool.args.lora_dropout):
+            raise BackendError(
+                f"Multi-LoRA pool adapts {pool.args.target_modules} at dropout {pool.args.lora_dropout}; "
+                f"cannot create a LoRA of {targets} at dropout {dropout} on it (one LoRA layout per pool)",
                 backend="miles", operation="create_model",
             )
 

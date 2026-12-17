@@ -5,9 +5,10 @@ model's HF config -> the Megatron/Slime argparse namespace Miles boots from.
 import logging
 import sys
 from argparse import Namespace
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from ..base import ArgumentBuilder
+from ..common.lora import flag_modules
 from ...utils.model_config import detect_num_gpus, load_model_config
 from .config import ADAM_DEFAULTS, BOOT_ADAM_EPS, MilesConfig
 from .model_setup import (
@@ -17,6 +18,15 @@ from .model_setup import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def megatron_lora_targets(lora_config: Dict[str, Any]) -> List[str]:
+    """The Megatron modules a LoRA's train_attn / train_mlp adapt. A LoRA that trains neither is refused
+    (flag_modules): Megatron Bridge's ModuleMatcher reads an empty list as every linear layer. train_unembed is not
+    applied: miles' injector has no LoRA on the unembedding."""
+    train_attn, train_mlp = lora_config["train_attn"], lora_config["train_mlp"]
+    flag_modules(train_attn, train_mlp)
+    return (["linear_qkv", "linear_proj"] if train_attn else []) + (["linear_fc1", "linear_fc2"] if train_mlp else [])
 
 
 class MilesArgumentBuilder(ArgumentBuilder):
@@ -447,15 +457,8 @@ class MilesArgumentBuilder(ArgumentBuilder):
         args.lora_rank = lora_config.get("rank", 0) if lora_config else 0
         args.lora_alpha = (lora_config.get("alpha") or args.lora_rank) if lora_config else 0
         args.lora_dropout = lora_config.get("dropout", 0.0) if lora_config else 0.0
-        # Megatron module targets from Tinker's train_attn/train_mlp flags
-        # (upstream requires target_modules when LoRA is enabled; unembed LoRA
-        # is not supported by miles' injector).
-        target_modules = []
-        if not lora_config or lora_config.get("train_attn", True):
-            target_modules += ["linear_qkv", "linear_proj"]
-        if not lora_config or lora_config.get("train_mlp", True):
-            target_modules += ["linear_fc1", "linear_fc2"]
-        args.target_modules = target_modules
+        # upstream requires target_modules when LoRA is enabled; a model without LoRA has none
+        args.target_modules = megatron_lora_targets(lora_config) if args.lora_rank > 0 else []
         # Attribution-arm override (specs/013 stack-residual): miles' bridge
         # fork defaults lora_A_init_method="xavier" (multi_lora_utils/
         # lora_utils getattr fallback); expose it so the init term measured on
