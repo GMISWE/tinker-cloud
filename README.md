@@ -79,6 +79,7 @@ One server process serves one backend. Each implements the same `TrainingBackend
 
 - [Deploy and run a recipe](docs/deploy.md)
 - [Configuration](docs/configuration.md): the settings of the server and of each backend
+- [Find experiment checkpoints](docs/checkpoint-search.md): search saved checkpoints by metadata, type and base model
 - [Release status](release/README.md): the API features, SDK releases and recipes each backend serves
 - [The server's code](training/README.md), [the backends' wire formats](training/backends/README.md),
   [tests](tests/README.md), [contributing](CONTRIBUTING.md)

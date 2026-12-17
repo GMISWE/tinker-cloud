@@ -675,6 +675,15 @@ class SearchOwner(BaseModel):
         return self
 
 
+def owner_is_local(owner: SearchOwner) -> bool:
+    """Whether a search by `owner` can match anything here: this server has one owner, LOCAL_OWNER. A search for
+    other users' records (type "user" without it) matches none. "own" and "accessible" reach the local owner."""
+    if owner.type != "user":
+        return True
+    assert owner.owner_urns is not None  # SearchOwner pairs the fields
+    return LOCAL_OWNER in owner.owner_urns
+
+
 class SessionSearchCursor(BaseModel):
     last_created_at: AwareDatetime
     last_session_id: str

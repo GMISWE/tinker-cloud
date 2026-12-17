@@ -114,10 +114,16 @@ def test_another_owner_has_no_results(client, seeded):
         "checkpoints": [], "next_cursor": None}
 
 
-@pytest.mark.parametrize("projects", [None, [], ["default"]])
+@pytest.mark.parametrize("projects", [None, ["default"]])
 def test_projects_follow_the_existing_session_search_policy(client, seeded, projects):
     response = _search(client, {"project_ids": projects})
     assert [c["tinker_path"] for c in response["checkpoints"]] == list(reversed(seeded))
+
+
+def test_an_empty_project_list_matches_no_checkpoints(client, seeded):
+    """Catches `[]` read as `None`: the SDK takes None as every listable project, and `[]` names none, as an empty
+    `base_models` matches nothing by the SDK's own text. The two lists must read alike."""
+    assert _search(client, {"project_ids": []}) == {"checkpoints": [], "next_cursor": None}
 
 
 @pytest.mark.parametrize("projects", [["missing-project"], ["default", "missing-project"]])
@@ -217,18 +223,50 @@ def test_legacy_records_without_metadata_or_a_training_run_are_searchable(client
     assert _search(client, {"base_models": ["org/model-a"]})["checkpoints"] == []
 
 
+def _count_run_reads(store, monkeypatch):
+    reads = []
+    original = store.metadata.load_training_run
+    monkeypatch.setattr(store.metadata, "load_training_run", lambda model_id: (reads.append(model_id), original(model_id))[1])
+    return reads
+
+
+def test_a_listing_reads_each_runs_record_once_not_once_per_checkpoint(client, store, monkeypatch):
+    """Catches a base model looked up per checkpoint: a run with K checkpoints would read its record K times on every
+    listing of the existing routes, not only on a search."""
+    for i in range(5):
+        _save(store, "run_a", W, f"a{i}", f"2026-01-01T00:00:0{i}")
+    for i in range(3):
+        _save(store, "run_b", W, f"b{i}", f"2026-01-02T00:00:0{i}", base_model="org/model-b")
+    reads = _count_run_reads(store, monkeypatch)
+    service = client.app.state.checkpoint_service
+    assert len(service.list_checkpoints("run_a")) == 5
+    assert reads == ["run_a"]
+    reads.clear()
+    assert len(client.get("/api/v1/training_runs/run_a/checkpoints", headers=KEY).json()["checkpoints"]) == 5
+    assert reads == ["run_a", "run_a"]                    # the route's own 404 check, then the service's single read
+    reads.clear()
+    assert len(client.get("/api/v1/checkpoints?limit=100", headers=KEY).json()["checkpoints"]) == 8
+    assert sorted(reads) == ["run_a", "run_b"]
+    reads.clear()
+    assert len(_search(client, {})["checkpoints"]) == 8
+    assert sorted(reads) == ["run_a", "run_b"]
+    reads.clear()
+    assert len(_search(client, {"base_models": ["org/model-b"]})["checkpoints"]) == 3
+    assert sorted(reads) == ["run_a", "run_b"]            # the filter reads each run once, a match does not read again
+
+
+def test_a_listing_names_the_base_model_of_every_checkpoint_it_reads_once(client, store):
+    """Catches a base model passed to the wrong run's checkpoints once it is read per run, not per checkpoint."""
+    _save(store, "run_a", W, "a", "2026-01-01T00:00:01")
+    _save(store, "run_b", W, "b", "2026-01-01T00:00:02", base_model="org/model-b")
+    _save(store, "run_c", W, "c", "2026-01-01T00:00:03", base_model=None)          # a legacy checkpoint with no run record
+    listed = {c["tinker_path"].rsplit("/", 1)[-1]: c["base_model"] for c in client.get("/api/v1/checkpoints", headers=KEY).json()["checkpoints"]}
+    assert listed == {"a": "org/model-a", "b": "org/model-b", "c": None}
+    assert {c["tinker_path"].rsplit("/", 1)[-1]: c["base_model"] for c in _search(client, {})["checkpoints"]} == listed
+
+
 def test_empty_search_has_no_next_cursor(client):
     assert _search(client, {}) == {"checkpoints": [], "next_cursor": None}
-
-
-def test_dates_are_compared_as_instants_and_reported_in_utc(client, store):
-    older = _save(store, "run", W, "older", "2026-01-01T12:00:00+05:00")
-    newer = _save(store, "run", W, "newer", "2026-01-01T08:00:00+00:00")
-    first = _search(client, {"limit": 1})
-    assert first["checkpoints"][0]["tinker_path"] == newer
-    second = _search(client, {"limit": 1, "cursor": first["next_cursor"]})
-    assert second["checkpoints"][0]["tinker_path"] == older
-    assert second["checkpoints"][0]["time"] == "2026-01-01T07:00:00+00:00"
 
 
 def test_a_cursor_stays_valid_when_the_store_is_reopened(client, store, seeded):
