@@ -297,8 +297,8 @@ class TrainingBackend(ABC, Generic[H]):
         already reached the inference engine and nothing need be written.
 
         Raises:
-            BackendError: If the checkpoint cannot be written; the store then
-                marks the save failed and nothing under `root` is trusted.
+            BackendError: If the checkpoint cannot be written; the store
+                restores the checkpoint being replaced, or marks a new name failed.
         """
         ...
 
