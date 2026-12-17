@@ -18,6 +18,7 @@ from ..models.requests import OptimizerConfig
 from ..checkpoints import CheckpointStore
 from ..core import routing
 from ..storage import MetadataStorage
+from ..storage.metadata import MetadataReadError
 from ..storage.sample_futures import SampleFutureStore
 from ..utils.model_config import check_model_code, detect_architecture, detect_num_gpus, remote_code_trusted
 
@@ -262,7 +263,10 @@ class ModelService:
             logger.info("Cancelled %d in-flight sample(s) of %s", n, model_id)
         # ephemeral sampler records and the save counter die with the model; persistent checkpoints
         # and the native area stay for a later resume
-        self.store.release_model(model_id)
+        try:
+            self.store.release_model(model_id)
+        except MetadataReadError:
+            logger.exception("Failed to release checkpoints for %s during delete", model_id)
 
         if "training_run_id" in client_info:
             metadata_storage.update_training_run(

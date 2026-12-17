@@ -301,3 +301,31 @@ def test_a_failed_release_does_not_hide_the_create_error(make_service, tmp_path,
     monkeypatch.setattr(FakeBackend, "delete_model", broken)
     with pytest.raises(OSError, match="No space left"):
         asyncio.run(_create(make_service(), _FullDisk(tmp_path / "meta"), {}, {}))
+
+
+def test_delete_model_finishes_when_checkpoint_record_is_damaged(tmp_path):
+    from tinkercloud.training.checkpoints.store import CheckpointStore
+
+    storage = MetadataStorage(tmp_path / "meta")
+    store = CheckpointStore(tmp_path / "ckpts", storage)
+    service = ModelService(
+        backend=FakeBackend(),
+        store=store,
+        sample_futures=SimpleNamespace(cancel_model=lambda _model_id: 0),
+    )
+    clients, runs = {}, {}
+
+    async def scenario():
+        await _create(service, storage, clients, runs)
+        training_run_id = clients["m"]["training_run_id"]
+
+        (storage.checkpoints_dir / "m").mkdir(parents=True, exist_ok=True)
+        (storage.checkpoints_dir / "m" / "bad.json").write_text("{")
+
+        result = await service.delete_model("m", clients, storage)
+        assert result["model_id"] == "m"
+        assert clients == {} and service.backend._models == {}
+        run_record = storage.load_training_run(training_run_id)
+        assert run_record is not None and "last_request_time" in run_record
+
+    asyncio.run(scenario())

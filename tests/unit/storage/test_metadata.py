@@ -159,3 +159,27 @@ def test_checkpoint_sweeps_skip_damaged_model_and_continue(tmp_path):
 
     assert store.sweep_expired() == 1
     assert store.get(expired_ref) is None
+
+
+def test_list_skips_file_deleted_between_glob_and_open(storage, monkeypatch):
+    storage.save_training_run("r_keep", {"model_id": "m1"})
+    vanished_run = storage.save_training_run("r_gone", {"model_id": "m2"})
+    storage.save_checkpoint("m1", "c_keep", {"step": 1})
+    vanished_ckpt = storage.save_checkpoint("m1", "c_gone", {"step": 2})
+
+    real_open = open
+    vanish_targets = {vanished_run.resolve(), vanished_ckpt.resolve()}
+
+    def unlink_on_open(path, *args, **kwargs):
+        from pathlib import Path
+        p = Path(path).resolve()
+        if p in vanish_targets:
+            p.unlink(missing_ok=True)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", unlink_on_open)
+
+    runs = storage.list_training_runs(limit=10)
+    assert [r["model_id"] for r in runs] == ["m1"]
+    ckpts = storage.list_checkpoints("m1")
+    assert [c["step"] for c in ckpts] == [1]

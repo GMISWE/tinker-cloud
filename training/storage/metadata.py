@@ -224,6 +224,8 @@ class MetadataStorage:
                     metadata = json.load(f)
                 if not isinstance(metadata, dict):
                     raise TypeError(f"expected JSON object, got {type(metadata).__name__}")
+            except FileNotFoundError:
+                continue
             except Exception as e:
                 logger.error(f"Failed to load {metadata_path}: {e}")
                 raise MetadataReadError(f"Failed to load {metadata_path}") from e
@@ -337,6 +339,8 @@ class MetadataStorage:
                 if not isinstance(checkpoint, dict):
                     raise TypeError(f"expected JSON object, got {type(checkpoint).__name__}")
                 checkpoints.append(checkpoint)
+            except FileNotFoundError:
+                continue
             except Exception as e:
                 logger.error(f"Failed to load {checkpoint_path}: {e}")
                 raise MetadataReadError(f"Failed to load {checkpoint_path}") from e
