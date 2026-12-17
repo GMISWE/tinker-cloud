@@ -26,7 +26,7 @@ import json
 import re
 import shutil
 from pathlib import Path
-from typing import Callable, Dict, List, NoReturn, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, Iterable, List, NoReturn, Optional, Sequence, Set
 
 import torch
 from safetensors.torch import load_file, save_file
@@ -111,27 +111,32 @@ def to_peft(state: Dict[str, torch.Tensor], lora: LoraSpec) -> Dict[str, torch.T
     return out
 
 
-def from_peft(weights: Dict[str, torch.Tensor], names: Sequence[str], lora: LoraSpec) -> Dict[str, torch.Tensor]:
-    """The inverse of to_peft for the model whose LoRA parameters are `names`:
-    {PEFT key of each name: tensor}. Raises ValueError when the keys are not the
-    export's, or an entry to_peft leaves zero (padding, off-block) is not: such an
-    adapter holds a LoRA these parameters cannot represent."""
+def from_peft(weights: Dict[str, torch.Tensor], shapes: Dict[str, torch.Size], lora: LoraSpec) -> Dict[str, torch.Tensor]:
+    """The inverse of to_peft for the model whose LoRA parameters have `shapes`
+    ({name: full shape}): {PEFT key of each name: tensor of that shape}. Raises
+    ValueError when the keys are not the export's, an entry to_peft leaves zero
+    (padding, off-block) is not, or a tensor's shape is not its parameter's: such
+    an adapter holds a LoRA these parameters cannot represent. Another base
+    model's adapter has this model's keys when its modules are named alike."""
     if not lora.slices:
-        plain = {peft_key(n) for n in names}
+        plain = {peft_key(n) for n in shapes}
         if set(weights) != plain:
-            _key_error(weights, plain)
-        return {k: weights[k] for k in plain}
-    modules = _modules(names)
+            _key_error(weights, plain, "adapter")
+        return _shaped({k: weights[k] for k in plain}, shapes)
+    modules = _modules(list(shapes))
     want = {_factor(m, f, None) for m in modules for f in "AB"}
     if set(weights) != want:
-        _key_error(weights, want)
+        _key_error(weights, want, "adapter")
     r, rank = lora.rank, lora.export_rank
     out: Dict[str, torch.Tensor] = {}
     for module, slices in modules.items():
         a, b = weights[_factor(module, "A", None)], weights[_factor(module, "B", None)]
+        if a.dim() != 2 or b.dim() != 2:
+            raise ValueError(f"{module}: A is {a.dim()}-D and B {b.dim()}-D, not 2-D")
         if a.shape[0] != rank or b.shape[1] != rank:
             raise ValueError(f"{module}: rank {a.shape[0]}/{b.shape[1]}, not the export's {rank}")
         widths = _slice_widths(module, slices, lora, b.shape[0])
+        _require_shape(_factor(module, "B", None), b, torch.Size((sum(widths), rank)))
         rebuilt_a, rebuilt_b = torch.zeros_like(a), torch.zeros_like(b)
         row = 0
         for i, w in enumerate(widths):
@@ -143,13 +148,26 @@ def from_peft(weights: Dict[str, torch.Tensor], names: Sequence[str], lora: Lora
         if not (torch.equal(a, rebuilt_a) and torch.equal(b, rebuilt_b)):
             raise ValueError(f"{module}: nonzero entries outside its {len(widths)} rank-{r} block(s); "
                              "the adapter is not one this model's LoRA exports")
-    return out
+    return _shaped(out, shapes)
 
 
-def _key_error(weights: Dict[str, torch.Tensor], want: Set[str]) -> NoReturn:
-    missing, unknown = sorted(want - set(weights)), sorted(set(weights) - want)
-    raise ValueError(f"adapter keys are not this model's LoRA: {len(missing)} missing (first: {missing[:1]}), "
+def _key_error(have: Iterable[str], want: Set[str], what: str) -> NoReturn:
+    missing, unknown = sorted(want - set(have)), sorted(set(have) - want)
+    raise ValueError(f"{what} keys are not this model's LoRA parameters: {len(missing)} missing (first: {missing[:1]}), "
                      f"{len(unknown)} unknown (first: {unknown[:1]})")
+
+
+def _shaped(tensors: Dict[str, torch.Tensor], shapes: Dict[str, torch.Size]) -> Dict[str, torch.Tensor]:
+    """`tensors` ({PEFT key: tensor}) when each has its parameter's shape; ValueError
+    names the first parameter, in `shapes`' order, whose tensor does not."""
+    for name, shape in shapes.items():
+        _require_shape(peft_key(name), tensors[peft_key(name)], shape)
+    return tensors
+
+
+def _require_shape(key: str, t: torch.Tensor, shape: torch.Size) -> None:
+    if t.shape != shape:
+        raise ValueError(f"{key}: shape {tuple(t.shape)} in the checkpoint, {tuple(shape)} in this model")
 
 
 def _swap_in(dest: Path, write: Callable[[Path], None]) -> None:
@@ -187,20 +205,21 @@ def write_optimizer_state(family: str, state: Dict[str, Dict[str, torch.Tensor]]
     _swap_in(dest, lambda tmp: save_file(flat, str(tmp / OPTIMIZER_FILES[family]), metadata={"format": "pt"}))
 
 
-def optimizer_state_family(src: Path) -> str:
-    """The family whose state file `src` holds. Raises ValueError when it
-    holds none or more than one."""
-    present = [family for family, name in OPTIMIZER_FILES.items() if (src / name).is_file()]
-    if len(present) != 1:
-        raise ValueError(f"{src} holds {len(present)} optimizer state files, not one of "
-                         f"{'|'.join(OPTIMIZER_FILES.values())}")
-    return present[0]
+def optimizer_state_families(src: Path) -> List[str]:
+    """The families whose state file `src` holds: exactly one in a directory
+    write_optimizer_state wrote."""
+    return [family for family, name in OPTIMIZER_FILES.items() if (src / name).is_file()]
 
 
-def read_optimizer_state(src: Path) -> Tuple[str, Dict[str, Dict[str, torch.Tensor]]]:
-    """The inverse of write_optimizer_state: (family, state). Raises ValueError
-    on a key that is not `<PEFT key>.<field>` or a parameter missing a field."""
-    family = optimizer_state_family(src)
+def read_optimizer_state(src: Path, family: str, shapes: Dict[str, torch.Size]) -> Dict[str, Dict[str, torch.Tensor]]:
+    """The inverse of write_optimizer_state for `family`'s file under `src` and
+    the model whose LoRA parameters have `shapes` ({name: full shape}). Raises
+    ValueError on a key that is not `<PEFT key>.<field>`, a parameter missing a
+    field, state that does not name exactly those parameters, or a tensor whose
+    shape is not its parameter's (a scalar field's is ()). It opens that file by
+    name and does not list `src`, so an absent file is an OSError; which
+    families' files `src` holds is optimizer_state_families'. A file with no
+    tensors reads as no state: saved before the first step."""
     path = src / OPTIMIZER_FILES[family]
     keys = STATE_KEYS[family]
     state: Dict[str, Dict[str, torch.Tensor]] = {}
@@ -212,4 +231,12 @@ def read_optimizer_state(src: Path) -> Tuple[str, Dict[str, Dict[str, torch.Tens
     for name, fields in state.items():
         if set(fields) != set(keys):
             raise ValueError(f"{path}: {name} has fields {sorted(fields)}, not {sorted(keys)}")
-    return family, state
+    if state:
+        want = {peft_key(n) for n in shapes}
+        if set(state) != want:
+            _key_error(state, want, "optimizer state")
+        for name, shape in shapes.items():
+            for field in keys:
+                _require_shape(f"{peft_key(name)}.{field}", state[peft_key(name)][field],
+                               shape if field in SHARD_KEYS[family] else torch.Size())
+    return state

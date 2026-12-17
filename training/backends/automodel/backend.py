@@ -64,7 +64,7 @@ from ..common.sampling.vllm_client import VllmLoraClient
 from ..common.scheduler import GroupScheduler, PassKey, pass_key, same_key
 from ..http_pool import HttpClientPool
 from ..objectives import classification_spec
-from .adapter import OPTIMIZER_DIRNAME, OPTIMIZER_FILES
+from .adapter import OPTIMIZER_DIRNAME, OPTIMIZER_FILES, optimizer_state_families
 from .config import AutomodelConfig, vllm_lora_rank
 from .converter import Batch, LossFn, RequestRows, coalesce, convert_request, row_sums, shard, split_rows
 from .errors import NonFiniteGradNorm, StateMismatch
@@ -665,11 +665,17 @@ class AutomodelBackend(TrainingBackend[AutomodelHandle]):
             raise BackendError(f"checkpoint {root} was saved for another LoRA ({mismatch})",
                                backend=BACKEND, operation="load_checkpoint")
         optimizer_dir = root / OPTIMIZER_DIRNAME if optimizer else None
-        if optimizer_dir is not None and not any((optimizer_dir / f).is_file() for f in OPTIMIZER_FILES.values()):
+        # Listed here, once: a rank that listed it could see other files than its peers and refuse while they
+        # copy. Each rank opens the tenant's family's file by name (worker.load_state).
+        families = [] if optimizer_dir is None else optimizer_state_families(optimizer_dir)
+        if optimizer_dir is not None and not families:
             raise BackendError(
                 f"checkpoint {root} carries no optimizer state ({OPTIMIZER_DIRNAME}/<{'|'.join(OPTIMIZER_FILES.values())}>): "
                 "load it with optimizer=false, or resume from a checkpoint the automodel backend wrote",
                 backend=BACKEND, operation="load_checkpoint")
+        if families and families != [handle.lora.optimizer]:
+            raise BackendError(f"checkpoint {root} holds {' and '.join(families)} optimizer state, but this model's "
+                               f"optimizer is {handle.lora.optimizer}", backend=BACKEND, operation="load_checkpoint")
         group = self._live_group(handle, "load_checkpoint")
 
         async def load() -> None:
