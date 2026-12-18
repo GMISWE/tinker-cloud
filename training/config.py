@@ -395,7 +395,8 @@ class GatewayConfig(EnvConfig):
     control_socket: str = Field(default="/run/tinkercloud/control.sock",
                                 description="unix socket engines register and report on")
     # Engine connections per gateway worker: below the in-flight count, requests queue in the gateway.
-    pool_size: int = Field(default=4096, ge=1, description="max connections to one engine, per worker")
+    pool_size: Optional[int] = Field(default=None, ge=1, description="max connections to one engine, per worker; unset: "
+                                     "as many as the engine socket's queue holds (somaxconn) less one, shared by the workers")
     connect_timeout_s: float = Field(default=1.0, description="Connect timeout to an engine socket")
     # Shorter than the engines' 300 s keep-alive, so the gateway retires an idle connection first.
     keepalive_s: float = Field(default=250.0, description="Idle time after which a pooled engine connection is dropped")

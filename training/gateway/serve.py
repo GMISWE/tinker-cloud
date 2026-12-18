@@ -23,6 +23,7 @@ from typing import Callable, Dict, Optional, Sequence, Tuple
 
 from ..config import TrainingConfig, set_config
 from .app import Faces, GatewayRefused, build_faces, open_shared
+from .forward import engine_pool
 from .registry import RegistryUnavailable
 from .signal_free_server import SignalFreeServer, on_stop_signals, signal_free_server
 
@@ -141,8 +142,13 @@ def run_worker(config: TrainingConfig, sdk: socket.socket, control: socket.socke
 
 
 def preflight(config: TrainingConfig) -> None:
-    """What every worker opens at start, opened once in the parent: a fault here exits before any worker is
-    spawned, with a message naming the directory."""
+    """What every worker checks and opens at start, done once in the parent: a fault here exits before any worker
+    is spawned, with a message naming the engine pool that does not fit or the directory."""
+    try:
+        engine_pool(config.gateway)
+    except ValueError as exc:
+        print(f"gateway: {exc}", file=sys.stderr)
+        sys.exit(1)
     try:
         registry, store = open_shared(config)
     except GatewayRefused as exc:
