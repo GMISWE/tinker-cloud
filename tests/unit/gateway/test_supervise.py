@@ -4,6 +4,7 @@ parent before it spawns; a killed parent takes its workers with it; the workers 
 configuration, CLI overrides included."""
 import os
 import pickle
+import re
 import signal
 import socket
 import stat
@@ -18,6 +19,7 @@ import pytest
 
 from training import config as config_module
 from training.gateway import __main__ as gateway_main
+from training.gateway.sessions import _stat
 
 from .test_workers import KEY, REPO, _env, _free_port, _fresh, _wait
 
@@ -52,9 +54,7 @@ def test_a_worker_dies_when_its_parent_dies(tmp_path):
         assert proc.wait(timeout=10) == 0
         deadline = time.time() + 5
         while time.time() < deadline:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
+            if not _running(pid):
                 return
             time.sleep(0.05)
         raise AssertionError(f"worker {pid} still alive after its parent died")
@@ -68,25 +68,24 @@ def test_a_worker_dies_when_its_parent_dies(tmp_path):
                 pass
 
 
-def _workers(pid: int) -> list:
-    """The parent's spawned children (multiprocessing's spawn_main in their command line)."""
-    children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
-    return sorted(int(c) for c in children
-                  if b"spawn_main" in Path(f"/proc/{c}/cmdline").read_bytes())
-
-
 def _running(pid: int) -> bool:
-    """Whether `pid` runs: a zombie (dead, unreaped because its parent is gone and the container's init does not
-    reap) has stopped."""
-    stat = Path(f"/proc/{pid}/stat")
-    if not stat.exists():
-        return False
-    return stat.read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    """A zombie still holds its pid until its parent or the container's init reaps it."""
+    state = _stat(pid)
+    return state is not None and state[0] != "Z"
 
 
-def _serving(log: Path, pids: list) -> bool:
-    text = log.read_text()
-    return all(f"gateway: worker {pid} serving" in text for pid in pids)
+def _wait_for_workers(proc, log: Path, replaced: int | None = None) -> list[int]:
+    """run_worker announces its pid once both listeners accept. A replaced worker's line stays in the log."""
+    workers = []
+
+    def ready():
+        nonlocal workers
+        announced = {int(pid) for pid in re.findall(r"^gateway: worker (\d+) serving$", log.read_text(), re.MULTILINE)}
+        workers = sorted(pid for pid in announced if _running(pid))
+        return len(workers) == 2 and replaced not in workers
+
+    _wait(proc, ready, log, timeout=60 if replaced is None else 20)
+    return workers
 
 
 def _start(tmp: Path, env: dict):
@@ -108,15 +107,12 @@ def test_a_killed_worker_is_replaced_and_sigterm_stops_them_all(tmp_path):
     """Catches a dead worker left unreplaced and a stop that leaves a worker behind."""
     proc, port, sock, log = _start(tmp_path, _env(tmp_path))
     try:
-        _wait(proc, lambda: len(_workers(proc.pid)) == 2 and _serving(log, _workers(proc.pid)), log)
-        first = _workers(proc.pid)
+        first = _wait_for_workers(proc, log)
         os.kill(first[0], signal.SIGKILL)
-        _wait(proc, lambda: len(_workers(proc.pid)) == 2 and first[0] not in _workers(proc.pid)
-              and _serving(log, _workers(proc.pid)), log, timeout=20)
+        workers = _wait_for_workers(proc, log, replaced=first[0])
         _wait(proc, lambda: all(_fresh(port, "GET", "/health").status_code == 200 for _ in range(10))
               and all(_engines_list(sock) == 200 for _ in range(10)), log)
         assert stat.S_IMODE(os.stat(sock).st_mode) == 0o600
-        workers = _workers(proc.pid)
         proc.send_signal(signal.SIGTERM)
         assert proc.wait(timeout=10) == 0, log.read_text()[-3000:]
         assert [w for w in workers if _running(w)] == []
@@ -164,8 +160,7 @@ def test_a_killed_supervisor_takes_its_workers_with_it(tmp_path):
     """Catches workers left serving unsupervised after the parent is SIGKILLed (no parent-death signal)."""
     proc, port, sock, log = _start(tmp_path, _env(tmp_path))
     try:
-        _wait(proc, lambda: len(_workers(proc.pid)) == 2 and _serving(log, _workers(proc.pid)), log)
-        workers = _workers(proc.pid)
+        workers = _wait_for_workers(proc, log)
         proc.kill()
         proc.wait(timeout=10)
         deadline = time.monotonic() + 10
@@ -221,7 +216,7 @@ def test_ctrl_c_to_the_process_group_drains_an_open_request(tmp_path):
     proc, port, sock, log = _start(tmp_path, _env(tmp_path))
     cleanup = {"json": {"request_ids": ["req_fake_0123456789abcdef"]}}
     try:
-        _wait(proc, lambda: len(_workers(proc.pid)) == 2 and _serving(log, _workers(proc.pid)), log)
+        _wait_for_workers(proc, log)
         with httpx.Client(transport=httpx.HTTPTransport(uds=str(sock)), base_url="http://gateway", timeout=5,
                           headers={"X-API-Key": KEY}) as control:
             r = control.post("/engines/register", json={"name": "fake", "backend": "fake", "gpus": None,
