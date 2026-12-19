@@ -270,6 +270,8 @@ def _training_run(metadata: Dict, checkpoints: CheckpointService) -> TrainingRun
     """A stored run as the SDK's TrainingRun; its last checkpoints come from the store, so a
     deleted or expired checkpoint is never reported as the one to resume from."""
     run = {**metadata, **checkpoints.latest_checkpoints(metadata["training_run_id"])}
+    if run["lora_rank"] == 0:   # stored full-parameter rank, null on the SDK's TrainingRun
+        run["lora_rank"] = None
     if run.get("user_metadata") is not None:   # absent on older runs
         run["user_metadata"] = str_metadata(run["user_metadata"])
     return TrainingRunResponse(**run)

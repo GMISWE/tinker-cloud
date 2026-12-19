@@ -41,6 +41,15 @@ def test_list_training_runs_pages_newest_first(service_client, rest):
     assert ids == [r.training_run_id for r in _all_runs(rest, page_size=1000)[0]]
 
 
+def test_full_parameter_run_has_no_lora_rank(service_client, rest):
+    """Both run routes exposed the stored rank 0 where the SDK's TrainingRun specifies null."""
+    tc = _created(service_client, rank=0)
+    run = rest.get_training_run(tc.model_id).result()
+    [listed] = rest.list_training_runs(limit=1).result().training_runs
+    assert listed.training_run_id == tc.model_id
+    assert (run.is_lora, run.lora_rank, listed.is_lora, listed.lora_rank) == (False, None, False, None)
+
+
 def test_an_unloaded_run_is_still_listed_with_its_checkpoint(service_client, server, rest):
     tc = _created(service_client, rank=2)
     p = tc.save_state("keep").result().path
