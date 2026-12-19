@@ -12,7 +12,7 @@ import math
 import httpx
 import pytest
 
-from tinkercloud.training.backends.base import BackendError
+from tinkercloud.training.backends.base import BackendError, SampleRequestError
 from tinkercloud.training.backends.http_pool import HttpClientPool
 from tinkercloud.training.backends.nemo_rl.backend import NemoRLHandle, _worker_server_roots
 from tinkercloud.training.backends.common.sampling.generation import sample_over_http
@@ -120,13 +120,29 @@ def test_stop_reason_follows_finish_reason(leaders):
     assert res["sequences"][0]["stop_reason"] == "stop"
 
 
-def test_scoring_request_skips_detokenize_and_stop_strings_and_returns_prompt_logprobs(leaders):
+def test_scoring_request_skips_detokenize_and_returns_prompt_logprobs(leaders):
     seen = []
     res = run(HttpClientPool(transport=vllm_transport(seen)), handle(), prompt_logprobs=True,
-              sampling_params={"temperature": 1.0, "top_p": 1.0, "max_tokens": 1, "stop": ["x"]})
+              sampling_params={"temperature": 1.0, "top_p": 1.0, "max_tokens": 1, "stop": None})
     sp = seen[0][2]["sampling_params"]
     assert sp["detokenize"] is False and sp["prompt_logprobs"] == 1 and "stop" not in sp
     assert res["prompt_logprobs"] == [None, -1.0, -2.0]
+
+
+def test_scoring_request_refuses_stop_strings_instead_of_dropping_them(leaders):
+    """Catches stop strings silently dropped when prompt_logprobs or topk_prompt_logprobs > 0
+    (GH #410): vLLM needs detokenize=True for stop strings, which hits BUG-013 with prompt_logprobs."""
+    for kw in ({"prompt_logprobs": True}, {"topk_prompt_logprobs": 2}):
+        with pytest.raises(SampleRequestError, match="stop strings are not supported"):
+            run(HttpClientPool(transport=vllm_transport([])), handle(),
+                sampling_params={"temperature": 1.0, "top_p": 1.0, "max_tokens": 8, "stop": ["x"]},
+                **kw)
+    # stop=[] (ignore_eos) and stop_token_ids still work with prompt_logprobs=True
+    seen = []
+    run(HttpClientPool(transport=vllm_transport(seen)), handle(), prompt_logprobs=True,
+        sampling_params={"temperature": 1.0, "top_p": 1.0, "max_tokens": 8, "stop": [], "stop_token_ids": [2]})
+    sp = seen[0][2]["sampling_params"]
+    assert (sp["detokenize"], sp["ignore_eos"], sp["stop_token_ids"], sp["prompt_logprobs"]) == (False, True, [2], 1)
 
 
 def test_round_robin_over_dp_leaders(leaders):
@@ -274,12 +290,12 @@ def _topk_body(k_sample, k_prompt, prompt_len, n=1):
 
 def test_topk_request_carries_the_counts_and_the_vllm_logprob_budget():
     client = VllmGenerateClient("http://n1:8001", None, "nemo_rl")
-    body = client.build_request([5, 6, 7], {"temperature": 1.0, "top_p": 1.0, "max_tokens": 2, "stop": ["x"]},
+    body = client.build_request([5, 6, 7], {"temperature": 1.0, "top_p": 1.0, "max_tokens": 2},
                                 2, False, "m@3", topk_sample_logprobs=2, topk_prompt_logprobs=3)
     assert body["topk_sample_logprobs"] == 2 and body["topk_prompt_logprobs"] == 3
     sp = body["sampling_params"]
     assert sp["logprobs"] == 2 and sp["prompt_logprobs"] == 3
-    assert "stop" not in sp and sp["detokenize"] is False       # prompt scoring: no stop strings
+    assert "stop" not in sp and sp["detokenize"] is False       # prompt scoring: no detokenize
     flat = client.build_request([5, 6, 7], {"temperature": 1.0, "top_p": 1.0, "max_tokens": 2}, 1, True, "m@3")
     assert flat["sampling_params"]["logprobs"] == 0 and flat["sampling_params"]["prompt_logprobs"] == 1
     assert flat["topk_sample_logprobs"] == 0 and flat["topk_prompt_logprobs"] == 0
