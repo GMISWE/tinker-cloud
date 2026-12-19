@@ -9,7 +9,7 @@ function of the inputs:
 - loss:sum    = minus the sum of those logprobs over the call's datums, whatever the
                 loss function and the datums' weights or advantages
 - top-k at a position with token t: rank 0 is t itself at its logprob, rank j
-  is token (t * 7 + j) % 1000 at logprob - j / 2 (see topk_for)
+  for j > 0 is token (t + j) % 1000 at logprob - j / 2 (see topk_for)
 - grad_norm   = number of optimizer steps taken on the model (1-based)
 - sample      = tokens derived from (prompt, seed, sample index); the same
                 seed always yields the same tokens
@@ -101,7 +101,7 @@ FAKE_MAX_TOPK = 20   # the engine cap the service checks (handle.max_topk_logpro
 
 def topk_for(tokens: List[int], k: int) -> List[List[Tuple[int, float]]]:
     """k (token_id, logprob) rows best first; the position's own token leads."""
-    return [[(t if j == 0 else (t * 7 + j) % 1000, lp - j / 2.0) for j in range(k)]
+    return [[(t if j == 0 else (t + j) % 1000, lp - j / 2.0) for j in range(k)]
             for t, lp in zip(tokens, logprobs_for(tokens))]
 
 

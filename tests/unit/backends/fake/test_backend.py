@@ -7,7 +7,7 @@ import pytest
 
 from tinkercloud.training.backends.base import BackendError
 from tinkercloud.training.backends.common.scheduler import pass_key
-from tinkercloud.training.backends.fake.backend import FakeBackend, logprobs_for, topk_for
+from tinkercloud.training.backends.fake.backend import FAKE_MAX_TOPK, FakeBackend, logprobs_for, topk_for
 from tinkercloud.training.models.requests import AdamParams
 from tinkercloud.training.models.responses import validate_result
 from tests.datums import ce_datum
@@ -41,6 +41,13 @@ def test_fake_topk_is_deterministic_and_validates():
     out = validate_result("asample", a)
     assert out["sequences"][0]["topk_sample_logprobs"] == a["sequences"][0]["topk_sample_logprobs"]
     assert out["topk_prompt_logprobs"] == a["topk_prompt_logprobs"]
+
+
+def test_fake_topk_has_distinct_token_ids():
+    """Token 333 appeared at ranks 0 and 2 with different logprobs. Check every id across the wrap."""
+    for token, row in enumerate(topk_for(list(range(1001)), FAKE_MAX_TOPK)):
+        assert row[0][0] == token
+        assert len({token_id for token_id, _ in row}) == FAKE_MAX_TOPK
 
 
 def test_a_models_training_operations_run_one_at_a_time_in_arrival_order(tmp_path, monkeypatch):
