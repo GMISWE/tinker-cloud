@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 import orjson
 
-from ...base import BackendError
+from ...base import BackendError, SampleRequestError
 from .eos import ignores_eos
 
 # The worker floors a non-finite logprob to this (JSON has no infinity, SkyRL's
@@ -55,6 +55,7 @@ class VllmGenerateClient:
         topk_sample_logprobs: int = 0,
         topk_prompt_logprobs: int = 0,
         model: Optional[str] = None,
+        backend: str = "vllm",
     ) -> Dict[str, Any]:
         """The validated API SamplingParams (temperature / top_p / max_tokens
         always present) as one vLLM SamplingParams. vLLM detokenizes only when
@@ -63,9 +64,10 @@ class VllmGenerateClient:
         string per logprob entry per step that the route then discards
         (specs/019, 1.6 s per 2048x256 tokens). Prompt-scoring requests never
         detokenize (vLLM decodes the -1 sentinel in prompt-logprob tensors,
-        BUG-013) and so carry no stop strings; nothing of theirs is generated.
-        stop=[] sends ignore_eos (common/sampling/eos.py); stop_token_ids still
-        stop, since vLLM checks them whatever ignore_eos is.
+        BUG-013), so non-empty stop strings with prompt_logprobs or
+        topk_prompt_logprobs > 0 raise SampleRequestError instead of being
+        silently dropped. stop=[] sends ignore_eos (common/sampling/eos.py);
+        stop_token_ids still stop, since vLLM checks them whatever ignore_eos is.
         vLLM's `logprobs` / `prompt_logprobs` say how many it computes per
         position (0 = the sampled token only; prompt scoring needs >= 1); the
         route emits top-k entries only for the topk_* counts beside them.
@@ -82,9 +84,14 @@ class VllmGenerateClient:
             "logprobs": topk_sample_logprobs,   # 0: the sampled token's logprob only, as {"content": [{"logprob": x}]}
         }
         stop = sampling_params.get("stop")
-        stop_strings: List[str] = []
-        if stop and not score_prompt:
-            stop_strings = list(stop)
+        if stop and score_prompt:
+            raise SampleRequestError(
+                f"stop strings are not supported with prompt_logprobs or topk_prompt_logprobs on the {backend} "
+                "backend: vLLM requires detokenize=True for stop strings, which triggers BUG-013 (-1 sentinel decode) "
+                "with prompt_logprobs. Use stop_token_ids instead, or omit prompt_logprobs",
+                backend=backend,
+            )
+        stop_strings: List[str] = list(stop) if stop else []
         sp["detokenize"] = bool(stop_strings)
         if stop_strings:
             sp["stop"] = stop_strings
@@ -188,7 +195,7 @@ class VllmGenerateClient:
         body = self.build_request(
             token_ids, sampling_params, num_samples, prompt_logprobs, cache_salt,
             topk_sample_logprobs=topk_sample_logprobs, topk_prompt_logprobs=topk_prompt_logprobs,
-            model=model,
+            model=model, backend=self.backend,
         )
         try:
             response = await self._http.post(self.generate_url, json=body)
