@@ -424,7 +424,7 @@ class TrainingRunResponse(BaseModel):
     model_owner: str = Field(default="kgateway-user", description="Model owner")
     is_lora: bool = Field(..., description="Whether LoRA is enabled")
     corrupted: bool = Field(default=False, description="Whether run is corrupted")
-    lora_rank: int = Field(..., description="LoRA rank (0 if not LoRA)")
+    lora_rank: Optional[int] = Field(..., description="LoRA rank if enabled, null otherwise")
     last_request_time: str = Field(..., description="Last access time")
     last_checkpoint: Optional[Checkpoint] = Field(default=None, description="Latest loadable training checkpoint")
     last_sampler_checkpoint: Optional[Checkpoint] = Field(default=None, description="Latest loadable sampler checkpoint")
