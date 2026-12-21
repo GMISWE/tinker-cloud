@@ -110,7 +110,18 @@ def _deep_merge(base: dict, overlay: dict) -> dict:
 
 def load_config(path: str) -> dict:
     """The yaml at `path` over nemo_rl's `defaults:` include chain (one relative
-    path or a list): the bases merged in order, the file's own keys last."""
+    path or a list): the bases merged in order, the file's own keys last.
+    A cycle raises LiftError with the chain of repeated includes."""
+    return _load_config(path, ())
+
+
+def _load_config(path: str, ancestors: tuple[str, ...]) -> dict:
+    # The containing directory determines where a relative include is read.
+    # A symlink to a config in another directory can give it different bases.
+    identity = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+    if identity in ancestors:
+        cycle = (*ancestors[ancestors.index(identity):], identity)
+        raise LiftError(f"defaults include cycle: {' -> '.join(cycle)}")
     with open(path) as file:
         config = yaml.safe_load(file)
     if not isinstance(config, dict):
@@ -121,8 +132,9 @@ def load_config(path: str) -> dict:
     if isinstance(bases, str):
         bases = [bases]
     merged: dict = {}
+    chain = (*ancestors, identity)
     for base in bases:
-        merged = _deep_merge(merged, load_config(os.path.join(os.path.dirname(path), base)))
+        merged = _deep_merge(merged, _load_config(os.path.join(os.path.dirname(path), base), chain))
     return _deep_merge(merged, config)
 
 

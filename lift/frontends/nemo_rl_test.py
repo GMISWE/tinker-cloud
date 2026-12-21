@@ -3,12 +3,36 @@ copy of RL/examples/configs/sft.yaml)."""
 
 import os
 
+import pytest
+
 from lift import ir
-from lift.frontends.nemo_rl import elaborate_sft, resolve
+from lift.frontends.nemo_rl import LiftError, elaborate_sft, load_config, resolve
 from lift.passes import DEFAULT_PIPELINE, default_registry
 from lift.pass_manager import EquivalenceLevel, PassManager
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "..", "testdata", "nemo_rl_sft.yaml")
+
+
+def test_defaults_cycle_reports_the_include_chain(tmp_path):
+    (tmp_path / "nested").mkdir()
+    first = tmp_path / "first.yaml"
+    second = tmp_path / "second.yaml"
+    first.write_text("defaults: second.yaml\n")
+    second.write_text("defaults: nested/../first.yaml\n")
+
+    with pytest.raises(LiftError, match=r"defaults include cycle: .*first\.yaml -> .*second\.yaml -> .*first\.yaml"):
+        load_config(str(first))
+
+
+def test_defaults_can_reuse_a_base_in_separate_branches(tmp_path):
+    (tmp_path / "base.yaml").write_text("policy: {seed: 1, lr: 2}\n")
+    (tmp_path / "left.yaml").write_text("defaults: base.yaml\npolicy: {seed: 3, left: true}\n")
+    (tmp_path / "right.yaml").write_text("defaults: base.yaml\npolicy: {lr: 4}\n")
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text("defaults: [left.yaml, right.yaml]\npolicy: {lr: 5}\n")
+
+    # A visited set would falsely reject the right branch; its base is still merged in order.
+    assert load_config(str(recipe)) == {"policy": {"seed": 1, "lr": 5, "left": True}}
 
 
 def test_resolver_mul_and_refs():
