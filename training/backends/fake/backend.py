@@ -38,14 +38,14 @@ import os
 import random
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from ..base import BackendError, BackendHandle, ModelFailed, TrainingBackend
 from ..common.scheduler import GroupScheduler, PassKey, one_at_a_time, pass_key
 from ...checkpoints.interchange import ADAPTER_CONFIG_FILE, ADAPTER_WEIGHTS_FILE, hf_adapter_dir
 from ...utils.model_config import model_context_length, read_raw_hf_config
 from ..objectives import classification_spec
-from ...models.requests import Datum, ModelInput, OPTIMIZER_FAMILIES, OptimParams
+from ...models.requests import Datum, OPTIMIZER_FAMILIES, OptimParams
 from ...core.loss_registry import CLIP_KEYS, LOSS_FNS, clip_metrics, clip_thresholds
 
 logger = logging.getLogger(__name__)
@@ -74,14 +74,6 @@ class _PassInput:
     loss_fn_config: Optional[Dict[str, float]]
 
 
-def _tokens_of(model_input: ModelInput) -> List[int]:
-    if model_input.tokens:
-        return list(model_input.tokens)
-    if model_input.input_ids:
-        return list(model_input.input_ids)
-    return [t for chunk in model_input.chunks or [] for t in (chunk.tokens or [])]
-
-
 def _datum_parts(datum: Datum):
     return datum.model_input, datum.loss_fn_inputs
 
@@ -92,7 +84,7 @@ def decode(tokens: List[int]) -> str:
     return " ".join(str(t) for t in tokens)
 
 
-def logprobs_for(tokens: List[int]) -> List[float]:
+def logprobs_for(tokens: Iterable[int]) -> List[float]:
     return [-(t % 7) / 7.0 for t in tokens]
 
 
@@ -223,7 +215,7 @@ class FakeBackend(TrainingBackend[FakeHandle]):
         outputs, losses = [], []
         for datum in data:
             model_input, _ = _datum_parts(datum)
-            lp = logprobs_for(_tokens_of(model_input))
+            lp = logprobs_for(model_input.iter_text_tokens())
             losses.append(-sum(lp))
             outputs.append({"logprobs": {"data": lp, "shape": [len(lp)], "dtype": "float32"}})
         return outputs, sum(losses, 0.0)
@@ -295,7 +287,7 @@ class FakeBackend(TrainingBackend[FakeHandle]):
 
     async def get_logprobs(self, handle: FakeHandle, data: List[Datum]) -> List[Any]:
         self._handle(handle, "get_logprobs")
-        return [logprobs_for(_tokens_of(_datum_parts(d)[0])) for d in data]
+        return [logprobs_for(d.model_input.iter_text_tokens()) for d in data]
 
     # --- generation ------------------------------------------------------
     async def update_inference_weights(self, handle: FakeHandle) -> None:
