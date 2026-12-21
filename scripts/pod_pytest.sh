@@ -29,13 +29,17 @@
 # local tree is not touched. lift/ keeps its tests beside its code: its *_test.py files are as they are now,
 # and what they read (lift/testdata/) is as at the commit.
 #
-# Every run appends `date pod args | verdict` to ~/.cache/tinkercloud/pod_pytest.log,
-# also one that stops before pytest (tunnel down, push failed, Ray head up).
+# TREE=<dir> pushes the tree of another git checkout (a pull request's worktree), its tests and the scripts
+# they name included, while this copy of the script and its scripts/lib/ drive the run.
+#
+# The push line and the log name the commit of the pushed tree (tree_commit, scripts/lib/run_tree.sh). Every run
+# appends `date pod commit args | verdict` to ~/.cache/tinkercloud/pod_pytest.log, also one that stops before
+# pytest (tunnel down, push failed, Ray head up), with `-` for a commit not read yet.
 set -euo pipefail
 # shellcheck source=scripts/lib/cluster.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/cluster.sh"   # KUBECONFIG, NS, kx, require_tunnel, refuse_if_gpus_busy, EX_TIMEOUT, ray_head, SERVER_STOP
 # shellcheck source=scripts/lib/run_tree.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/run_tree.sh"   # run_tree
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/run_tree.sh"   # run_tree, tree_commit
 POD="${1:-tinkercloud-nemorl}"; shift || true
 if [ $# -eq 0 ]; then
   set -- tests/unit tests/conformance -q -p no:cacheprovider
@@ -49,9 +53,8 @@ esac
 [ "$GPU_RUN" = 1 ] && refuse_if_gpus_busy
 # kubectl calls time out at KX_TIMEOUT seconds; a GPU suite needs the long default
 KX_TIMEOUT="${KX_TIMEOUT:-$([ "$GPU_RUN" = 1 ] && echo 1800 || echo 600)}"
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LOG="$HOME/.cache/tinkercloud/pod_pytest.log"; mkdir -p "$(dirname "$LOG")"
-LOGGED=0; ARGS="${BEFORE:+BEFORE=$BEFORE }$*"   # the trap may run inside a function, where $* is that function's
+LOGGED=0; COMMIT=-; ARGS="${TREE:+TREE=$TREE }${BEFORE:+BEFORE=$BEFORE }$*"   # the trap may run inside a function, where $* is that function's
 TMP="$(mktemp -d)"
 REMOTE="/tmp/pytest-${USER:-u}-${TMP##*.}"   # mktemp's random suffix names this run
 PUSHED=0
@@ -71,9 +74,11 @@ on_exit() {
   fi
   # a pod we never reached has nothing to remove; a failed removal leaves one tree in /tmp
   [ "$PUSHED" = 0 ] || kx exec "$POD" -- rm -rf "$REMOTE" "$REMOTE.tgz" || echo "  could not remove $POD:$REMOTE" >&2
-  [ "$LOGGED" = 1 ] || printf '%s %s %s | no run (exit %s before pytest)\n' "$(date -u +%FT%TZ)" "$POD" "$ARGS" "$rc" >> "$LOG"
+  [ "$LOGGED" = 1 ] || printf '%s %s %s %s | no run (exit %s before pytest)\n' "$(date -u +%FT%TZ)" "$POD" "$COMMIT" "$ARGS" "$rc" >> "$LOG"
 }
 trap on_exit EXIT
+# after the trap: a TREE that is no directory is a run that stopped, and logs so
+ROOT="$(cd "${TREE:-$(dirname "$0")/..}" && pwd)"
 require_tunnel
 
 # GPU suites start their own head, so none may run; a state that cannot be read stops the run.
@@ -95,6 +100,7 @@ mapfile -t TEST_SCRIPTS < <(grep -rhoE --include='*.py' 'scripts/[A-Za-z0-9_./-]
   | while read -r f; do [ -f "$ROOT/$f" ] && echo "$f"; done)
 TREE_PATHS=$(run_tree "$ROOT" "$TMP/tree" "${BEFORE:-}" training tests gates lift docs pyproject.toml "${TEST_SCRIPTS[@]}")
 mapfile -t TREE_PATHS <<< "$TREE_PATHS"
+COMMIT=$(tree_commit "$ROOT" "${BEFORE:-}" "${TREE_PATHS[@]}")
 tar -C "$TMP/tree" -czf "$TMP/code.tgz" "${TREE_PATHS[@]}"
 SHA="$(sha256sum "$TMP/code.tgz" | cut -d' ' -f1)"
 PUSHED=1
@@ -105,7 +111,7 @@ for try in 1 2 3; do
   echo "  sha mismatch on push (try $try)" >&2; [ "$try" = 3 ] && exit 1
 done
 kx exec "$POD" -- bash -c "rm -rf '$REMOTE/app' && mkdir -p '$REMOTE/app' && tar -C '$REMOTE/app' -xzf '$REMOTE.tgz' && ln -sfn '$REMOTE/app' '$REMOTE/tinkercloud'"
-echo "==> $POD:$REMOTE/app (sha $SHA)"
+echo "==> $POD:$REMOTE/app (commit $COMMIT, sha $SHA)"
 # the tests pick their own backend and Ray head; keep the pod's real backend env out
 # not retried: a non-zero exit here is pytest's verdict, not a dropped connection
 # SDK_PYTHONPATH: a candidate tinker SDK (src dir, plus its deps) to shadow the pod's installed one
@@ -139,5 +145,5 @@ if [ -n "$SKIPS" ]; then
 elif grep -qE '[0-9]+ skipped' <<< "$VERDICT"; then
   echo "==> tests were skipped on $POD; add -rs to name the reasons" >&2
 fi
-printf '%s %s %s | %s\n' "$(date -u +%FT%TZ)" "$POD" "$ARGS" "${VERDICT:-no pytest summary (rc $RC)}" >> "$LOG"; LOGGED=1
+printf '%s %s %s %s | %s\n' "$(date -u +%FT%TZ)" "$POD" "$COMMIT" "$ARGS" "${VERDICT:-no pytest summary (rc $RC)}" >> "$LOG"; LOGGED=1
 exit $RC

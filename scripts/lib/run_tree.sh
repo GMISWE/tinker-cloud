@@ -40,3 +40,27 @@ run_tree() {
   fi
   printf '%s\n' "${now[@]}" "${code[@]}"
 }
+
+# tree_commit <root> <before> <path>...: print the commit of the tree run_tree builds from the same arguments:
+# HEAD's short hash, with "+dirty" when a path the working tree gives differs from HEAD. <before> a commit:
+# "code <before>, tests <HEAD>", where only the tests (tests/, and the *_test.py files of the other paths) can
+# make HEAD dirty, because the code comes from <before>. Returns 1 for a <root> with no commit.
+tree_commit() {
+  local root=$1 before=$2 head p
+  shift 2
+  local now=()
+  head=$(git -C "$root" rev-parse -q --short --verify HEAD) \
+    || { echo "ERROR: $root is not a git checkout with a commit; a run names the commit it pushes" >&2; return 1; }
+  if [ -z "$before" ]; then
+    now=("$@")
+  else
+    for p in "$@"; do
+      case "$p" in
+        tests|tests/*) now+=("$p") ;;
+        *) now+=(":(glob)$p/**/*_test.py") ;;
+      esac
+    done
+  fi
+  [ -z "$(git -C "$root" status --porcelain -- "${now[@]}")" ] || head+=+dirty
+  if [ -z "$before" ]; then echo "$head"; else echo "code $(git -C "$root" rev-parse --short "$before^{commit}"), tests $head"; fi
+}
