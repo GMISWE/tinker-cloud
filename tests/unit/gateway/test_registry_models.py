@@ -10,7 +10,7 @@ from training.gateway import app as gateway_app
 from training.gateway.decide import Route
 from training.gateway.forward import EngineUnreachable
 
-from .support import MODEL, Harness, run, serve_uds
+from .support import API_KEY, MODEL, Harness, run, serve_uds
 
 ID = re.compile(r"^model_fake_[0-9a-f]{16}$")
 
@@ -186,6 +186,62 @@ def test_a_refused_connect_does_not_release_an_earlier_unanswered_create(tmp_pat
                 retry = await h.post_json(path, body)
                 assert retry.status_code == 503 and "'fake'" in retry.json()["error"], retry.text
                 assert [r["path"] for r in h.engine.requests].count(path) == 1
+        finally:
+            await h.close()
+    run(main())
+
+
+@pytest.mark.parametrize("live_model", [False, True], ids=["not-submitted", "future-expired"])
+def test_a_create_400_releases_an_unanswered_sequence_only_if_not_submitted(tmp_path, monkeypatch, live_model):
+    from training.api import create_app
+    from training.config import TrainingConfig
+    from training.utils import helpers
+
+    async def main():
+        h = Harness(str(tmp_path))
+        monkeypatch.setattr(helpers, "_ENGINE_NAME", None)
+        engine = create_app(TrainingConfig.from_env(
+            {"backend": {"backend_type": "fake"}, "external_weights": {"url_signing_key": "k"}},
+            environ={"TINKER_API_KEY": API_KEY, "METADATA_DIR": str(tmp_path / "meta"),
+                     "TINKERCLOUD_CHECKPOINT_BASE": str(tmp_path / "checkpoints")},
+        ))
+        forward = gateway_app.forward
+        lost = None
+
+        async def lose_answer(*args, **kwargs):
+            nonlocal lost
+            lost = await forward(*args, **kwargs)
+            raise EngineUnreachable("create response lost")
+
+        try:
+            async with engine.router.lifespan_context(engine), serve_uds(engine, h.engine_socket):
+                assert (await h.register()).status_code == 200
+                sid = await h.create_session()
+                path = "/api/v1/create_model"
+                valid = _create(sid)
+                body = valid if live_model else {**valid, "optimizer_config": {"type": "unsupported"}}
+                with monkeypatch.context() as patch:
+                    patch.setattr(gateway_app, "forward", lose_answer)
+                    first = await h.post_json(path, body)
+                assert first.status_code == 503, first.text
+                assert lost is not None and lost.status == (200 if live_model else 400)
+                [model_id] = h.store.model_ids()
+
+                if live_model:
+                    request_id = orjson.loads(lost.body)["request_id"]
+                    done = await h.post_json("/api/v1/retrieve_future", {"request_id": request_id})
+                    assert done.status_code == 200 and done.json()["model_id"] == model_id, done.text
+                    assert engine.state.futures_storage.cleanup_old_futures(max_age_hours=-1) == 1
+
+                retry = await h.post_json(path, body)
+                assert retry.status_code == 400, retry.text
+                assert helpers.CREATE_NOT_SUBMITTED_HEADER not in retry.headers
+                session = await h.get(f"/api/v1/sessions/{sid}")
+                assert session.json()["training_run_ids"] == ([model_id] if live_model else [])
+                if not live_model:
+                    assert retry.json() == orjson.loads(lost.body)
+                    corrected = await h.post_json(path, valid)
+                    assert corrected.status_code == 200, corrected.text
         finally:
             await h.close()
     run(main())

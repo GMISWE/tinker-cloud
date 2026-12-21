@@ -245,6 +245,7 @@ def create_app(config: TrainingConfig) -> FastAPI:
         """Handle HTTP exceptions with structured responses"""
         return JSONResponse(
             status_code=exc.status_code,
+            headers=exc.headers,
             content={
                 "error": exc.detail,
                 "status_code": exc.status_code,
