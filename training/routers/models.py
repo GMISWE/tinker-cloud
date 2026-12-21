@@ -53,7 +53,7 @@ from ..models.responses import (
     str_metadata,
 )
 from ..utils import generate_request_id
-from ..utils.helpers import MODEL_ID_HEADER, engine_name, engine_name_of
+from ..utils.helpers import CREATE_NOT_SUBMITTED_HEADER, MODEL_ID_HEADER, engine_name, engine_name_of
 
 logger = logging.getLogger(__name__)
 
@@ -116,7 +116,7 @@ async def create_model(
         request.optimizer_config.check()
         service.require_optimizer(request.optimizer_config)
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(status_code=400, detail=str(e), headers={CREATE_NOT_SUBMITTED_HEADER: "1"}) from e
     request_id = generate_request_id()
 
     async def execute():

@@ -19,7 +19,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from ..utils.helpers import engine_name_of
 from .dbfile import opened_alone
@@ -35,6 +35,7 @@ SAMPLER_COLUMNS = "sampler_id, session_id, model_id, base_model, model_path, pin
 # per model at a time), which releases the claim for a later tick.
 CLAIM_LEASE_S = 600.0
 _CREATE_UNANSWERED = -1
+CreateOutcome = Literal[True, False, None, "not_connected", "not_submitted"]
 
 
 _process: Tuple[int, str] = (0, "")
@@ -414,29 +415,32 @@ class SessionStore:
                         "ON CONFLICT (model_id, worker) DO UPDATE SET pending = pending + 1", (model_id, _worker()))
         return model_id
 
-    def settle_model(self, model_id: str, accepted: Optional[bool], *, not_connected: bool = False) -> None:
-        """A request add_model counted has its answer. True: the engine accepted it, and the row stays.
-        False: the engine refused it. The row goes unless another request was accepted, had an unknown
-        transport outcome, or is still waiting on a live worker.
-        None: no answer. A normal create may be retried on another engine only if nothing could have
-        reached this one: this attempt did not connect and no other pending or unanswered attempt
-        could have sent the create. A row that is gone stays gone."""
+    def settle_model(self, model_id: str, outcome: CreateOutcome) -> None:
+        """Settle one create that add_model counted. True confirms the model; None records no answer.
+        A failed connect releases a reservation only if no attempt could have reached the engine.
+        False releases an unconfirmed reservation with no live requests. A pre-submit refusal can
+        also release an unanswered one: the engine checked that it holds neither the model nor its
+        future before rejecting the same request."""
         worker = _worker()
         with self._transaction():
             self._write("UPDATE model_requests SET pending = pending - 1 WHERE model_id = ? AND worker = ?", (model_id, worker))
             self._write("DELETE FROM model_requests WHERE model_id = ? AND worker = ? AND pending <= 0", (model_id, worker))
-            if accepted is True:
+            if outcome is True:
                 self._write("UPDATE session_models SET confirmed = 1 WHERE model_id = ?", (model_id,))
-            elif not_connected:
+            elif outcome == "not_connected":
                 # A worker that died before settling may have sent the create too.
                 self._write("DELETE FROM session_models WHERE model_id = ? AND confirmed = 0 AND create_hash IS NOT NULL "
                             "AND NOT EXISTS (SELECT 1 FROM model_requests WHERE model_id = ?)", (model_id, model_id))
-            elif accepted is None:
+            elif outcome is None:
                 self._write("UPDATE session_models SET confirmed = ? WHERE model_id = ? "
                             "AND confirmed = 0 AND create_hash IS NOT NULL", (_CREATE_UNANSWERED, model_id))
-            elif accepted is False:
+            elif outcome is False or outcome == "not_submitted":
                 if not self._live_holders(model_id):
-                    self._write("DELETE FROM session_models WHERE model_id = ? AND confirmed = 0", (model_id,))
+                    unconfirmed = _CREATE_UNANSWERED if outcome == "not_submitted" else 0
+                    self._write("DELETE FROM session_models WHERE model_id = ? AND confirmed IN (0, ?)",
+                                (model_id, unconfirmed))
+            else:
+                raise ValueError(f"Unknown create outcome: {outcome!r}")
 
     def create_pending(self, model_id: str) -> bool:
         """Whether a running worker still waits on a create request for `model_id`: until it has an

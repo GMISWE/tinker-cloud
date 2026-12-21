@@ -64,6 +64,8 @@ MODEL_ID_HEADER = "X-Model-Id"
 PINNED_VERSION_HEADER = "X-Pinned-Version"
 BASE_MODEL_HEADER = "X-Base-Model"
 
+CREATE_NOT_SUBMITTED_HEADER = "X-Create-Not-Submitted"
+
 
 _CREATE_VIA_LOAD_ID = re.compile(r"^.+:train:[0-9]+$")
 
