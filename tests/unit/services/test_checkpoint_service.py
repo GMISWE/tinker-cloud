@@ -1,10 +1,12 @@
-"""CheckpointService's read side: every run's checkpoints a page at a time, and the newest
-loadable checkpoint of each kind a TrainingRun reports. Store on disk, no backend calls."""
+"""Checkpoint listings and export results with a store on disk."""
+import asyncio
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from tinkercloud.training.checkpoints import CheckpointKind, CheckpointSaveOptions, CheckpointStore
+from tinkercloud.training.backends.fake.backend import FakeBackend
+from tinkercloud.training.checkpoints import CheckpointKind, CheckpointRef, CheckpointSaveOptions, CheckpointStore
+from tinkercloud.training.checkpoints.store import CheckpointNotFound
 from tinkercloud.training.checkpoints import store as store_module
 from tinkercloud.training.services.checkpoint_service import CheckpointService
 from tinkercloud.training.storage.metadata import MetadataStorage
@@ -34,6 +36,45 @@ def _save(store, model_id, kind, name, created_at, payload=b"", complete=True, p
     rec["created_at"] = created_at   # deterministic order; the store keeps created_at across writes
     store._write(t.ref, rec)
     return t.ref
+
+
+def test_external_save_reports_bytes_even_if_ttl_elapses_during_export(store, monkeypatch):
+    """The write succeeded. Its result does not read the checkpoint back through expiry-gated downloads."""
+    class Clock(datetime):
+        current = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current
+
+    class SlowExport(FakeBackend):
+        async def export_external_weights(self, handle, root, step):
+            await super().export_external_weights(handle, root, step)
+            Clock.current += timedelta(hours=1)
+
+    monkeypatch.setattr(store_module, "datetime", Clock)
+
+    async def main():
+        backend = SlowExport()
+        handle = await backend.create_model("m", "create", "fake/tiny", 0, lora_config={"rank": 1}, optimizer="adamw")
+        try:
+            service = CheckpointService(backend, store)
+            clients = {"m": {"backend_handle": handle, "optimizer_config": ADAMW}}
+            result = await service.save_weights_external(
+                "m", "save", "hf", CheckpointSaveOptions(ttl_seconds=3600, overwrite=True, user_metadata=None), clients,
+            )
+            ref = CheckpointRef.make("m", E, "hf")
+            exported = store.root(ref)
+            assert result["path"] == ref.uri
+            assert result["size_bytes"] == sum((exported / name).stat().st_size
+                                               for name in ("adapter_config.json", "adapter_model.safetensors"))
+            with pytest.raises(CheckpointNotFound, match="Checkpoint expired"):
+                store.files(ref)
+            assert store.sweep_expired() == 1
+        finally:
+            await backend.close()
+
+    asyncio.run(main())
 
 
 class TestListAll:

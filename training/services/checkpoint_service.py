@@ -7,7 +7,6 @@ reads directories it is handed. Every save is pending from begin_save until
 the backend returns, then completed or failed.
 """
 import logging
-import os
 import time
 import uuid
 from datetime import datetime, timezone
@@ -101,11 +100,15 @@ class CheckpointService:
         logger.info("[%s] Exporting external weights for %s to %s (step %s)", request_id, model_id, ticket.ref.uri, ticket.step)
         try:
             await self.backend.export_external_weights(handle, ticket.root, ticket.step)
+            # A successful export can reach its TTL while the backend is writing.
+            # Count the bytes written, without applying the download visibility check.
+            size_bytes = self.store.size_bytes(ticket.ref)
+            if size_bytes is None:
+                raise FileNotFoundError(f"Export directory is missing for {ticket.ref.uri}")
         except Exception as e:
             self.store.fail(ticket.ref, str(e))
             raise
         self.store.complete(ticket.ref)
-        size_bytes = sum(os.path.getsize(p) for p in self.store.files(ticket.ref).values())
         logger.info("[%s] External weights exported: %s (%d bytes)", request_id, ticket.ref.uri, size_bytes)
         return {"path": ticket.ref.uri, "size_bytes": size_bytes, "type": "save_weights_external"}
 
