@@ -41,7 +41,7 @@ def random_sdk_rl_datum(types, g):
 def test_pipelined_steps_train_their_own_data_and_a_saved_sampler_samples(live_sdk):
     """Regression guarded: a forward_backward sent before the previous step returned landing in that step.
     All six calls of three steps (2, 3 and 4 datums) are sent before any result is read; each forward_backward
-    is the deferred result and each optim_step returns one output per datum of its own step. Second
+    returns one output per datum of its own call and each optim_step none. Second
     regression: a sampler save sent behind those steps never serving, because the save waits on the
     model's scheduler or reaches vLLM before the last step's refit; its sampler must return tokens."""
     import tinker
@@ -56,8 +56,8 @@ def test_pipelined_steps_train_their_own_data_and_a_saved_sampler_samples(live_s
             fb = client.forward_backward([random_sdk_rl_datum(types, g) for _ in range(n)], "importance_sampling")
             sent.append((n, fb, client.optim_step(tinker.AdamParams(learning_rate=1e-5))))
         for n, fb, optim in sent:
-            assert fb.result().loss_fn_outputs == []
-            assert len(optim.result().loss_fn_outputs) == n
+            assert len(fb.result().loss_fn_outputs) == n
+            assert optim.result().loss_fn_outputs == []
         sampler = client.save_weights_and_get_sampling_client()
         out = sampler.sample(types.ModelInput.from_ints([100, 200, 300]), 1,
                              types.SamplingParams(max_tokens=8)).result()

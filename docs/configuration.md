@@ -164,6 +164,7 @@ The tables below are generated from the config models: change a field's descript
 | `NEMORL_MEGATRON_RECOMPUTE` | `megatron_recompute` | `false` | Megatron full activation recompute, one layer at a time (NeMo RL's uniform method) |
 | `NEMORL_MEGATRON_ALLOC_CONF` | `megatron_alloc_conf` | unset | PYTORCH_CUDA_ALLOC_CONF for the Megatron workers (e.g. expandable_segments:True); None = the raylet's |
 | `NEMORL_MEGATRON_LOGPROB_CHUNK_SIZE` | `megatron_logprob_chunk_size` | unset | Megatron logprobs over sequence chunks of this many tokens, fp32 per chunk; None = the whole sequence at once |
+| `NEMORL_STEP_ROW_CAP` | `step_row_cap` | `1048576` | Most rows one optimizer step trains (the split train API's gbs), rounded down to DP x MBS; a forward_backward past it is refused |
 | `NRL_REFIT_BUFFER_MEMORY_RATIO` | `refit_buffer_memory_ratio` | `0.3` | Share of free GPU memory for the IPC refit buffer |
 | `TINKERCLOUD_VLLM_MAX_CONNECTIONS` | `vllm_max_connections` | unset | Concurrent connections per vLLM worker server; None = unbounded (engine queue) |
 | `NEMORL_VLLM_MAX_LOGPROBS` | `vllm_max_logprobs` | `20` | vLLM max_logprobs: cap on topk_sample_logprobs / topk_prompt_logprobs per request |

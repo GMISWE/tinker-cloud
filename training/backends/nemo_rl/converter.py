@@ -336,63 +336,20 @@ class NemoRLDataConverter(DataConverter):
         data: List[Datum],
         loss_fn: str = "",
     ) -> Dict[str, Any]:
-        """
-        Convert NeMo RL training result to Tinker format.
-
-        NeMo RL policy.train() returns dict with:
-        - "loss": scalar loss value
-        - "grad_norm": gradient norm
-        - "all_mb_metrics": dict of per-microbatch metrics
-        """
-        if result is None:
-            # Deferred result (buffering mode)
-            return {
-                "loss_fn_output_type": loss_fn,
-                "loss": None,
-                "grad_norm": None,
-                "metrics": {},
-                "deferred": True,
-                "loss_fn_outputs": [],
-            }
-
-        loss = _to_python_scalar(result.get("loss", 0.0))
-        grad_norm = _to_python_scalar(result.get("grad_norm", 0.0))
-
-        all_mb_metrics = result.get("all_mb_metrics", {})
-        metrics = {
-            "total_loss": loss,
-            "grad_norm": grad_norm,
-        }
-
-        # Map NeMo RL metric names to normalized schema
-        metric_mapping = {
-            "policy_loss": "pg_loss",
-            "entropy": "entropy_loss",
-            "kl": "ppo_kl",
-            "ratio_mean": "importance_ratio_mean",
-            "ratio_clipped_fraction": "clip_fraction",
-        }
-        for nemo_key, tinker_key in metric_mapping.items():
-            if nemo_key in all_mb_metrics:
-                vals = all_mb_metrics[nemo_key]
-                if isinstance(vals, list) and vals:
-                    metrics[tinker_key] = _to_python_scalar(
-                        sum(_to_python_scalar(v) for v in vals) / len(vals)
-                    )
-                else:
-                    metrics[tinker_key] = _to_python_scalar(vals)
-
-        if CLAMPED_POSITIONS in all_mb_metrics:
-            # one count per microbatch and rank
-            metrics[f"{CLAMPED_POSITIONS}:sum"] = int(sum(_to_python_scalar(v) for v in all_mb_metrics[CLAMPED_POSITIONS]))
-
+        """One forward_backward as Tinker's ForwardBackwardOutput. `result` is the backend's StepRows: the
+        row outputs of the train_microbatch it ran (none for a call with no datums), one per row sent; rows
+        past len(data) are padding. `loss:sum` is the sum of the datums' row losses (Tinker's losses are
+        per-token sums the client normalizes); an RL loss adds the clamp's count over its datums."""
+        n = len(data)
+        metrics: Dict[str, Any] = {"loss:sum": float(sum(result.loss[:n]))}
+        if loss_fn != "cross_entropy":
+            if result.clamped is None:
+                raise ValueError(f"the {loss_fn} loss returned no per-row clamp count")
+            metrics[f"{CLAMPED_POSITIONS}:sum"] = int(sum(result.clamped[:n]))
         return {
             "loss_fn_output_type": loss_fn,
-            "loss": loss,
-            "grad_norm": grad_norm,
             "metrics": metrics,
-            "deferred": False,
-            "loss_fn_outputs": [],
+            "loss_fn_outputs": _datum_logprobs(result.logprobs, result.input_lengths, n),
         }
 
     @staticmethod
@@ -404,15 +361,6 @@ class NemoRLDataConverter(DataConverter):
             "input_lengths": torch.zeros(0, dtype=torch.long),
             "token_mask": torch.zeros(0, 0, dtype=torch.float32),
         })
-
-
-def _to_python_scalar(val):
-    """Convert a torch.Tensor or numpy scalar to a Python float/int."""
-    if isinstance(val, (int, float)):
-        return val
-    if hasattr(val, "item"):  # torch.Tensor or numpy scalar
-        return val.item()
-    return float(val)
 
 
 # ---------------------------------------------------------------------------
@@ -520,3 +468,15 @@ def _extract_sft_weights(datum: Datum) -> Optional[torch.Tensor]:
     if tensor is None:
         return None
     return torch.tensor(tensor.values, dtype=torch.float32)
+
+
+def _datum_logprobs(row_logprobs, input_lengths, n: int) -> List[Dict[str, Any]]:
+    """Each datum's training logprobs, full length: position p holds the logprob of target token x_p,
+    input_lengths[i]-1 values, the length of the wire's mask/logprobs/advantages (Miles parity). Not
+    mask-compressed: the cookbook indexes them with a full-length action mask
+    (rl/metrics.py compute_kl_sample_train)."""
+    outputs = []
+    for i in range(n):
+        values = row_logprobs[i][: int(input_lengths[i]) - 1].tolist()
+        outputs.append({"logprobs": {"data": values, "shape": [len(values)], "dtype": "float32"}})
+    return outputs

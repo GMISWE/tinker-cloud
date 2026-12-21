@@ -66,9 +66,9 @@ def test_nemo_rl_cispo_is_automodels(loss_fn_config):
     from tinkercloud.training.backends.nemo_rl.losses import TinkerSumPGLoss
 
     assert "cispo" in NemoRLBackend.SUPPORTED_LOSS_FNS
-    handle = SimpleNamespace(loss_fn_name="cispo", config={"loss_fn": dict(TINKER_PG_LOSS_DEFAULTS)},
+    handle = SimpleNamespace(config={"loss_fn": dict(TINKER_PG_LOSS_DEFAULTS)},
                              loss_fn=TinkerSumPGLoss(TINKER_PG_LOSS_DEFAULTS))
-    loss_fn = _step_loss_fn(handle, loss_fn_config)
+    loss_fn = _step_loss_fn(handle, "cispo", loss_fn_config)
     data = NemoRLDataConverter().forward_backward_to_backend(cispo_datums(), "cispo", None)
     ids = data["input_ids"]
 

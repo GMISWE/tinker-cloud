@@ -11,6 +11,7 @@ ray = pytest.importorskip("ray")
 
 from tinkercloud.training.backends.base import BackendError, ModelFailed  # noqa: E402
 from tinkercloud.training.backends.nemo_rl import backend as nb  # noqa: E402
+from tinkercloud.training.models.requests import AdamParams  # noqa: E402
 from tests.datums import ce_datum  # noqa: E402
 
 from .step_stand_ins import make_rig, run, step  # noqa: E402
@@ -75,11 +76,15 @@ def test_the_same_errors_on_dtensor_fail_the_request_only(monkeypatch, cause):
     """Regression guarded: a failure path that does not ask which worker ran kills the workers of a
     DTensor model, whose state after a failed pass is still known good."""
     async def body(backend, handle, log):
-        handle.policy.outcomes = [CAUSES[cause][0](), 1.5]
+        handle.policy.microbatch_errors = [CAUSES[cause][0]()]
+        handle.policy.outcomes = [1.5]
         with pytest.raises(BackendError) as failed:
             await step(backend, handle)
         assert type(failed.value) is BackendError
         assert handle.failure is None and _released(log) == []
+        with pytest.raises(BackendError) as refused:   # the aborted step's own optim_step
+            await backend.apply_optimizer_step(handle, AdamParams(learning_rate=1e-4))
+        assert type(refused.value) is BackendError and "policy.finish_train_step" not in log
         assert (await step(backend, handle))["grad_norm"] == 1.5
 
     run(make_rig(monkeypatch, megatron=False), body)
