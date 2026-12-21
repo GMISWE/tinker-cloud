@@ -1,8 +1,7 @@
-"""NemoRLBackend without a cluster: R9 buffering (forward_backward defers, optim_step trains the buffer) and the
-drain-before-sleep generation lifecycle (specs/019): a sample is admitted and counted under the same lock a training
-op uses to take the engine; the op waits for admitted samples before sleeping; a refit resets the prefix cache or fails."""
+"""NemoRLBackend without a cluster: the drain-before-sleep generation lifecycle (a sample is admitted and counted
+under the same lock a training op uses to take the engine; the op waits for admitted samples before sleeping; a refit
+resets the prefix cache or fails), create and delete, and requests refused before they train."""
 import asyncio
-import importlib.util
 import logging
 import re
 import sys
@@ -12,13 +11,9 @@ import pytest
 
 from tinkercloud.training.backends.base import BackendError
 from tinkercloud.training.backends.nemo_rl import backend as nb
-from tinkercloud.training.models.requests import AdamParams
 from tinkercloud.training.backends.nemo_rl.backend import NemoRLHandle
-from tests.datums import ce_datum, make_synthetic_batch
+from tests.datums import ce_datum
 from tests.fakes.nemo_rl_cluster import Cluster, stub_builder
-
-HAS_NEMO_RL = importlib.util.find_spec("nemo_rl") is not None
-
 
 class FakeGeneration:
     def __init__(self, log):
@@ -191,11 +186,10 @@ def test_training_waits_for_admitted_samples_before_sleeping():
         await asyncio.sleep(0.01)
 
         async def train():
-            async with h._training_lock:
-                await nb._quiesce_generation(h)
-                log.append("train")
-                async with h._generation_state_lock:
-                    h.generation_state = "generation_ready"
+            await nb._quiesce_generation(h)
+            log.append("train")
+            async with h._generation_state_lock:
+                h.generation_state = "generation_ready"
 
         t = asyncio.create_task(train())
         await asyncio.sleep(0.05)
@@ -204,37 +198,6 @@ def test_training_waits_for_admitted_samples_before_sleeping():
         release.set()
         await asyncio.gather(s, t)
         assert log == ["sample-in", "sample-out", "sleep", "train"]
-    asyncio.run(run())
-
-
-def test_sample_arriving_after_the_flip_waits_for_training():
-    async def run():
-        log = []
-        h = make_handle(log)
-        done = asyncio.Event()
-
-        async def train():
-            async with h._training_lock:
-                await nb._quiesce_generation(h)
-                log.append("train")
-                await done.wait()
-                async with h._generation_state_lock:
-                    h.generation_state = "generation_ready"
-
-        t = asyncio.create_task(train())
-        await asyncio.sleep(0.01)
-
-        async def sample():
-            async with nb._sampling_slot(h):
-                log.append("sample")
-
-        s = asyncio.create_task(sample())
-        await asyncio.sleep(0.05)
-        assert "sample" not in log                     # blocked on the training lock
-        done.set()
-        await asyncio.gather(t, s)
-        assert log == ["sleep", "train", "sample"]
-        assert h.in_flight_samples == 0
     asyncio.run(run())
 
 
@@ -283,16 +246,14 @@ def test_split_training_leaves_the_engine_with_its_samples():
 
         s = asyncio.create_task(sample())
         await asyncio.sleep(0.01)
-        async with h._training_lock:
-            await nb._take_engine_for_training(h)      # returns at once
-            log.append("train")
+        await nb._take_engine_for_training(h)      # returns at once
+        log.append("train")
         assert h.generation_state == "generation_ready" and h.in_flight_samples == 1
         release.set()
         await s
         assert log == ["sample-in", "train", "sample-out"]
         # delete still drains (no sample may be mid-flight on a torn-down engine)
-        async with h._training_lock:
-            await nb._drain_samples(h)
+        await nb._drain_samples(h)
         assert h.generation_state == "training_ready" and "sleep" not in log
     asyncio.run(run())
 
@@ -358,126 +319,17 @@ def test_create_time_split_sync_tolerates_a_busy_prefix_cache(monkeypatch):
 
 
 @pytest.mark.parametrize("field", ["target_tokens", "weights"])
-def test_invalid_sft_does_not_change_the_buffer(field):
+def test_invalid_sft_opens_no_step(field):
+    """Regression guarded: a batch the converter refuses that opened a step first (the engine asleep and
+    the step's loss fixed by a request that trained nothing)."""
+    log = []
     backend = nb.NemoRLBackend()
-    buffered = {"existing": "batch"}
-    loss_fn_config = {}
-    handle = make_handle([], data_buffer=[buffered], loss_fn_name="cross_entropy",
-                         loss_fn_config=loss_fn_config)
+    handle = make_handle(log)
     datum = ce_datum([10, 20, 30], [20, 30, 40], [1.0, 1.0, 1.0])
     datum.loss_fn_inputs[field].values = [1]
     with pytest.raises(BackendError, match=f"datum 1: {field} has 1 entries for 3 tokens"):
         asyncio.run(backend.forward_backward(handle, [ce_datum([1]), datum], "cross_entropy"))
-    assert len(handle.data_buffer) == 1 and handle.data_buffer[0] is buffered
-    assert handle.loss_fn_name == "cross_entropy" and handle.loss_fn_config is loss_fn_config
-
-
-@pytest.mark.skipif(not HAS_NEMO_RL, reason="NeMo RL not installed")
-class TestNemoRLBackendBuffering:
-    """Test the R9 buffering strategy without GPU."""
-
-    @pytest.fixture
-    def backend(self):
-        from tinkercloud.training.backends.nemo_rl.backend import NemoRLBackend
-        return NemoRLBackend()
-
-    @pytest.fixture
-    def handle(self):
-        from tinkercloud.training.backends.nemo_rl.backend import NemoRLHandle
-        return NemoRLHandle(model_id="test", backend_type="nemo_rl", config={})
-
-    @pytest.fixture
-    def run(self, backend, handle):
-        """One event loop per test: the model's scheduler is a task on the loop it was opened on."""
-        loop = asyncio.new_event_loop()
-
-        async def opened():
-            backend._open_scheduler(handle)
-        loop.run_until_complete(opened())
-        yield loop.run_until_complete
-        loop.run_until_complete(backend.close())
-        loop.close()
-
-    def test_forward_backward_returns_deferred(self, backend, handle, run):
-        """forward_backward() should return deferred=True."""
-        data = make_synthetic_batch(batch_size=2)
-        result = run(
-            backend.forward_backward(handle, data, "importance_sampling")
-        )
-        assert result["deferred"] is True
-        assert result["metrics"] == {}
-        assert len(handle.data_buffer) == 1
-
-    def test_forward_backward_accumulates_buffer(self, backend, handle, run):
-        """Multiple forward_backward() calls accumulate in buffer."""
-        for _ in range(3):
-            run(
-                backend.forward_backward(handle, make_synthetic_batch(2), "importance_sampling")
-            )
-        assert len(handle.data_buffer) == 3
-
-    def test_forward_backward_empty_data_is_noop(self, backend, handle, run):
-        """Empty data (GRPO all-zero advantages) is a deferred no-op, not an error."""
-        result = run(backend.forward_backward(handle, [], "importance_sampling"))
-        assert result == {
-            "loss_fn_output_type": "importance_sampling",
-            "metrics": {}, "deferred": True, "loss_fn_outputs": [],
-        }
-        assert len(handle.data_buffer) == 0
-
-    def test_apply_optimizer_step_empty_buffer_is_noop(self, backend, handle, run):
-        """An empty buffer steps nothing and reports success with grad_norm 0."""
-        result = run(backend.apply_optimizer_step(handle, AdamParams(learning_rate=1e-4)))
-        assert result["success"] is True
-        assert result["grad_norm"] == 0.0
-        assert result["loss_fn_outputs"] == []
-
-    def test_buffer_overflow_raises(self, backend, handle, run):
-        """forward_backward() should raise when buffer exceeds max_buffer_size (CHK006)."""
-        handle.max_buffer_size = 3
-        for _ in range(3):
-            run(
-                backend.forward_backward(handle, make_synthetic_batch(2), "importance_sampling")
-            )
-        assert len(handle.data_buffer) == 3
-        with pytest.raises(BackendError, match="Buffer full"):
-            run(
-                backend.forward_backward(handle, make_synthetic_batch(2), "importance_sampling")
-            )
-
-    def test_delete_model_clears_buffer(self, backend, handle, run):
-        """delete_model() should warn and clear pending buffer (CHK007)."""
-        run(
-            backend.forward_backward(handle, make_synthetic_batch(2), "importance_sampling")
-        )
-        assert len(handle.data_buffer) == 1
-        run(backend.delete_model(handle))   # no policy to shut down: the delete succeeds
-        assert len(handle.data_buffer) == 0
-
-    def test_deferred_result_format(self, backend, handle, run):
-        """forward_backward() deferred result must have exact contract fields (CHK010)."""
-        data = make_synthetic_batch(batch_size=2)
-        result = run(
-            backend.forward_backward(handle, data, "importance_sampling")
-        )
-        assert result == {
-            "loss_fn_output_type": "importance_sampling",
-            "metrics": {}, "deferred": True, "loss_fn_outputs": [],
-        }
-
-    def test_concurrent_forward_backward_thread_safe(self, backend, handle, run):
-        """Concurrent forward_backward() calls all reach the buffer, one at a time on the model's scheduler."""
-        async def run_concurrent():
-            tasks = [
-                backend.forward_backward(handle, make_synthetic_batch(2), "importance_sampling")
-                for _ in range(5)
-            ]
-            results = await asyncio.gather(*tasks)
-            return results
-
-        results = run(run_concurrent())
-        assert len(handle.data_buffer) == 5
-        assert all(r["deferred"] is True for r in results)
+    assert handle.step is None and log == []
 
 
 def test_learning_rate_rpc_failure_is_a_backend_error():

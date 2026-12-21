@@ -1,15 +1,9 @@
 """
 NeMo RL backend implementation.
 
-Implements TrainingBackend using NeMo RL's Policy push-mode API.
-
-Key design: R9 Buffering Strategy
-  - forward_backward() BUFFERS data (no GPU work yet)
-  - apply_optimizer_step() calls policy.train() ONCE with all buffered data,
-    then syncs weights to inference engine and clears the buffer.
-
-This matches NeMo RL's training model where policy.train() always couples
-forward + backward + optimizer.step() in a single call.
+Implements TrainingBackend on NeMo RL's split train API: the first forward_backward() of a step opens it
+on the workers (begin_train_step), each forward_backward() runs train_microbatch and returns its datums'
+logprobs and loss, and apply_optimizer_step() closes it (finish_train_step), then syncs the inference engine.
 """
 import asyncio
 import logging
@@ -17,10 +11,9 @@ import math
 import weakref
 from contextlib import asynccontextmanager
 from pathlib import Path
-import time
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import httpx
 
@@ -38,10 +31,6 @@ from ...checkpoints.interchange import export_hf_adapter, stage_hf_adapter
 
 logger = logging.getLogger(__name__)
 
-
-# Default maximum number of forward_backward() calls that can be buffered
-# before apply_optimizer_step() must be called. Prevents unbounded memory growth.
-DEFAULT_MAX_BUFFER_SIZE = 64
 
 # The losses whose step loss is ClippedPGLossFn with the call's clip range.
 _CLIPPED_LOSS_FNS = frozenset({"ppo", "cispo"})
@@ -66,22 +55,23 @@ class NemoRLHandle(BackendHandle):
     config: Dict = field(default_factory=dict)   # Full config dict
     tokenizer: Any = None            # HuggingFace tokenizer
     loss_fn: Any = None              # TinkerSumPGLoss instance (RL)
-    data_buffer: List = field(default_factory=list)  # R9 buffering
-    max_buffer_size: int = DEFAULT_MAX_BUFFER_SIZE  # CHK006: bound buffer growth
+    # The step open on the workers: forward_backward opens it, optim_step closes it. Written only by operations
+    # on `scheduler`.
+    step: Optional["OpenStep"] = None
+    # Why a forward_backward of the step failed in the workers (DTensor). The step was aborted there; this
+    # refuses the rest of its forward_backward calls and its optim_step, which clears it.
+    step_refusal: Optional[str] = None
     image_preprocessor: Any = None   # ImagePreprocessor (VLM only)
     colocated_inference: bool = True
     refit_memory_ratio: float = 0.3      # share of free GPU memory for the IPC refit buffer
     created_at: str = ""
     training_run_id: str = ""
     debug_train_only: bool = False   # NEMORL_DEBUG_TRAIN_ONLY at create
-    loss_fn_name: str = ""               # String name from last forward_backward()
-    loss_fn_config: Optional[Dict[str, float]] = None  # per-call hyperparameters of the buffered batch
     generation_state: str = "generation_ready"  # "generation_ready" | "training_ready"
     _generation_state_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     in_flight_samples: int = 0           # samples admitted to the engine and not yet returned
     next_leader: int = 0                 # round-robin cursor over the DP-leader HTTP servers
     _samples_drained: asyncio.Event = field(default_factory=lambda: _set_event())  # set while in_flight_samples == 0
-    _training_lock: asyncio.Lock = field(default_factory=asyncio.Lock)  # training ops vs the sampling path on the workers
     ref_logprob_accumulator: Any = None  # Lazy _RefLogprobAccumulator (BUG-015)
     staleness_k: int = 0                 # Declared max sampler staleness (A4, specs/012)
     generation_synced_version: int = 0   # ver(S): weight version the inference engine holds
@@ -91,8 +81,9 @@ class NemoRLHandle(BackendHandle):
                                          # True the per-step prepare_for_training (BUG-005,
                                          # ~0.35 s/call, Q3-R2 phase decomposition) is skipped.
                                          # Invalidated by every offload path (refit, ckpt load).
-    # The model's training operations, each alone, in arrival order; set by create_model, so a
-    # handle built otherwise has none. It stays closed after the delete, for as long as the handle.
+    # Every operation on the model's workers, each alone, in arrival order: the training operations, and the
+    # wake a sample asks for when it finds the engine asleep. Set by create_model, so a handle built
+    # otherwise has none. It stays closed after the delete, for as long as the handle.
     scheduler: GroupScheduler = field(init=False, repr=False)
     torn_down: bool = False              # the model's workers and placement groups are released
     # One release of a failed model's workers at a time: its delete waits for the release the failure started.
@@ -104,12 +95,6 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
     # TinkerSumCELoss / TinkerSumPGLoss (cispo is its use_cispo); dro has no NeMo RL loss.
     SUPPORTED_LOSS_FNS = frozenset({"cross_entropy", "importance_sampling", *_CLIPPED_LOSS_FNS})
     SUPPORTED_OPTIMIZERS = frozenset({"adamw"})   # no Muon on this path
-    """
-    NeMo RL backend — uses Policy.train() push-mode API.
-
-    Implements the R9 buffering strategy: forward_backward() buffers data,
-    apply_optimizer_step() calls policy.train() once with all buffered data.
-    """
 
     def __init__(self, overrides: Optional[Dict[str, Any]] = None):
         # known keys -> typed config; the rest are raw MasterConfig overrides
@@ -303,87 +288,27 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
         loss_fn: str,
         loss_fn_config: Optional[Dict[str, float]] = None,
     ) -> Dict[str, Any]:
-        """
-        Buffer incoming data per R9 strategy. NO GPU training work yet.
-
-        Data is converted and appended to handle.data_buffer.
-        Actual training happens in apply_optimizer_step().
-
-        Deferred contract: Returns {"metrics": {}, "deferred": True,
-        "loss_fn_outputs": []}. Real metrics at optim_step time.
-
-        Ordering: the append runs on the model's scheduler, so concurrent
-        forward_backward calls reach the buffer each alone, in arrival order,
-        and one submitted during an optimizer step lands in the next step's buffer.
-
-        Constraints:
-        - Buffer bounded by max_buffer_size (default 64, raises on overflow)
-        - All microbatches must have identical field keys
-        - Microbatch ordering is preserved (FIFO)
-        """
+        """One train_microbatch of the model's open step: the gradients accumulate on the workers until
+        apply_optimizer_step, and the result carries each datum's logprobs and the call's loss at once.
+        The first call of a step opens it (_open_step). The call runs on the model's scheduler, so calls
+        reach the step each alone, in arrival order."""
         try:
-            # Empty data is a normal GRPO condition (all advantages zero in batch).
-            # Return a no-op deferred result — training skips this batch.
-            if not data:
-                logger.warning(
-                    "forward_backward: empty data for %s — no-op (all advantages likely zero)",
-                    handle.model_id,
+            if data:
+                # Convert before submitting: CPU-bound, so it overlaps a running pass
+                batched_data = self.converter.forward_backward_to_backend(
+                    data, loss_fn, handle.config, image_preprocessor=handle.image_preprocessor,
                 )
-                # through the scheduler all the same: a deleted model refuses it with the closed error
+                rows = await handle.scheduler.submit_pass(
+                    pass_key(handle.model_id, "forward_backward", loss_fn, loss_fn_config), batched_data)
+            else:
+                # A normal GRPO condition (every advantage of the batch zero): nothing trains and no step opens.
+                # Through the scheduler all the same: a deleted model refuses it with the closed error.
                 await handle.scheduler.submit_barrier(_nothing)
-                return {
-                    "loss_fn_output_type": loss_fn,
-                    "metrics": {},
-                    "deferred": True,
-                    "loss_fn_outputs": [],
-                }
-
-            # Convert before submitting: CPU-bound, so it overlaps a running step
-            _t_conv = time.time()
-            batched_data = self.converter.forward_backward_to_backend(
-                data, loss_fn, handle.config,
-                image_preprocessor=handle.image_preprocessor,
-            )
-            _dt_conv = time.time() - _t_conv
-
-            buffer_len = await handle.scheduler.submit_pass(
-                pass_key(handle.model_id, "forward_backward", loss_fn, loss_fn_config), batched_data)
-
-            logger.info(
-                "Buffered microbatch %d for model %s (%d samples)",
-                buffer_len, handle.model_id, len(data),
-            )
-
-            # CHK010: deferred contract — empty metrics, real metrics at optim_step.
-            #
-            # loss_fn_outputs by path:
-            # - cross_entropy (SFT + forward_backward_custom coefficients): zero
-            #   placeholders, shape-matched to `weights`, so client-side strict
-            #   zip(logprobs, weights) survives (supervised/train.py, SDK custom path).
-            # - RL loss fns: EMPTY list. This is the published deferred contract
-            #   tinker-cookbook rl/train.py (T062) branches on — "forward_backward
-            #   returns empty logprobs" — to consume the real per-sample logprobs
-            #   from the matching optim_step response instead. Per-datum empty
-            #   entries here would make that branch unreachable (001-P3 gap).
-            placeholder_outputs = []
-            for datum in data if loss_fn == "cross_entropy" else []:
-                weights = datum.loss_fn_inputs.get("weights")
-                n = len(weights.values) if weights is not None else 0
-                placeholder_outputs.append({
-                    "logprobs": {"data": [0.0] * n, "shape": [n], "dtype": "float32"},
-                })
-            logger.info(
-                "fb phases (s): {'convert': %.3f} samples=%d placeholder_zeros=%d",
-                _dt_conv, len(data),
-                sum(len(p["logprobs"]["data"]) for p in placeholder_outputs),
-            )
-            return {
-                "loss_fn_output_type": loss_fn,
-                "metrics": {},
-                "deferred": True,
-                "loss_fn_outputs": placeholder_outputs,
-            }
-
+                rows = StepRows(logprobs=[], loss=[], clamped=[], input_lengths=[])
+            result = self.converter.backend_to_forward_backward_result(rows, data, loss_fn=loss_fn)
+            if loss_fn in _CLIPPED_LOSS_FNS:
+                result["metrics"].update(clip_metrics(clip_thresholds(loss_fn, loss_fn_config)))
+            return result
         except BackendError:
             raise
         except Exception as e:
@@ -399,230 +324,92 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
         handle: NemoRLHandle,
         optim_params: OptimParams,
     ) -> Dict[str, Any]:
-        """
-        Execute single policy.train() call with all buffered data.
+        """Close the model's open step: finish_train_step on the workers (one optimizer update over every
+        forward_backward of the step), then refit the engine and wake it. With no step open nothing trains.
 
-        1. Take the buffer (concatenate + clear)
-        2. Pad partial batch if needed (dp_size alignment)
-        3. Set the request's learning rate
-        4. Call policy.train(all_data, loss_fn)
-        5. Sync weights to inference engine (refit)
-        6. Return real training metrics
-
-        Buffer-batch relationship: NeMo RL processes ALL buffered data
-        regardless of train_global_batch_size. Micro-batching is controlled
-        by train_micro_batch_size. Ensure config matches expected total.
-
-        Failure: the buffer is cleared BEFORE policy.train(), so a failed step
-        takes its batch with it. On the DTensor worker the model trains on:
-        the client sends the forward_backward() data again. That worker takes
-        no step on a gradient norm that is not finite, and the step fails by
-        name with the weights and their version where they were. The Megatron
-        worker stops a training pass where it failed and leaves its rerun
-        state machine mid-pass, so any exception out of policy.train() there
-        fails the model (ModelFailed): its workers are released and it can
-        only be deleted. So does a norm that is not finite coming back from
-        it: that worker has no guard on its step.
-        """
+        A step a failed forward_backward aborted (DTensor) is refused with that failure, and the refusal
+        clears it. A step whose datums hold no valid token is refused and aborted before the finish: the
+        worker's finish raises on it, and a raising finish fails the model. Workers that cannot be taken back
+        from a sample's wake end the step the same way on DTensor (nothing was closed) and fail a Megatron
+        model (the resume of its paused step is not known to be whole). A finish that raises fails the
+        model on both workers: the DTensor worker cannot tell the caller whether its optimizer stepped
+        (its commit fence, raised before the step, stays up on any failure), and the Megatron worker
+        stops mid-step. A norm that is not finite fails a Megatron model, which has no guard on its step;
+        on DTensor it is refused by name: that worker took no step, so the weights and their version stay."""
+        if handle.step_refusal is not None:
+            refusal, handle.step_refusal = handle.step_refusal, None
+            raise BackendError(refusal, backend="nemo_rl", operation="apply_optimizer_step")
+        step = handle.step
+        if step is None:
+            logger.warning("apply_optimizer_step: no open step for %s — nothing trained", handle.model_id)
+            return {"success": True, "grad_norm": 0.0, "learning_rates": [], "model_id": handle.model_id,
+                    "metrics": {}, "loss_fn_outputs": []}
+        megatron = handle.config["policy"]["megatron_cfg"]["enabled"]
         try:
-            if not handle.data_buffer:
-                # Empty buffer is normal when forward_backward received
-                # empty data (GRPO all-zero advantages). No-op — no GPU work.
-                logger.warning(
-                    "apply_optimizer_step: empty buffer for %s — no-op",
-                    handle.model_id,
-                )
-                return {
-                    "success": True,
-                    "grad_norm": 0.0,
-                    "learning_rates": [],
-                    "model_id": handle.model_id,
-                    "metrics": {},
-                    "loss_fn_outputs": [],
-                }
-
-            # Take the buffer and its loss config, leaving both empty for the next
-            # step, so a failed concatenation or train still clears them.
-            buffered_batches = handle.data_buffer
-            handle.data_buffer = []
-            num_buffered = len(buffered_batches)
-            step_loss_config = handle.loss_fn_config
-            handle.loss_fn_config = None
-
-            phases: Dict[str, float] = {}  # Q3-R2 per-step cost decomposition
-            _t = time.time()
-            all_data = await asyncio.to_thread(_concatenate_batches, buffered_batches)
-            phases["concat"] = time.time() - _t
-
-            original_size = all_data.size
-
-            # Pad partial batch if needed — policy.train() → shard_by_batch_size()
-            # asserts batch_size % dp_size == 0, so a partial batch will crash.
-            # Use NeMo RL's maybe_pad_last_batch to pad with sample_mask=0.
-            dp_size = handle.train_dp
-            mbs = handle.config["policy"]["train_micro_batch_size"]
-            all_data = await asyncio.to_thread(
-                _maybe_pad_batch, all_data, dp_size, mbs, handle.image_preprocessor,
-            )
-            if all_data.size != original_size:
-                logger.info(
-                    "Padded partial batch from %d to %d samples "
-                    "(dp_size=%d, mbs=%d, padding samples have sample_mask=0)",
-                    original_size, all_data.size, dp_size, mbs,
-                )
-
-            logger.info(
-                "Executing policy.train() with %d buffered microbatches for %s",
-                num_buffered, handle.model_id,
-            )
-
-            _set_learning_rate(handle.policy, optim_params.learning_rate)
-            # betas/eps are fixed at creation by the builder; the worker
-            # exposes no setter, so warn loudly if a client requests
-            # different values.
-            _warn_on_adam_mismatch(handle, optim_params.model_dump())
-
-            # The scheduler runs this step alone among the model's training operations;
-            # _training_lock keeps the sampling path (wake, refit) and the frozen-reference
-            # pass off the workers while it sleeps vLLM, trains and refits.
-            async with handle._training_lock:
-                # Transition to training state — generation requests after this
-                # point wait on _training_lock in _ensure_generation_ready() —
-                # then drain the samples already admitted and sleep the engine.
-                # On the split layout nothing is taken: samples keep running
-                # across the step and the refit (D16).
-                await _take_engine_for_training(handle)
-
+            try:
+                if step.valid_tokens <= 0:
+                    await _drop_step(handle, "apply_optimizer_step")
+                    raise BackendError(
+                        f"the optimizer step holds no valid token ({step.rows} rows, every weight 0): it was "
+                        f"not taken and its forward_backward calls are dropped",
+                        backend="nemo_rl", operation="apply_optimizer_step")
                 try:
-                    # BUG-005 fix: NeMo RL requires prepare_for_training() before
-                    # policy.train() to move model+optimizer from CPU→CUDA and set
-                    # model.train(). Without this, the model stays on CPU after
-                    # generation's offload_after_refit() and loss.backward() fails
-                    # with "element 0 of tensors does not require grad".
-                    if not handle.training_resident:
-                        logger.info("Preparing policy for training (CPU→CUDA + train mode)")
-                        _t = time.time()
-                        await asyncio.to_thread(handle.policy.prepare_for_training)
-                        phases["prepare"] = time.time() - _t
-                        handle.training_resident = True
-                    else:
-                        # Q3-R2 adoption fix: nothing offloaded since the last train
-                        # call, so the BUG-005 invariant already holds.
-                        phases["prepare"] = 0.0
-
-                    # The ratio's denominator is the client's sampling logprobs
-                    # (Tinker contract). The earlier BUG-011 recompute against the
-                    # current weights forced ratio == 1 and dropped the
-                    # train/sample mismatch; the ~0.003 ratio it masked was the
-                    # BUG-012 alignment defect, fixed in the converter.
-
-                    active_loss_fn = _step_loss_fn(handle, step_loss_config)
-
-                    # Pass gbs=actual size so NeMo RL shards correctly instead of
-                    # defaulting to config train_global_batch_size.
-                    _ensure_dyn_mb_budget(handle, all_data)
-                    _t = time.time()
-                    megatron = handle.config["policy"]["megatron_cfg"]["enabled"]
-                    try:
-                        train_result = await asyncio.to_thread(
-                            handle.policy.train,
-                            data=all_data,
-                            loss_fn=active_loss_fn,
-                            eval_mode=False,
-                            gbs=all_data.size,
-                        )
-                    except Exception as e:
-                        if not megatron:
-                            raise
+                    _set_learning_rate(handle.policy, optim_params.learning_rate)
+                except BackendError:
+                    await _drop_step(handle, "apply_optimizer_step")
+                    raise
+                # betas/eps are fixed at creation by the builder; the worker
+                # exposes no setter, so warn loudly if a client requests
+                # different values.
+                _warn_on_adam_mismatch(handle, optim_params.model_dump())
+                try:
+                    await _take_workers(handle)   # a sample may have woken the engine since the last pass
+                except Exception as e:
+                    if megatron:   # the resume of a paused step stopped part-way
                         raise await _fail_model(handle, _last_line(e), "apply_optimizer_step") from e
-                    phases["train"] = time.time() - _t
-
-                    logger.info(
-                        "policy.train() result: loss=%s, grad_norm=%s, keys=%s, mb_metrics=%s",
-                        train_result.get("loss"), train_result.get("grad_norm"),
-                        list(train_result.keys()),
-                        {k: v for k, v in train_result.get("all_mb_metrics", {}).items()},
-                    )
-
-                    grad_norm = float(train_result["grad_norm"])
-                    if not math.isfinite(grad_norm):
-                        if megatron:
-                            raise await _fail_model(
-                                handle, f"policy.train returned grad norm {grad_norm}", "apply_optimizer_step")
-                        # The DTensor worker took no step on this norm and zeroed the gradients: the
-                        # weights and their version stay and no refit is owed. The engine this step
-                        # put to sleep wakes with the weights it holds; left asleep, the next sample
-                        # never returns (read 2026-12-09: none in 300 s).
-                        if handle.policy_generation is not None and not handle.debug_train_only:
-                            await asyncio.to_thread(_wake_generation_stale, handle.policy,
-                                                    handle.policy_generation, handle.colocated_inference)
-                            if handle.colocated_inference:
-                                handle.training_resident = False   # the wake offloaded the policy
-                        raise NonFiniteGradNorm(grad_norm)
-
-                    # BUG-015: weights advanced — the version bumps so pinned
-                    # samplers (e.g. DPO's frozen reference) stop matching the
-                    # live engine; it bumps AFTER the swap (D16).
-                    _t = time.time()
-                    await _advance_weights(handle)
-                    phases["refit"] = time.time() - _t
-
-                    # Transition back to generation_ready — sampling can now
-                    # call generate() directly without offload/refit overhead.
-                    async with handle._generation_state_lock:
+                    await _drop_step(handle, "apply_optimizer_step")
+                    raise BackendError(
+                        f"the optimizer step was not taken: the workers could not be taken for it "
+                        f"({_last_line(e)}); its forward_backward calls are dropped",
+                        backend="nemo_rl", operation="apply_optimizer_step") from e
+                try:
+                    grad_norm = await asyncio.to_thread(_finish_step, handle.policy)
+                except Exception as e:
+                    raise await _fail_model(handle, _last_line(e), "apply_optimizer_step") from e
+                if not math.isfinite(grad_norm):
+                    if megatron:
+                        raise await _fail_model(
+                            handle, f"finish_train_step returned grad norm {grad_norm}", "apply_optimizer_step")
+                    # The DTensor worker took no step on this norm: the weights and their version stay and
+                    # no refit is owed. The engine the step put to sleep wakes with the weights it holds.
+                    await _wake_with_current_weights(handle)
+                    raise NonFiniteGradNorm(grad_norm)
+                # BUG-015: weights advanced — the version bumps so pinned samplers stop matching the
+                # live engine; it bumps AFTER the swap.
+                await _advance_weights(handle)
+                async with handle._generation_state_lock:
+                    handle.generation_state = "generation_ready"
+            finally:
+                handle.step = None
+                async with handle._generation_state_lock:
+                    # The exits above wake the engine themselves; one that reaches here still training_ready
+                    # is a refit or a wake that raised. A failed model keeps "training_ready": no sample is
+                    # admitted to its killed engine.
+                    if handle.generation_state == "training_ready" and handle.failure is None:
+                        logger.warning("apply_optimizer_step's refit failed for %s — resetting "
+                                       "generation_state to generation_ready", handle.model_id)
                         handle.generation_state = "generation_ready"
-                finally:
-                    # If training failed before refit, reset state so sampling
-                    # doesn't get permanently stuck in training_ready.
-                    async with handle._generation_state_lock:
-                        # a failed model keeps "training_ready": no sample is admitted to its killed engine
-                        if handle.generation_state == "training_ready" and handle.failure is None:
-                            logger.warning(
-                                "apply_optimizer_step failed before refit for %s "
-                                "— resetting generation_state to generation_ready",
-                                handle.model_id,
-                            )
-                            handle.generation_state = "generation_ready"
-
-            # policy.train() returns the loss summed over the datums: read at DP 2 and 4 on both workers
-            # (tests/gpu/test_nemo_rl_reported_metrics.py). Hypothesis: the same holds at CP above 1.
-            result = self.converter.backend_to_forward_backward_result(
-                train_result, [], loss_fn=handle.loss_fn_name,
-            )
-
-            # Extract per-sample training logprobs from curr_logprobs [B, S-1].
-            # curr_logprobs are computed on pre-optimizer weights (correct KL semantics).
-            # Use token_mask to extract response-only logprobs matching Miles format.
-            _t = time.time()
-            curr_logprobs = train_result.get("curr_logprobs")
-            if curr_logprobs is None:
-                # both losses emit them; none back means the policy worker dropped them
-                raise BackendError(f"policy.train returned no curr_logprobs for {handle.loss_fn_name}: "
-                                   "the step's loss_fn_outputs would be empty", backend="nemo_rl",
-                                   operation="optim_step")
-            loss_fn_outputs = _extract_loss_fn_outputs(curr_logprobs, all_data, original_size)
-            phases["extract"] = time.time() - _t
-            logger.info(
-                "optim_step phases (s): %s",
-                {k: round(v, 3) for k, v in phases.items()},
-            )
-
-            metrics = dict(result.get("metrics", {}))
-            if handle.loss_fn_name in _CLIPPED_LOSS_FNS:
-                metrics.update(clip_metrics(clip_thresholds(handle.loss_fn_name, step_loss_config)))
-
             return {
                 "success": True,
-                "grad_norm": result.get("grad_norm", 0.0),
+                "grad_norm": grad_norm,
                 "learning_rates": [],
                 "model_id": handle.model_id,
-                "metrics": metrics,
-                "loss_fn_outputs": loss_fn_outputs,
+                "metrics": {},   # the service copies grad_norm in; the loss came with each forward_backward
+                "loss_fn_outputs": [],
                 # A4 ver(S): post-step version state for driver-side accounting
                 "weight_version": handle.weight_version,
                 "generation_synced_version": handle.generation_synced_version,
             }
-
         except BackendError:
             raise
         except NonFiniteGradNorm as e:
@@ -637,15 +424,15 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
 
     async def _update_inference_weights(self, handle: NemoRLHandle) -> None:
         """Sync weights between training policy and inference engine."""
+        _refuse_with_step_open(handle, "update_inference_weights")
         try:
             if handle.policy_generation is not None:
-                async with handle._training_lock:
-                    await _take_engine_for_training(handle)
-                    await _refit(handle)
-                    if handle.colocated_inference:
-                        handle.training_resident = False  # refit offloaded the policy
-                    async with handle._generation_state_lock:
-                        handle.generation_state = "generation_ready"
+                await _take_engine_for_training(handle)
+                await _refit(handle)
+                if handle.colocated_inference:
+                    handle.training_resident = False  # refit offloaded the policy
+                async with handle._generation_state_lock:
+                    handle.generation_state = "generation_ready"
         except Exception as e:
             raise BackendError(
                 str(e), backend="nemo_rl", operation="update_inference_weights",
@@ -670,28 +457,24 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
             local_path = str(root)
 
             weights_path = f"{local_path}/weights"
-            # Only the DTensor v2 worker takes a save format; Policy.save_checkpoint
-            # refuses one for the Megatron worker, which writes its own format.
-            save_format = ({} if handle.config["policy"]["megatron_cfg"]["enabled"]
-                           else {"checkpointing_cfg": handle.config["checkpointing"]})
-
             # Optimizer state rides beside the weights so load_weights(optimizer=true)
             # can restore it; LoRA moments are small. The save reads the training
             # state: after a refit it is offloaded, and the Megatron worker's offload
             # frees its parameter buffers (megatron.core ParamAndGradBuffer.offload_to_cpu
             # resizes their storage to 0), so make it resident first, as forward() does
             # and as NeMo RL's GRPO loop does (prepare_for_training before save_checkpoint).
-            async with handle._training_lock:
-                await _take_engine_for_training(handle)
-                if not handle.training_resident:
-                    await asyncio.to_thread(handle.policy.prepare_for_training)
-                    handle.training_resident = True
-                await asyncio.to_thread(
-                    handle.policy.save_checkpoint,
-                    weights_path=weights_path,
-                    optimizer_path=f"{local_path}/optimizer",
-                    **save_format,
-                )
+            await _take_workers(handle)
+            # Not a final checkpoint: only the client knows when training ends, and the flag matters
+            # only to a format that consolidates at the end, which the builder does not ask for.
+            await asyncio.to_thread(
+                handle.policy.save_checkpoint,
+                weights_path=weights_path,
+                optimizer_path=f"{local_path}/optimizer",
+                is_final_checkpoint=False,
+            )
+            # The Automodel worker writes through an async checkpointer: the files are complete only
+            # after this (Policy.save_checkpoint's docstring); the export below reads them.
+            await asyncio.to_thread(handle.policy.finalize_async_save)
 
             # LoRA runs write the PEFT pair under <weights>/model; publish it
             # as the cross-backend interchange artifact (specs/007 §2.1).
@@ -719,6 +502,8 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
     async def _load_checkpoint(self, handle: NemoRLHandle, root: Path, optimizer: bool) -> None:
         import os
 
+        # the open step's gradients were taken at the weights this load would replace
+        _refuse_with_step_open(handle, "load_checkpoint")
         try:
             local_path = str(root)
             weights_path = _stage_foreign_adapter(local_path)
@@ -740,17 +525,16 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
                 # parameters sit on CPU; the refit streams DTensors and needs
                 # them on GPU (all_gather has no CPU backend). Same sequence as
                 # after an optimizer step: drain, prepare_for_training, refit.
-                async with handle._training_lock:
-                    await _quiesce_generation(handle)
-                    if not handle.training_resident:
-                        await asyncio.to_thread(handle.policy.prepare_for_training)
-                        handle.training_resident = True
-                    logger.info("Refitting policy generation after checkpoint load for %s", handle.model_id)
-                    await _refit(handle)
-                    if handle.colocated_inference:
-                        handle.training_resident = False  # the refit offloaded the policy
-                    async with handle._generation_state_lock:
-                        handle.generation_state = "generation_ready"
+                await _quiesce_generation(handle)
+                if not handle.training_resident:
+                    await asyncio.to_thread(handle.policy.prepare_for_training)
+                    handle.training_resident = True
+                logger.info("Refitting policy generation after checkpoint load for %s", handle.model_id)
+                await _refit(handle)
+                if handle.colocated_inference:
+                    handle.training_resident = False  # the refit offloaded the policy
+                async with handle._generation_state_lock:
+                    handle.generation_state = "generation_ready"
             else:
                 handle.training_resident = False  # loaded state may not be GPU-resident
                 async with handle._generation_state_lock:
@@ -804,18 +588,14 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
 
     async def _tear_down(self, handle: NemoRLHandle) -> None:
         try:
-            # Warn and discard pending buffered data on deletion.
-            if handle.data_buffer:
-                logger.warning(
-                    "Deleting model %s with %d buffered microbatches "
-                    "(data will be discarded without training)",
-                    handle.model_id, len(handle.data_buffer),
-                )
-                handle.data_buffer.clear()
+            # The open step's gradients go with the workers.
+            if handle.step is not None:
+                logger.warning("Deleting model %s with a step open (%d rows untrained)",
+                               handle.model_id, handle.step.rows)
+                handle.step = None
 
             # No sample may be mid-flight on an engine being torn down.
-            async with handle._training_lock:
-                await _drain_samples(handle)
+            await _drain_samples(handle)
 
             try:
                 if handle.policy is not None:
@@ -954,9 +734,9 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
     async def _run_reference_logprobs(
         self, h: "NemoRLHandle", prompts: List[List[int]],
     ) -> List[List[Optional[float]]]:
-        """One batched frozen-reference logprob pass. GPU lifecycle mirrors
-        forward(): sleep vLLM -> prepare_for_training -> compute, NO refit
-        (read-only; next generate() re-wakes via the safety net)."""
+        """One batched frozen-reference logprob pass. It runs on the model's scheduler as forward() does,
+        also inside an open step (the workers swap the reference weights in and out and leave the
+        gradients alone), and like forward() it leaves the engine asleep for the next sample to wake."""
         import torch
         from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
@@ -977,11 +757,8 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
         mbs = h.config["policy"]["train_micro_batch_size"]
         data = await asyncio.to_thread(_maybe_pad_batch, data, dp_size, mbs, None)
 
-        async with h._training_lock:
-            await _take_engine_for_training(h)
-            await asyncio.to_thread(h.policy.prepare_for_training)
-            _ensure_dyn_mb_budget(h, data)
-            out = await asyncio.to_thread(h.policy.get_reference_policy_logprobs, data)
+        out = await h.scheduler.submit_barrier(
+            lambda: _logprob_pass(h, h.policy.get_reference_policy_logprobs, data))
 
         ref = out["reference_logprobs"]  # [B_padded, S]; row t = logprob(token_t | <t)
         results: List[List[Optional[float]]] = []
@@ -999,11 +776,11 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
 
     async def _run_pass(self, handle: NemoRLHandle, key: PassKey, payloads: List[Any]) -> List[Any]:
         """Runs a pass the scheduler hands over. Its admission joins nothing, so a run holds one request and a
-        refusal fails that request alone. The buffer's refusals (full, other fields, other loss) run
-        here, not before the submit: they read the buffer, which only the scheduler's worker touches."""
+        refusal fails that request alone. The open step's refusals (its cap, another loss, a failed step)
+        run here, not before the submit: they read the step, which only the scheduler's worker touches."""
         if key.kind == "forward":
-            return [await _forward_pass(handle, p) for p in payloads]
-        return [_buffer(handle, key, p) for p in payloads]
+            return [await _logprob_pass(handle, handle.policy.get_logprobs, p) for p in payloads]
+        return [await _train_pass(handle, key, p, self.config.step_row_cap) for p in payloads]
 
     async def close(self) -> None:
         for scheduler in list(self._schedulers):
@@ -1024,146 +801,291 @@ async def _nothing() -> None:
     pass
 
 
-async def _forward_pass(handle: NemoRLHandle, batched_data: Any) -> Any:
-    # Take the engine away from sampling (drain, then sleep the colocated vLLM to
-    # free GPU memory). Left training_ready so a later sample wakes the engine
-    # first (weights still in sync: that wake needs no refit). _training_lock keeps
-    # the sampling path's wake and refit off the workers mid-pass.
-    async with handle._training_lock:
-        await _take_engine_for_training(handle)
-        # prepare_for_training(), not prepare_for_lp_inference(): the latter moves the Megatron
-        # worker's grad buffers to CPU (and its optimizer under offload_optimizer_for_logprob, which
-        # the builder turns off), a round trip the next step pays back. train vs eval mode gives
-        # identical logprobs (no dropout).
-        if not handle.training_resident:
-            await asyncio.to_thread(handle.policy.prepare_for_training)
-            handle.training_resident = True
-        _ensure_dyn_mb_budget(handle, batched_data)
-        return await asyncio.to_thread(handle.policy.get_logprobs, batched_data)
+async def _logprob_pass(handle: NemoRLHandle, logprobs_of: Callable[[Any], Any], batch: Any) -> Any:
+    """A read-only pass on the workers: `logprobs_of(batch)`. It leaves the engine training_ready, so a
+    later sample wakes it first (weights still in sync: that wake needs no refit)."""
+    await _take_workers(handle)
+    _ensure_dyn_mb_budget(handle, batch)
+    return await asyncio.to_thread(logprobs_of, batch)
 
 
-def _buffer(handle: NemoRLHandle, key: PassKey, batched_data: Any) -> int:
-    """Append one forward_backward's batch to the deferred buffer; the buffer's length after it."""
-    loss_fn = key.loss_fn
-    loss_fn_config = dict(key.loss_fn_config)
-    # Bound the buffer: unbounded growth would hold every batch until a step
-    if len(handle.data_buffer) >= handle.max_buffer_size:
+@dataclass
+class OpenStep:
+    """A step open on the workers: its loss, fixed at begin_train_step, its row cap (the gbs it opened with), and
+    what its forward_backward calls trained."""
+
+    loss_fn_name: str
+    loss_fn_config: Dict[str, float]
+    row_cap: int
+    rows: int = 0               # rows sent, padding included: the workers count them against the cap
+    valid_tokens: float = 0.0   # the count the workers' finish divides by (_valid_tokens)
+
+
+@dataclass
+class StepRows:
+    """One train_microbatch's row outputs and each row's input length, in the order of the rows sent; padding
+    rows come last."""
+
+    logprobs: List[Any]                # per row, [S_max - 1]
+    loss: List[float]
+    clamped: Optional[List[float]]     # per row; None under cross_entropy, which has no ratio to clamp
+    input_lengths: List[int]
+
+
+def _row_cap(h: NemoRLHandle, cap: int) -> int:
+    """`cap` rounded down to the rows one dispatch aligns to (DP x MBS): begin_train_step refuses a gbs
+    that is not a multiple of it."""
+    mbs = h.config["policy"]["train_micro_batch_size"]
+    align = h.train_dp * mbs
+    if cap < align:
         raise BackendError(
-            f"Buffer full: {len(handle.data_buffer)} microbatches buffered "
-            f"(max_buffer_size={handle.max_buffer_size}). "
-            f"Call apply_optimizer_step() to flush the buffer.",
-            backend="nemo_rl",
-            operation="forward_backward",
-        )
+            f"NEMORL_STEP_ROW_CAP={cap} is below one dispatch of {align} rows ({h.train_dp} data-parallel ranks "
+            f"x micro-batch {mbs})", backend="nemo_rl", operation="forward_backward")
+    return cap // align * align
 
-    # Every buffered batch carries the same fields: the step concatenates them
-    if handle.data_buffer:
-        existing_keys = set(handle.data_buffer[0].keys())
-        new_keys = set(batched_data.keys())
-        if existing_keys != new_keys:
-            raise BackendError(
-                f"Microbatch field mismatch: buffered has {sorted(existing_keys)}, "
-                f"new batch has {sorted(new_keys)}",
-                backend="nemo_rl",
-                operation="forward_backward",
-            )
 
-    # One loss configuration per optimizer step: the buffer trains as
-    # a single policy.train() call, so a differing config cannot be honoured.
-    if handle.data_buffer and (handle.loss_fn_name, handle.loss_fn_config or {}) != (loss_fn, loss_fn_config):
+def _valid_tokens(batch: Any) -> float:
+    """The token count the workers' finish divides the step by and refuses at 0 (`local_counts` of NeMo RL's
+    `ObjectiveReduction`): token_mask past position 0, weighted by sample_mask."""
+    return float((batch["token_mask"][:, 1:].sum(-1) * batch["sample_mask"]).sum())
+
+
+async def _train_pass(handle: NemoRLHandle, key: PassKey, batched_data: Any, row_cap: int) -> StepRows:
+    """One forward_backward on the model's open step, opening it first when there is none. Refused before
+    anything trains, the step left as it was: a step a failed call aborted, another loss than the step's, a
+    call past the row cap."""
+    loss_fn, loss_fn_config = key.loss_fn, dict(key.loss_fn_config)
+    if handle.step_refusal is not None:
+        raise BackendError(handle.step_refusal, backend="nemo_rl", operation="forward_backward")
+    step = handle.step
+    # One loss per step: begin_train_step fixes it on the workers.
+    if step is not None and (step.loss_fn_name, step.loss_fn_config) != (loss_fn, loss_fn_config):
         raise BackendError(
-            f"loss mismatch within one optimizer step: buffered "
-            f"{handle.loss_fn_name!r} {handle.loss_fn_config or {}}, new {loss_fn!r} {loss_fn_config}",
-            backend="nemo_rl", operation="forward_backward",
-        )
-    handle.data_buffer.append(batched_data)
-    buffer_len = len(handle.data_buffer)
-    # Store loss_fn name + config for apply_optimizer_step()
-    handle.loss_fn_name = loss_fn
-    handle.loss_fn_config = dict(loss_fn_config) if loss_fn_config else None
+            f"loss mismatch within one optimizer step: open step has {step.loss_fn_name!r} "
+            f"{step.loss_fn_config}, new {loss_fn!r} {loss_fn_config}",
+            backend="nemo_rl", operation="forward_backward")
+    mbs = handle.config["policy"]["train_micro_batch_size"]
+    batch = await asyncio.to_thread(_maybe_pad_batch, batched_data, handle.train_dp, mbs, handle.image_preprocessor)
+    cap = _row_cap(handle, row_cap) if step is None else step.row_cap
+    used = 0 if step is None else step.rows
+    if used + batch.size > cap:
+        raise BackendError(
+            f"this forward_backward's {batch.size} rows (padded to DP x MBS) would take the open optimizer step "
+            f"past its cap of {cap} rows (NEMORL_STEP_ROW_CAP); {used} rows are in it: send optim_step first",
+            backend="nemo_rl", operation="forward_backward")
+    if step is None:
+        step = await _open_step(handle, loss_fn, loss_fn_config, cap)
+    _ensure_dyn_mb_budget(handle, batch)
+    try:
+        await _take_workers(handle)   # a sample may have woken the engine since the step's last pass
+        rows = await asyncio.to_thread(_train_microbatch, handle.policy, batch)
+    except Exception as e:
+        if handle.config["policy"]["megatron_cfg"]["enabled"]:
+            raise await _fail_model(handle, _last_line(e), "forward_backward") from e
+        raise await _abort_failed_step(handle, e) from e
+    step.rows += batch.size
+    step.valid_tokens += _valid_tokens(batch)
+    return rows
 
-    return buffer_len
+
+async def _open_step(handle: NemoRLHandle, loss_fn: str, loss_fn_config: Dict[str, float], cap: int) -> OpenStep:
+    """Take the workers and open the step on them. A begin that raises on the Megatron worker fails the model:
+    it changes the model's hooks before it records the step."""
+    await _take_workers(handle)
+    loss = _step_loss_fn(handle, loss_fn, loss_fn_config)
+    try:
+        await asyncio.to_thread(_begin_step, handle.policy, loss, cap,
+                                handle.config["policy"]["train_micro_batch_size"])
+    except Exception as e:
+        if handle.config["policy"]["megatron_cfg"]["enabled"]:
+            raise await _fail_model(handle, _last_line(e), "forward_backward") from e
+        raise await _abort_failed_step(handle, e) from e   # a rank that recorded the step before another raised keeps it
+    handle.step = OpenStep(loss_fn, loss_fn_config, cap)
+    return handle.step
 
 
-def _step_loss_fn(h: NemoRLHandle, step_loss_config: Optional[Dict[str, float]]):
+async def _abort_failed_step(handle: NemoRLHandle, error: Exception) -> BackendError:
+    """A forward_backward failed in the DTensor workers: abort the step and record why, so the client's later
+    calls of that step are refused until its optim_step clears the record. Returns the error to raise."""
+    reason = (f"a forward_backward of this optimizer step failed in the workers ({_last_line(error)}); the step "
+              f"was aborted and its gradients dropped: send optim_step to clear it")
+    handle.step_refusal = reason   # before the drop: its wake may raise, and the step is gone by then
+    await _drop_step(handle, "forward_backward")
+    return BackendError(reason, backend="nemo_rl", operation="forward_backward")
+
+
+async def _drop_step(handle: NemoRLHandle, operation: str) -> None:
+    """End the open step with no update: abort it on the workers, which drops its gradients, and wake a
+    colocated engine with the weights it holds. An abort that raises fails the model: the workers' step state
+    is then unknown."""
+    try:
+        await asyncio.to_thread(_abort_step, handle.policy)
+    except Exception as e:
+        raise await _fail_model(handle, f"abort_train_step failed: {_last_line(e)}", operation) from e
+    handle.step = None
+    await _wake_with_current_weights(handle)
+
+
+def _refuse_with_step_open(handle: NemoRLHandle, operation: str) -> None:
+    """Refuse an operation that replaces the weights or refits the engine while a step is open: the step's
+    gradients were taken at the weights it holds, and a refit offloads the policy the step trains on."""
+    if handle.step is not None:
+        raise BackendError(
+            f"{operation} is refused while an optimizer step is open ({handle.step.rows} rows trained since the "
+            f"last optim_step): send optim_step first", backend="nemo_rl", operation=operation)
+
+
+async def _wake_with_current_weights(handle: NemoRLHandle) -> None:
+    """Wake the engine a step put to sleep with the weights it holds (no update was applied). A sample may
+    have woken it already."""
+    if handle.generation_state == "generation_ready":
+        return
+    if handle.policy_generation is not None and not handle.debug_train_only:
+        await asyncio.to_thread(_wake_generation_stale, handle.policy,
+                                handle.policy_generation, handle.colocated_inference)
+        if handle.colocated_inference:
+            handle.training_resident = False   # the wake offloaded the policy
+    async with handle._generation_state_lock:
+        handle.generation_state = "generation_ready"
+
+
+def _begin_step(policy, loss_fn, gbs: int, mbs: int) -> None:
+    import ray
+    ray.get(policy.worker_group.run_all_workers_single_data("begin_train_step", loss_fn=loss_fn, gbs=gbs, mbs=mbs))
+
+
+def _abort_step(policy) -> None:
+    import ray
+    ray.get(policy.worker_group.run_all_workers_single_data("abort_train_step"))
+
+
+def _finish_step(policy) -> float:
+    """finish_train_step on every worker; the step's gradient norm, read from the first worker as
+    Policy.train reads it."""
+    import ray
+    results = ray.get(policy.worker_group.run_all_workers_single_data("finish_train_step"))
+    return float(results[0]["grad_norm"])
+
+
+def _train_microbatch(policy, batch) -> StepRows:
+    """Shard `batch` over DP as Policy.train shards a step's batch, run train_microbatch on every worker and
+    join the row outputs in `batch` order: dynamic batching sorts the rows by length before it shards them."""
+    from nemo_rl.algorithms.loss.interfaces import CURR_LOGPROBS_KEY
+    from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+    from .loss_config import ROW_CLAMPED, ROW_LOSS
+
+    dp = policy.data_parallel_size
+    if policy.use_dynamic_batches:
+        policy.dynamic_batching_args["max_tokens_per_microbatch"] = policy.cfg["dynamic_batching"]["train_mb_tokens"]
+        shards, sorted_indices = batch.shard_by_batch_size(dp, batch_size=batch.size,
+                                                           dynamic_batching_args=policy.dynamic_batching_args)
+    else:
+        shards, sorted_indices = batch.shard_by_batch_size(dp, batch_size=batch.size), None
+    futures = policy.worker_group.run_all_workers_sharded_data(
+        "train_microbatch", data=shards, in_sharded_axes=["data_parallel"],
+        replicate_on_axes=["context_parallel", "tensor_parallel", "pipeline_parallel"],
+        output_is_replicated=["context_parallel", "tensor_parallel", "pipeline_parallel"])
+    joined: Dict[str, List[Any]] = {}
+    for shard_rows in policy.worker_group.get_all_worker_results(futures):   # one per DP rank, in rank order
+        for name, rows in shard_rows.items():
+            joined.setdefault(name, []).extend(rows)
+    outputs = BatchedDataDict(joined)
+    if sorted_indices is not None:
+        outputs.reorder_data(sorted_indices)   # as Policy.get_logprobs undoes the same sort
+    return StepRows(logprobs=outputs[CURR_LOGPROBS_KEY], loss=outputs[ROW_LOSS],
+                    clamped=outputs[ROW_CLAMPED] if ROW_CLAMPED in outputs else None,
+                    input_lengths=batch["input_lengths"].tolist())
+
+
+def _step_loss_fn(h: NemoRLHandle, loss_fn: str, loss_fn_config: Dict[str, float]):
     """The loss object for this optimizer step. ppo and cispo always rebuild the
     pure-sum PG loss with the call's clip range (Tinker's per-loss defaults when
     the call sends none); h.loss_fn is the unclipped importance_sampling loss."""
-    if h.loss_fn_name == "cross_entropy":
+    if loss_fn == "cross_entropy":
         # Pure-sum CE (Tinker contract), not NeMo RL's mean-normalized NLLLossFn
         # (BUG-015). Ships to Ray workers by reference (training is pip
         # install -e'd, so importable in the shared venv on server + workers).
         from .losses import TinkerSumCELoss
         return TinkerSumCELoss()
-    if h.loss_fn_name in _CLIPPED_LOSS_FNS:
+    if loss_fn in _CLIPPED_LOSS_FNS:
         from .losses import TinkerSumPGLoss
-        low, high = clip_thresholds(h.loss_fn_name, step_loss_config)
+        low, high = clip_thresholds(loss_fn, loss_fn_config)
         return TinkerSumPGLoss({
             **h.config["loss_fn"],
             "ratio_clip_min": 1.0 - low,
             "ratio_clip_max": high - 1.0,
             # NeMo RL's CISPO: -A * sg(clip(r, 1 - ratio_clip_min, 1 + ratio_clip_max)) * logp
-            "use_cispo": h.loss_fn_name == "cispo",
+            "use_cispo": loss_fn == "cispo",
         })
     return h.loss_fn  # TinkerSumPGLoss (importance_sampling, bounds that cannot bind)
 
 
 async def _ensure_generation_ready(handle: NemoRLHandle) -> None:
-    """Ensure the handle is ready for generation.
-
-    Fast path (normal case): generation_state is already "generation_ready"
-    after model init or after apply_optimizer_step refit — returns immediately.
-
-    Safety net: if "training_ready" (e.g. pipelined SFT eval while prior
-    optim_step is still running), wait for the training lock before refitting.
-    Attempting refit while policy.train() is active deadlocks because both
-    compete for the same Ray GPU workers.
-    """
+    """Return with the engine awake. One that sleeps (a pass took its GPUs) is woken by a barrier on the
+    model's scheduler, in arrival order with the model's passes: a wake or refit beside a pass deadlocks,
+    both calling the same Ray workers (BUG-010)."""
     async with handle._generation_state_lock:
         if handle.generation_state == "generation_ready":
             return
+    await handle.scheduler.submit_barrier(lambda: _wake_engine(handle))
 
-    # Must wait for any in-progress training to complete before refitting.
-    # The _training_lock gates the GPU lifecycle: sleep vLLM → train → refit.
-    # Without this, refit calls ray.get() on GPU workers busy with policy.train(),
-    # causing a deadlock (BUG-010: pipelined SFT hang at eval boundary).
-    logger.info(
-        "Generation requested in training_ready state for %s — "
-        "waiting for in-progress training to complete",
-        handle.model_id,
-    )
-    async with handle._training_lock:
-        if handle.failure is not None:   # the step this sample waited for failed the model: its engine is gone
-            raise ModelFailed(handle.failure, backend="nemo_rl", operation="sample")
-        # Re-check: training may have completed and already set generation_ready
-        async with handle._generation_state_lock:
-            if handle.generation_state == "generation_ready":
-                return
-            in_sync = handle.generation_synced_version == handle.weight_version
-            logger.warning(
-                "Generation requested with the engine asleep for %s — %s",
-                handle.model_id,
-                "waking it (weights already in sync)" if in_sync else "performing refit",
-            )
 
-        # Training has released GPU resources. A forward-only pass left the
-        # engine asleep with current weights: wake it (a refit here trips
-        # stale DTensor sharding). After an un-refit optimizer step: refit.
-        if in_sync:
-            await asyncio.to_thread(
-                _wake_generation_stale,
-                handle.policy,
-                handle.policy_generation,
-                handle.colocated_inference,
-            )
-        else:
-            await _refit(handle)
-            handle.generation_synced_version = handle.weight_version
-        if handle.colocated_inference:
-            handle.training_resident = False  # the policy was offloaded either way
+async def _wake_engine(handle: NemoRLHandle) -> None:
+    """Give the GPUs back to the engine. Runs on the model's scheduler. With no step open: a wake when
+    the engine holds the trainer's weights (a forward-only pass left it asleep; a refit here trips stale
+    DTensor sharding), a refit otherwise. Inside an open step the engine wakes with the weights it holds
+    and the step's gradients are kept (_pause_step); the next pass takes the workers back."""
+    if handle.generation_state == "generation_ready":   # an earlier sample's wake
+        return
+    behind = handle.weight_version - handle.generation_synced_version
+    if handle.step is not None:
+        await _pause_step(handle, handle.step, behind)
+    elif behind == 0:
+        logger.info("Waking the engine of %s (weights in sync)", handle.model_id)
+        await asyncio.to_thread(_wake_generation_stale, handle.policy, handle.policy_generation,
+                                handle.colocated_inference)
+    else:
+        logger.warning("Refitting the engine of %s for a sample (engine v%d, trainer v%d)", handle.model_id,
+                       handle.generation_synced_version, handle.weight_version)
+        await _refit(handle)
+        handle.generation_synced_version = handle.weight_version
+    if handle.colocated_inference:
+        handle.training_resident = False  # the policy was offloaded either way
+    async with handle._generation_state_lock:
+        handle.generation_state = "generation_ready"
 
-        async with handle._generation_state_lock:
-            handle.generation_state = "generation_ready"
+
+async def _pause_step(handle: NemoRLHandle, step: "OpenStep", behind: int) -> None:
+    """Wake the engine inside the open step, keeping the step's gradients for its next pass.
+
+    The DTensor worker keeps them in `param.grad`, which its offload moves with the model. The Megatron
+    worker's offload frees its gradient buffers, so that worker pauses the step instead: parameters and
+    optimizer state to the CPU, gradients left on the GPU. Its buffers hold trainable parameters only, so
+    with LoRA they are adapter-sized; without LoRA they are the size of the model, and the sample is refused.
+    A refit is refused inside a step (it offloads what the step trains on), so an engine further behind
+    the trainer than `staleness_k` refuses the sample too."""
+    policy_cfg = handle.config["policy"]
+    if behind > handle.staleness_k:
+        raise BackendError(
+            f"the engine is {behind} version(s) behind the trainer and cannot refit while an optimizer step is "
+            f"open ({step.rows} rows trained since the last optim_step): send optim_step first",
+            backend="nemo_rl", operation="sample")
+    if not policy_cfg["megatron_cfg"]["enabled"]:
+        await asyncio.to_thread(_wake_generation_stale, handle.policy, handle.policy_generation,
+                                handle.colocated_inference)
+        return
+    if not policy_cfg["megatron_cfg"]["peft"]["enabled"]:
+        raise BackendError(
+            "a sample inside an open optimizer step is not served by the Megatron worker without LoRA (the "
+            "step's gradients, the size of the model, would stay on the GPU beside the engine): send "
+            "optim_step first", backend="nemo_rl", operation="sample")
+    await asyncio.to_thread(_pause_megatron_step, handle.policy, handle.policy_generation)
+
+
+def _pause_megatron_step(policy, policy_generation) -> None:
+    import ray
+    ray.get(policy.worker_group.run_all_workers_single_data("pause_train_step_with_offloading"))
+    policy_generation.prepare_for_generation()
 
 
 def _worker_server_roots(policy_generation: Any) -> tuple:
@@ -1184,34 +1106,59 @@ def _worker_server_roots(policy_generation: Any) -> tuple:
 
 @asynccontextmanager
 async def _sampling_slot(handle: NemoRLHandle):
-    """Admit one sample to a ready engine and count it while it runs.
-
-    The readiness check and the increment happen under the same lock, so a
-    training op flipping the state (_quiesce_generation) either sees this
-    sample counted, and waits for it, or excludes it, and it waits on
-    _training_lock in _ensure_generation_ready. No sample reaches an engine
-    that is being put to sleep.
-    """
-    while True:
-        await _ensure_generation_ready(handle)
-        async with handle._generation_state_lock:
-            if handle.generation_state == "generation_ready":
-                handle.in_flight_samples += 1
-                handle._samples_drained.clear()
-                break
+    """Admit one sample to an awake engine and count it while it runs. A pass that takes the engine
+    (_drain_samples) waits for the count, so no sample reaches an engine that is being put to sleep."""
+    await _register_sample(handle)
     try:
         yield
     finally:
         async with handle._generation_state_lock:
-            handle.in_flight_samples -= 1
-            if handle.in_flight_samples == 0:
-                handle._samples_drained.set()
+            _uncount_sample(handle)
+
+
+async def _register_sample(handle: NemoRLHandle) -> None:
+    """Count one sample in flight on an awake engine. One that finds the engine asleep wakes it on the
+    model's scheduler, in arrival order with the model's passes, and is counted in the same barrier, so
+    the next pass waits for it. A sample cancelled while it waits is skipped by the scheduler; one
+    cancelled while its wake runs is not counted, or gives its count back: a count with no sample behind
+    it would keep every later pass waiting."""
+    async with handle._generation_state_lock:
+        if handle.generation_state == "generation_ready":
+            _count_sample(handle)
+            return
+    gave_up = counted = False
+
+    async def wake() -> None:
+        nonlocal counted
+        await _wake_engine(handle)
+        if gave_up:   # the caller was cancelled during the wake
+            return
+        _count_sample(handle)
+        counted = True
+
+    try:
+        await handle.scheduler.submit_barrier(wake)
+    except asyncio.CancelledError:
+        gave_up = True
+        if counted:   # the wake ended just before the cancel reached this task
+            _uncount_sample(handle)
+        raise
+
+
+def _count_sample(handle: NemoRLHandle) -> None:
+    handle.in_flight_samples += 1
+    handle._samples_drained.clear()
+
+
+def _uncount_sample(handle: NemoRLHandle) -> None:
+    handle.in_flight_samples -= 1
+    if handle.in_flight_samples == 0:
+        handle._samples_drained.set()
 
 
 async def _drain_samples(handle: NemoRLHandle) -> None:
-    """Stop admitting samples and wait for the admitted ones to return.
-    Callers hold _training_lock. The wait is bounded by the in-flight
-    samples' own max_tokens, or by their cancel."""
+    """Stop admitting samples and wait for the admitted ones to return. The wait is bounded by the
+    in-flight samples' own max_tokens, or by their cancel."""
     async with handle._generation_state_lock:
         handle.generation_state = "training_ready"
         in_flight = handle.in_flight_samples
@@ -1226,8 +1173,7 @@ async def _drain_samples(handle: NemoRLHandle) -> None:
 async def _quiesce_generation(handle: NemoRLHandle) -> None:
     """Take the engine away from sampling: drain, then sleep the colocated
     engine. vLLM neither queues nor rejects a request that arrives while it
-    sleeps: it schedules it against offloaded weights. Callers hold
-    _training_lock."""
+    sleeps: it schedules it against offloaded weights."""
     await _drain_samples(handle)
     if handle.policy_generation is not None and handle.colocated_inference:
         await asyncio.to_thread(handle.policy_generation.finish_generation)
@@ -1237,8 +1183,20 @@ async def _take_engine_for_training(handle: NemoRLHandle) -> None:
     """Colocated: the trainer needs the engine's GPUs, so quiesce. Split
     layout (D16): the engine keeps serving through the step and the refit;
     only load_checkpoint and delete_model drain."""
-    if handle.colocated_inference:
+    # an open step already holds the engine asleep, unless a sample woke it since
+    if handle.colocated_inference and (handle.step is None or handle.generation_state == "generation_ready"):
         await _quiesce_generation(handle)
+
+
+async def _take_workers(handle: NemoRLHandle) -> None:
+    """Give the GPUs to the trainer for one operation on the workers: take the engine, then make the policy
+    resident. prepare_for_training() also resumes a step a sample's wake paused. It serves a forward too,
+    not prepare_for_lp_inference(): that one moves the Megatron worker's grad buffers to the CPU, a round
+    trip the next step pays back, and train and eval mode give the same logprobs (no dropout)."""
+    await _take_engine_for_training(handle)
+    if not handle.training_resident:
+        await asyncio.to_thread(handle.policy.prepare_for_training)
+        handle.training_resident = True
 
 
 async def _refit(handle: NemoRLHandle) -> None:
@@ -1409,8 +1367,11 @@ def _last_line(error: Exception) -> str:
 async def _fail_model(handle: NemoRLHandle, reason: str, operation: str) -> ModelFailed:
     """Fail `handle`'s model for `reason`: record it on the handle, fail what waits in the model's
     scheduler and what is submitted later with ModelFailed, and release the workers. The caller is
-    the model's training operation in progress and raises the error returned here."""
+    the model's training operation in progress and raises the error returned here. The open step goes with
+    the workers."""
     handle.failure = reason
+    handle.step = None
+    handle.generation_state = "training_ready"   # no sample is admitted to the engine the release kills
     handle.scheduler.fail(lambda: ModelFailed(reason, backend="nemo_rl", operation="schedule"))
     logger.error("NeMo RL model %s failed: %s", handle.model_id, reason)
     try:
@@ -1565,16 +1526,6 @@ def _build_components(
     )
 
     return policy, policy_generation, cluster, inference_cluster, tokenizer, loss_fn, train_dp
-
-
-def _concatenate_batches(data_buffer: List) -> Any:
-    """Concatenate multiple BatchedDataDicts into one."""
-    from nemo_rl.distributed.batched_data_dict import BatchedDataDict
-
-    if len(data_buffer) == 1:
-        return data_buffer[0]
-
-    return BatchedDataDict.from_batches(data_buffer)
 
 
 def _refit_policy_generation(policy, policy_generation, colocated_inference: bool,
@@ -1820,37 +1771,3 @@ def _maybe_pad_batch(batch, dp_size: int, mbs: int, image_preprocessor=None):
                     batch[key].dim_to_pack,
                 )
     return batch
-
-
-def _extract_loss_fn_outputs(curr_logprobs, batched_data, original_size: int):
-    """Convert curr_logprobs [B, S-1] to per-sample loss_fn_outputs.
-
-    Returns datum-aligned FULL-LENGTH logprobs (Miles parity): position p holds
-    the logprob of target token x_p, length input_lengths[i]-1 == the wire
-    tensor length (mask/logprobs/advantages). Do NOT mask-compress — the
-    cookbook indexes these with a full-length action mask
-    (rl/metrics.py compute_kl_sample_train).
-    Only produces outputs for the first ``original_size`` samples (skips padding).
-
-    Returns:
-        List of dicts: [{"logprobs": {"data": [...], "shape": [N], "dtype": "float32"}}, ...]
-    """
-    input_lengths = batched_data.get("input_lengths") if hasattr(batched_data, "get") else None
-    loss_fn_outputs = []
-
-    for i in range(original_size):
-        lp_i = curr_logprobs[i]  # [S_max-1], right-padded; real values in [:seq_len-1]
-
-        if input_lengths is not None:
-            lp_i = lp_i[: int(input_lengths[i]) - 1]
-        response_lp = lp_i.cpu().tolist()
-
-        loss_fn_outputs.append({
-            "logprobs": {
-                "data": response_lp,
-                "shape": [len(response_lp)],
-                "dtype": "float32",
-            }
-        })
-
-    return loss_fn_outputs

@@ -124,8 +124,7 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
             raise ValueError(f"{train_gpus} GPU(s) not divisible by vLLM TP*PP={vllm_tp * vllm_pp} "
                              f"(NEMORL_INFERENCE_TP={self.cfg.inference_tp})")
 
-        # GBS = samples per train() call; grad-accum steps = GBS / (MBS * DP)
-        # bridge the gap. MBS=1 (the old default) is a measured perf bug at
+        # Micro-batches: MBS=1 (the old default) is a measured perf bug at
         # scale (specs/013 A5: 128 sequential single-sequence micro-batches
         # at global-pad width, 5.6x padding inflation, 103 s/step at 8B/TP2).
         # Default is NeMo RL dynamic batching (length-sorted, token-budgeted,
@@ -140,9 +139,9 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
         # sample-exceeds-budget assert.
         # NEMORL_TRAIN_MB_TOKENS: override base budget; 0 disables dynamic
         # batching; NEMORL_TRAIN_MBS then sets the static micro-batch size.
-        # The backend passes the real sample count as gbs on every train() call
-        # (apply_optimizer_step), so the config value is only NeMo RL's shape
-        # check: the smallest batch the DP layout admits.
+        # The backend opens each optimizer step with its own gbs (the step's
+        # row cap), so the config value is only NeMo RL's shape check: the
+        # smallest batch the DP layout admits.
         train_micro_batch_size = self.cfg.train_mbs
         train_global_batch_size = train_micro_batch_size * (train_gpus // model_parallel)
         dyn_env = self.cfg.train_mb_tokens
@@ -180,10 +179,17 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
             # norm entirely and reports grad_norm 0.0, an observation key.
             "max_grad_norm": NO_GRAD_CLIP,
             "offload_optimizer_for_logprob": False,
-            # Use DTensor V2 backend (recommended by NeMo RL)
-            "dtensor_cfg": {
+            # Read by the Megatron worker only: its optimizer state leaves the GPU for the refit.
+            "offload_optimizer_for_refit": True,
+            "automodel_cfg": {
                 "enabled": True,
-                "_v2": True,
+                # The worker's checkpoint format, read when the Policy is built. "false": no consolidated
+                # HF export at a save (the backend exports the adapter itself).
+                "checkpoint": {
+                    "model_save_format": "safetensors",
+                    "save_consolidated": "false",
+                    **(checkpoint_config or {}),
+                },
                 "cpu_offload": False,
                 "sequence_parallel": False,
                 "activation_checkpointing": False,
@@ -201,6 +207,9 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
             # Generation config (colocated by default; specs/021 split otherwise)
             "generation": {
                 "backend": "vllm",
+                # How a LoRA reaches the engine at a refit. "native" (vLLM applies the adapter) is refused
+                # with the async engine and for a Megatron LoRA, so the trainer merges it into the weights.
+                "lora_refit_mode": "merged",
                 "max_new_tokens": max_seq_len,
                 "temperature": 1.0,
                 "top_p": 1.0,
@@ -265,12 +274,12 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
         if lora_config and lora_config.get("seed") is not None:
             policy_config["seed"] = int(lora_config["seed"])
 
-        # The Megatron path names its own targets (_megatron_lora_targets) and replaces dtensor_cfg below.
+        # The Megatron path names its own targets (_megatron_lora_targets) and replaces automodel_cfg below.
         if lora_config and lora_config.get("rank", 0) > 0 and not self.cfg.megatron:
             # the modules train_attn and train_mlp name on this model (common/lora.py), as "*.name" patterns
             target_modules = [f"*.{m}" for m in lora_modules(lora_config["train_attn"], lora_config["train_mlp"],
                                                               raw_config)]
-            policy_config["dtensor_cfg"]["lora_cfg"] = {
+            policy_config["automodel_cfg"]["lora_cfg"] = {
                 "enabled": True,
                 "dim": lora_config.get("rank", 8),
                 "alpha": lora_config.get("alpha") or lora_config.get("rank", 8),
@@ -287,7 +296,7 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
                 "use_triton": False,
             }
         else:
-            policy_config["dtensor_cfg"]["lora_cfg"] = {"enabled": False}
+            policy_config["automodel_cfg"]["lora_cfg"] = {"enabled": False}
 
         # E2 arm (specs/013 round-6): lower the same declaration onto NeMo RL's
         # Megatron path — LoRA attaches to the FUSED linear_qkv/linear_fc1
@@ -308,7 +317,7 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
             raise ValueError("NEMORL_MEGATRON_RECOMPUTE, NEMORL_MEGATRON_LOGPROB_CHUNK_SIZE and "
                              "NEMORL_MEGATRON_ALLOC_CONF need the Megatron worker (NEMORL_MEGATRON=1)")
         if self.cfg.megatron:
-            policy_config["dtensor_cfg"] = {"enabled": False}
+            policy_config["automodel_cfg"] = {"enabled": False}
             # NeMo RL chunks only logits that are still bf16 (policy/__init__.py: defer_fp32_logits)
             policy_config["logprob_chunk_size"] = self.cfg.megatron_logprob_chunk_size
             if lora_config and lora_config.get("rank", 0) > 0:
@@ -452,19 +461,11 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
             ),
         }
 
-        # Checkpointing config (passed to Policy.save_checkpoint)
-        checkpointing_config = {
-            "model_save_format": "safetensors",
-            "save_consolidated": False,
-        }
-        if checkpoint_config:
-            checkpointing_config.update(checkpoint_config)
 
         config_dict = {
             "policy": policy_config,
             "loss_fn": loss_fn_config,
             "cluster": cluster_config,
-            "checkpointing": checkpointing_config,
             "num_gpus": num_gpus,
             "debug_train_only": debug_train_only,
         }
@@ -472,10 +473,16 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
         if self.overrides:
             _deep_merge(config_dict, self.overrides)
         if config_dict["policy"]["sequence_packing"]["enabled"]:
-            # the workers collect the step's per-sample logprobs as one [rows, seq-1]
-            # tensor per microbatch; a packed microbatch has no such rows
-            raise ValueError("sequence_packing cannot be enabled: the optimizer step's "
-                             "per-sample logprobs are not collected from packed microbatches")
+            # the backend shards a forward_backward for static or dynamic batching only
+            # (backend._train_microbatch) and reads one row output per row it sent
+            raise ValueError("sequence_packing cannot be enabled: a forward_backward is sharded "
+                             "for static or dynamic batching only")
+        # Read from the built config: the overrides may set either key. A policy with no
+        # seed key is unseeded (no seed requested), which every worker serves.
+        seed = config_dict["policy"].get("seed")
+        if config_dict["policy"]["megatron_cfg"]["enabled"] and seed is not None and seed <= 0:
+            # Megatron-Bridge's RNG setup asserts a positive seed (training/initialize.py _set_random_seed)
+            raise ValueError(f"seed {seed} is not served on the NeMo RL Megatron worker: it needs a seed above 0")
 
         logger.info(
             "NeMo RL config built: model=%s, num_gpus=%d (train %d, inference %d), "

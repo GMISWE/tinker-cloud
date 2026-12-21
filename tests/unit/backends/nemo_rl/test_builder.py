@@ -68,7 +68,7 @@ class TestNemoRLArgumentBuilder:
             num_gpus=8,
             parallelism={"tensor_parallel": 2, "pipeline_parallel": 1},
         )
-        assert config_dict["policy"]["dtensor_cfg"]["tensor_parallel_size"] == 2
+        assert config_dict["policy"]["automodel_cfg"]["tensor_parallel_size"] == 2
         # The train DP is NeMo RL's to derive (handle.train_dp); the builder
         # only guarantees the split divides.
         assert "dp_size" not in config_dict
@@ -108,7 +108,7 @@ class TestNemoRLArgumentBuilder:
         assert gen["colocated"] == {"enabled": False, "resources": {"gpus_per_node": 2, "num_nodes": 1}}
         assert gen["vllm_cfg"]["tensor_parallel_size"] == 2        # inference_tp, not the trainer's
         assert gen["vllm_cfg"]["pipeline_parallel_size"] == 1
-        assert config_dict["policy"]["dtensor_cfg"]["tensor_parallel_size"] == 2
+        assert config_dict["policy"]["automodel_cfg"]["tensor_parallel_size"] == 2
 
     def test_megatron_trains_at_the_client_lr_without_clipping(self):
         # The worker's set_learning_rate pins each group's max/min lr per step; that
@@ -124,7 +124,7 @@ class TestNemoRLArgumentBuilder:
         assert meg["scheduler"]["lr_decay_style"] == "constant"
         assert meg["scheduler"]["lr_warmup_iters"] == 0
         assert meg["optimizer"]["clip_grad"] == NO_GRAD_CLIP
-        assert config_dict["policy"]["dtensor_cfg"] == {"enabled": False}
+        assert config_dict["policy"]["automodel_cfg"] == {"enabled": False}
 
     @pytest.mark.parametrize("flags, targets", [
         ({}, ["linear_qkv", "linear_proj", "linear_fc1", "linear_fc2", "output_layer"]),
@@ -168,7 +168,7 @@ class TestNemoRLArgumentBuilder:
         from tinkercloud.training.backends.nemo_rl import builder as mod
         monkeypatch.setattr(mod, "read_raw_hf_config", lambda base_model: raw)
         config_dict, _ = builder.build_args(base_model="org/model", num_gpus=4, lora_config={**LORA16, **flags})
-        assert config_dict["policy"]["dtensor_cfg"]["lora_cfg"]["target_modules"] == targets
+        assert config_dict["policy"]["automodel_cfg"]["lora_cfg"]["target_modules"] == targets
 
     def test_dtensor_lora_refuses_no_target(self, builder):
         """Catches a LoRA with both flags off accepted: the seven patterns trained attention and MLP, with no
@@ -300,7 +300,7 @@ class TestNemoRLArgumentBuilder:
         )
         vllm = config_dict["policy"]["generation"]["vllm_cfg"]
         assert (vllm["tensor_parallel_size"], vllm["pipeline_parallel_size"]) == layout
-        assert config_dict["policy"]["dtensor_cfg"]["tensor_parallel_size"] == 2
+        assert config_dict["policy"]["automodel_cfg"]["tensor_parallel_size"] == 2
 
     def test_colocated_vllm_tp_must_divide_the_gpus(self):
         from tinkercloud.training.backends.nemo_rl.builder import NemoRLArgumentBuilder
@@ -322,7 +322,7 @@ class TestNemoRLArgumentBuilder:
             num_gpus=4,
             lora_config={**LORA16, "rank": 32, "alpha": 64, "dropout": 0.1},
         )
-        lora_cfg = config_dict["policy"]["dtensor_cfg"]["lora_cfg"]
+        lora_cfg = config_dict["policy"]["automodel_cfg"]["lora_cfg"]
         assert lora_cfg["enabled"] is True
         assert lora_cfg["dim"] == 32
         assert lora_cfg["alpha"] == 64
@@ -354,10 +354,10 @@ class TestNemoRLArgumentBuilder:
 _OPTIONAL_UPSTREAM_KEYS = {
     "tokenizer.chat_template",          # presence-checked (algorithms/utils.py:373); the client tokenizes
     "tokenizer.chat_template_kwargs",   # presence-checked (algorithms/utils.py:392)
-    "dtensor_cfg.env_vars",             # .get (models/policy/lm_policy.py:165)
-    "dtensor_cfg.dp_replicate_size",    # .get (models/automodel/setup.py:464)
-    "dtensor_cfg.automodel_kwargs",     # .get (models/automodel/setup.py:678)
-    "dtensor_cfg.lora_cfg.match_all_linear",  # PeftConfig.from_dict default; target_modules are explicit
+    "automodel_cfg.env_vars",             # .get (models/policy/lm_policy.py:165)
+    "automodel_cfg.dp_replicate_size",    # .get (models/automodel/setup.py:464)
+    "automodel_cfg.automodel_kwargs",     # .get (models/automodel/setup.py:678)
+    "automodel_cfg.lora_cfg.match_all_linear",  # PeftConfig.from_dict default; target_modules are explicit
 }
 
 

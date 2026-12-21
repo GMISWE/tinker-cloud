@@ -1,9 +1,9 @@
-"""The optimizer step's per-datum logprobs on NemoRLBackend line up with forward()'s.
+"""A forward_backward's per-datum logprobs on NemoRLBackend line up with forward()'s.
 
-apply_optimizer_step returns each datum's training logprobs from the workers'
-per-microbatch outputs, concatenated across microbatches and data-parallel
-ranks and unsorted after dynamic batching. forward() reaches the same weights
-through policy.get_logprobs, an independent path. Row i of the step must be
+forward_backward returns each datum's training logprobs from the workers'
+row outputs, joined across data-parallel ranks and put back in datum order
+after dynamic batching. forward() reaches the same weights through
+policy.get_logprobs, an independent path. Row i of the forward_backward must be
 datum i's: same length, same values, and closer to its own forward row than to
 any other datum's of that length. Then a checkpoint saves from the offloaded
 policy a refit leaves behind (the Megatron worker's offload frees its
@@ -37,15 +37,15 @@ def check_step_logprobs_follow_the_datums(megatron: bool, tmp_path) -> None:
                                             native_root=tmp_path, optimizer="adamw")
         try:
             fwd = await backend.forward(handle, data, "cross_entropy")
-            await backend.forward_backward(handle, data, "cross_entropy")
-            step = await backend.apply_optimizer_step(handle, AdamParams(learning_rate=1e-4, eps=1e-8))
+            trained = await backend.forward_backward(handle, data, "cross_entropy")
+            await backend.apply_optimizer_step(handle, AdamParams(learning_rate=1e-4, eps=1e-8))
             # train-only runs no refit: offload as a refit does, then save
             await asyncio.to_thread(handle.policy.offload_after_refit)
             handle.training_resident = False
             await backend.save_checkpoint(handle, tmp_path / "ckpt", step=1)
         finally:
             await backend.delete_model(handle)
-        return fwd["loss_fn_outputs"], step["loss_fn_outputs"]
+        return fwd["loss_fn_outputs"], trained["loss_fn_outputs"]
 
     fwd, step = asyncio.run(go())
     assert any((tmp_path / "ckpt" / "weights").iterdir()), "the save wrote no weights"

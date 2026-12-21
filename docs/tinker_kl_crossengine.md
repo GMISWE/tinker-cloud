@@ -20,13 +20,13 @@ Compares `datum.loss_fn_inputs["logprobs"]` (from sampling engine, e.g. vLLM/SGL
 
 **Problem**: Cross-engine comparison. The sampling engine (vLLM/SGLang) and training engine (Megatron) use different implementations, precision, and kernels. Numerical differences between engines create noise that doesn't reflect real policy drift.
 
-**NeMo RL deferred mode**: In deferred mode, `training_logprobs_D` comes from `optim_result.loss_fn_outputs` which are reference logprobs on pre-step weights (same policy as sampling). So `kl_sample_train_v1` approaches zero and measures only cross-engine numerical noise.
+**NeMo RL**: `training_logprobs_D` comes from the `forward_backward` result's `loss_fn_outputs`, the logprobs the step trained on, taken at the weights before the step (the policy that sampled, on-policy). So `kl_sample_train_v1` approaches zero and measures only cross-engine numerical noise.
 
 Kept for upstream compatibility. Not used for training decisions.
 
 ### 2. Backend KL (server-side, Megatron-vs-Megatron)
 
-Source: `optim_result.metrics` from Miles/NeMo RL backend, routed through `train_step(metrics=metrics)` and prefixed with `backend/`.
+Source: `optim_result.metrics` from the Miles backend (NeMo RL reports none of these keys), routed through `train_step(metrics=metrics)` and prefixed with `backend/`.
 
 | Key | Description |
 |-----|-------------|
@@ -34,7 +34,6 @@ Source: `optim_result.metrics` from Miles/NeMo RL backend, routed through `train
 | `backend/pg_clipfrac:mean` | Fraction of tokens where PPO ratio was clipped |
 | `backend/pg_loss:sum` | Policy gradient loss |
 | `backend/entropy_loss:sum` | Entropy bonus loss |
-| `backend/total_loss:sum` | Combined loss |
 
 The training backend computes KL between old and new policy weights using the same engine for both. No cross-engine contamination. This is the reliable metric.
 

@@ -82,10 +82,10 @@ The settings, the server's and each backend's: `docs/configuration.md`, its tabl
 
 ## Backend contract in one paragraph
 
-`forward_backward` on Miles runs on the GPU immediately and returns per-sample
-logprobs; on NeMo RL it buffers and `optim_step` runs `policy.train()` once over
-the buffer, returning the logprobs
-with the step. Both return one logprob per target token.
+`forward_backward` runs on the GPU immediately and returns per-sample logprobs
+and the loss; on NeMo RL the first one of a step opens the step on the workers
+and `optim_step` closes it (NeMo RL's split train API). Each returns one logprob
+per target token.
 `optim_step`, saves, `load_weights` and `unload_model` are barriers in the
 per-model order; passes may overlap.
 

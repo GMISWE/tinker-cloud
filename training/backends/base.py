@@ -220,37 +220,15 @@ class TrainingBackend(ABC, Generic[H]):
         Multiple forward_backward calls accumulate gradients before
         a single apply_optimizer_step call.
 
-        Backend behavior:
-        - Miles: Executes forward+backward immediately. Returns real
-          loss, logprobs, and metrics. deferred=False.
-        - NeMo RL: Buffers data (no GPU work). Returns deferred result.
-          Real training happens at apply_optimizer_step().
-
-        Deferred result contract (NeMo RL):
-            When deferred=True, the response contains:
-            - "metrics": {} (empty dict — no training has occurred)
-            - "loss_fn_outputs": [] (empty list — logprobs not yet computed)
-            - "deferred": True
-            The EMPTY loss_fn_outputs list is the deferred signal as seen by
-            clients — the "deferred" flag itself does not cross the wire, so
-            a backend must not return placeholder logprobs when deferring.
-            Real metrics and logprobs are returned by apply_optimizer_step()
-            as a single batch covering all buffered forward_backward calls
-            (the aggregate loss arrives as metrics["total_loss"] there, which
-            clients prefer when fb returned no logprobs).
-
-        Logprobs resolution (CHK011):
-            NeMo RL computes training logprobs at optim_step time, not
-            per forward_backward call. Clients that need per-minibatch
-            logprobs (e.g., tinker-cookbook compute_kl_sample_train) should
-            use get_logprobs() for a separate forward-only pass, or accept
-            batch-level logprobs from apply_optimizer_step().
+        Backend behavior: a backend runs forward and backward before it
+        returns, and returns the real loss, logprobs and metrics. NeMo RL runs
+        them through its split train API: the first call of a step opens the
+        step on the workers, apply_optimizer_step closes it.
 
         Returns:
             {
                 "loss_fn_outputs": [...],
                 "metrics": {...},
-                "deferred": bool,  # True if metrics are estimated
             }
         """
         ...
@@ -274,30 +252,10 @@ class TrainingBackend(ABC, Generic[H]):
         reports the request's rate only when its optimizer has no param_groups.
 
         NeMo RL behavior:
-            Concatenates all buffered forward_backward data and calls
-            policy.train() once. NeMo RL internally micro-batches the
-            concatenated data according to train_micro_batch_size.
-
-        Ordering guarantees (CHK019):
-            Buffered microbatches are concatenated in FIFO order (order
-            of forward_backward calls). However, NeMo RL may internally
-            process micro-batches in any order. For GRPO training, micro-
-            batch ordering does not affect correctness — each sample's
-            advantage is pre-computed and independent.
-
-        Buffer-to-batch-size relationship (CHK027):
-            NeMo RL processes ALL provided data regardless of
-            train_global_batch_size config. If 4 forward_backward calls
-            buffer 1024 samples each (4096 total) but train_global_batch_size
-            is 2048, NeMo RL processes all 4096 samples using micro-batching.
-            Ensure train_global_batch_size matches expected total buffered
-            samples to avoid unexpected gradient accumulation behavior.
-
-        Failure recovery (CHK024):
-            The buffer is cleared BEFORE policy.train() executes. If
-            policy.train() fails (e.g., OOM), buffered data is lost.
-            The client must re-send all forward_backward() data and retry.
-            There is no automatic retry mechanism.
+            Closes the step the model's forward_backward calls opened: one
+            optimizer update over all of them (finish_train_step). A step a
+            failed forward_backward aborted is refused, and with no step open
+            nothing trains.
 
         Returns:
             {"success": bool, "grad_norm": float, "metrics": {...}}

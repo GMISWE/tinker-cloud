@@ -38,8 +38,8 @@ class Converter:
     def backend_to_forward_result(self, result, data, loss_fn):
         return result
 
-    def backend_to_forward_backward_result(self, train_result, data, loss_fn):
-        return {"metrics": {}, "grad_norm": 0.0}
+    def backend_to_forward_backward_result(self, result, data, loss_fn):
+        return {"loss_fn_output_type": loss_fn, "metrics": {}, "loss_fn_outputs": []}
 
 
 class Policy:
@@ -62,15 +62,25 @@ class Policy:
     def prepare_for_training(self):
         pass
 
+    def begin_train_step(self):
+        self._call("begin")
+
     def get_logprobs(self, batch):
         return self._call("forward", batch.tags)
 
-    def train(self, data, loss_fn, eval_mode, gbs):
-        self._call(f"train{data.tags}")
-        return {"loss": 0.0, "grad_norm": 0.0, "curr_logprobs": []}
+    def train_microbatch(self, batch):
+        self._call(f"train{batch.tags}")
+        return nb.StepRows(logprobs=[], loss=[], clamped=None, input_lengths=[])
 
-    def save_checkpoint(self, weights_path, optimizer_path, **kw):
+    def finish_train_step(self):
+        self._call("finish")
+        return 0.0
+
+    def save_checkpoint(self, weights_path, optimizer_path, *, is_final_checkpoint):
         self._call("save")
+
+    def finalize_async_save(self):
+        pass
 
     def load(self):
         self._call("load")
@@ -83,13 +93,16 @@ class Policy:
 
 @pytest.fixture
 def rig(monkeypatch):
-    monkeypatch.setattr(nb, "_concatenate_batches", lambda bufs: Batch([t for b in bufs for t in b.tags]))
+    monkeypatch.setattr(nb, "_begin_step", lambda policy, loss_fn, gbs, mbs: policy.begin_train_step())
+    # the stand-in batch holds no mask; every step here has tokens to train
+    monkeypatch.setattr(nb, "_valid_tokens", lambda batch: float(batch.size))
+    monkeypatch.setattr(nb, "_train_microbatch", lambda policy, batch: policy.train_microbatch(batch))
+    monkeypatch.setattr(nb, "_finish_step", lambda policy: policy.finish_train_step())
     monkeypatch.setattr(nb, "_maybe_pad_batch", lambda batch, *a: batch)
     monkeypatch.setattr(nb, "_set_learning_rate", lambda policy, lr: None)
     monkeypatch.setattr(nb, "_warn_on_adam_mismatch", lambda h, params: None)
     monkeypatch.setattr(nb, "_ensure_dyn_mb_budget", lambda h, data: None)
-    monkeypatch.setattr(nb, "_step_loss_fn", lambda h, config: None)
-    monkeypatch.setattr(nb, "_extract_loss_fn_outputs", lambda lp, data, n: [])
+    monkeypatch.setattr(nb, "_step_loss_fn", lambda h, loss_fn, config: None)
     monkeypatch.setattr(nb, "export_hf_adapter", lambda *a: None)
     monkeypatch.setattr(nb, "_stage_foreign_adapter", lambda path: path)
     monkeypatch.setattr(nb, "_policy_load_checkpoint", lambda policy, w, o: policy.load())
@@ -102,8 +115,7 @@ def rig(monkeypatch):
 def make_handle(policy):
     return NemoRLHandle(model_id="m", backend_type="nemo_rl", policy=policy, colocated_inference=False,
                         config={"policy": {"train_micro_batch_size": 1, "megatron_cfg": {"enabled": False},
-                                           "dtensor_cfg": {"context_parallel_size": 1}},
-                                "checkpointing": {}})
+                                           "automodel_cfg": {"context_parallel_size": 1}}})
 
 
 def data(n):
@@ -165,31 +177,31 @@ def test_operations_run_in_submission_order(rig):
         policy.hold["forward"].set()
         await asyncio.gather(*tasks)
         names = [name for kind, name in policy.log if kind == "enter"]
-        assert names == ["forward", "train['fb2']", "save", "load"]
+        assert names == ["forward", "begin", "train['fb2']", "finish", "save", "load"]
         assert policy.log == [(k, n) for n in names for k in ("enter", "exit")]   # no call overlaps another
 
     run(rig, body)
 
 
-def test_a_forward_backward_behind_a_running_step_buffers_for_the_next_step(rig):
-    """Regression guarded: a forward_backward returning, or reaching the buffer, before the step running ahead
-    of it has finished. Sent while the step's train call is held, it returns only after that step, and the
-    next step trains it."""
+def test_a_forward_backward_behind_a_closing_step_trains_in_the_next_step(rig):
+    """Regression guarded: a forward_backward that trained into the step closing ahead of it, whose update
+    then took its gradients. Sent while the step's close is held, it trains only after the close, in a
+    step of its own."""
     async def body(backend, handle, policy):
         await backend.forward_backward(handle, data(1), "cross_entropy")
-        policy.hold["train['fb1']"] = threading.Event()
+        policy.hold["finish"] = threading.Event()
         first = asyncio.create_task(backend.apply_optimizer_step(handle, step()))
-        await started(policy, "train['fb1']")
+        await started(policy, "finish")
         later = asyncio.create_task(backend.forward_backward(handle, data(2), "cross_entropy"))
         await queued(backend, handle, 1)
         await asyncio.sleep(0.05)
-        assert not later.done() and handle.data_buffer == []
-        policy.hold["train['fb1']"].set()
+        assert not later.done() and ("enter", "train['fb2']") not in policy.log
+        policy.hold["finish"].set()
         await first
         await later
-        assert [b.tags for b in handle.data_buffer] == [["fb2"]]
         await backend.apply_optimizer_step(handle, step())
-        assert [name for kind, name in policy.log if kind == "enter"] == ["train['fb1']", "train['fb2']"]
+        assert [name for kind, name in policy.log if kind == "enter"] == [
+            "begin", "train['fb1']", "finish", "begin", "train['fb2']", "finish"]
 
     run(rig, body)
 
@@ -198,12 +210,12 @@ def test_a_sampler_save_that_persists_nothing_does_not_wait_for_a_running_step(r
     """Regression guarded: an ephemeral sampler save queued behind a training step it does not need."""
     async def body(backend, handle, policy):
         await backend.forward_backward(handle, data(1), "cross_entropy")
-        policy.hold["train['fb1']"] = threading.Event()
+        policy.hold["finish"] = threading.Event()
         running = asyncio.create_task(backend.apply_optimizer_step(handle, step()))
-        await started(policy, "train['fb1']")
+        await started(policy, "finish")
         await asyncio.wait_for(backend.save_checkpoint(handle, "/ckpt", persist=False), 1)
         assert not running.done()
-        policy.hold["train['fb1']"].set()
+        policy.hold["finish"].set()
         await running
         assert ("enter", "save") not in policy.log
 
@@ -224,7 +236,7 @@ def test_an_operation_queued_behind_a_delete_fails_with_the_closed_error(rig):
         with pytest.raises(BackendError) as e:
             await behind
         assert_closed(e.value)
-        assert not any(name.startswith("train") for _, name in policy.log)
+        assert ("enter", "finish") not in policy.log
 
     run(rig, body)
 
@@ -250,7 +262,7 @@ def test_a_delete_that_fails_still_closes_the_model(rig):
         with pytest.raises(BackendError) as e:
             await backend.forward_backward(handle, data(1), "cross_entropy")
         assert_closed(e.value)
-        assert handle.data_buffer == []
+        assert handle.step is None and ("enter", "begin") not in policy.log
 
     run(rig, body)
 
@@ -262,7 +274,7 @@ def test_close_closes_every_model(rig):
         with pytest.raises(BackendError) as e:
             await backend.forward_backward(handle, data(1), "cross_entropy")
         assert_closed(e.value)
-        assert handle.data_buffer == []
+        assert handle.step is None and ("enter", "begin") not in policy.log
 
     run(rig, body)
 
@@ -311,6 +323,7 @@ def test_a_request_on_a_deleted_handle_never_reaches_a_model_recreated_under_its
             await backend.forward_backward(handle, data(1), "cross_entropy")
         assert_closed(e.value)
         await backend.forward_backward(again, data(2), "cross_entropy")
-        assert [b.tags for b in again.data_buffer] == [["fb2"]]
+        assert [name for kind, name in again.policy.log if kind == "enter"] == ["begin", "train['fb2']"]
+        assert ("enter", "begin") not in policy.log
 
     run(rig, body)

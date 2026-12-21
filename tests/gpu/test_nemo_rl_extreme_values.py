@@ -115,11 +115,13 @@ def test_extreme_sampling_logprobs_are_clamped_and_counted(live_sdk, worker, los
     service = live_sdk("nemo_rl", NUM_GPUS="2", **WORKER_ENV[worker])
     client = service.create_lora_training_client(base_model=MODEL, rank=8).result()
     try:
-        metrics = dict(_step(client, tinker, batch, loss_fn, 1e-12).metrics)
+        trained = client.forward_backward(batch, loss_fn)
+        metrics = dict(client.optim_step(tinker.AdamParams(learning_rate=1e-12)).result().metrics)
+        metrics.update(trained.result().metrics)   # the loss and the clamp count come with the forward_backward
         print(f"\n[extreme] {worker} {loss_fn}: {metrics}")
         assert metrics["clamped_positions:sum"] == clamped
-        assert math.isfinite(metrics["grad_norm"]) and math.isfinite(metrics["total_loss"])
+        assert math.isfinite(metrics["grad_norm"]) and math.isfinite(metrics["loss:sum"])
         if loss_fn != "cispo":
-            assert metrics["total_loss"] == pytest.approx(clamped * math.exp(20.0), rel=1e-3)
+            assert metrics["loss:sum"] == pytest.approx(clamped * math.exp(20.0), rel=1e-3)
     finally:
         unload(live_sdk.servers[-1], client.model_id)

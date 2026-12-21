@@ -199,11 +199,10 @@ class TestSamplingContract:
         from tinkercloud.training.backends.nemo_rl.losses import TinkerSumPGLoss
         h = NemoRLHandle(model_id="t", backend_type="nemo_rl",
                          config={"loss_fn": dict(TINKER_PG_LOSS_DEFAULTS)},
-                         loss_fn=TinkerSumPGLoss(TINKER_PG_LOSS_DEFAULTS), loss_fn_name="ppo")
-        fn = _step_loss_fn(h, None)
+                         loss_fn=TinkerSumPGLoss(TINKER_PG_LOSS_DEFAULTS))
+        fn = _step_loss_fn(h, "ppo", None)
         assert fn is not h.loss_fn
         assert (fn.ratio_clip_min, fn.ratio_clip_max) == pytest.approx((0.2, 0.2))
-        fn = _step_loss_fn(h, {"clip_low_threshold": 0.9, "clip_high_threshold": 1.3})
+        fn = _step_loss_fn(h, "ppo", {"clip_low_threshold": 0.9, "clip_high_threshold": 1.3})
         assert (fn.ratio_clip_min, fn.ratio_clip_max) == pytest.approx((0.1, 0.3))
-        h.loss_fn_name = "importance_sampling"
-        assert _step_loss_fn(h, None) is h.loss_fn
+        assert _step_loss_fn(h, "importance_sampling", None) is h.loss_fn

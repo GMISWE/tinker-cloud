@@ -25,3 +25,8 @@ TINKER_PG_LOSS_DEFAULTS = {
     "disable_ppo_ratio": False,
     "force_on_policy_ratio": False,
 }
+
+# The per-row loss each Tinker loss returns as a "sample" row output of NeMo RL's split train API.
+ROW_LOSS = "tinker_row_loss"
+# Per-row count of the positions whose importance ratio the clamp changed, a "sample" row output.
+ROW_CLAMPED = "tinker_row_clamped_positions"
