@@ -1,5 +1,6 @@
 """TorchTitan's fused LoRA parameters <-> a Hugging Face PEFT adapter's keys."""
 import ast
+import importlib.metadata
 import importlib.util
 import re
 from pathlib import Path
@@ -7,6 +8,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from tinkercloud.training.backends.torchtitan import adapter as adapter_module
 from tinkercloud.training.backends.torchtitan.adapter import LOGICAL, QkvLayout, from_peft, hf_names, to_peft
 
 # a small GQA layer: 2 KV heads, 3 query heads per KV head, head size 4: wqkv has 2 * (3 + 2) * 4 = 40 rows
@@ -184,6 +186,11 @@ def _torchtitan_source():
     top = importlib.util.find_spec("torchtitan")     # locates the package without importing it
     if top is None or top.origin is None:
         pytest.skip("torchtitan is not installed")
+    dockerfile = Path(adapter_module.__file__).parent / "docker" / "Dockerfile"
+    pinned = re.search(r"^ARG TORCHTITAN_VERSION=(\S+)$", dockerfile.read_text(), re.M).group(1)
+    installed = importlib.metadata.version("torchtitan")
+    if installed != pinned:   # another image's TorchTitan (NGC PyTorch ships 0.2.2): other source paths
+        pytest.skip(f"torchtitan {installed} is installed; the mapping is written for {pinned}, the image's")
     return Path(top.origin).parent
 
 
@@ -194,9 +201,13 @@ def test_the_fused_names_and_the_stack_order_are_torchtitans():
     root = _torchtitan_source()
     attention = (root / "models/common/attention/attention.py").read_text()
     feed_forward = (root / "models/common/feed_forward.py").read_text()
-    assert "self.wqkv = config.wqkv.build()" in attention
+    decoder = (root / "models/qwen3/model.py").read_text()
+    # the module path of each name: layers.<i>.attention.qkv_linear.wqkv and layers.<i>.feed_forward.w13
+    assert "self.attention = config.attention.build()" in decoder
+    assert "self.feed_forward = config.feed_forward.build()" in decoder
+    assert "self.qkv_linear = config.qkv_linear.build()" in attention
+    assert "self.wqkv = config.wqkv.build()" in attention and "self.wo = config.wo.build()" in attention
     assert "self.w13 = config.w13.build()" in feed_forward and "self.w2 = config.w2.build()" in feed_forward
-    assert "self.wo" in (root / "models/common/attention/attention.py").read_text()
     adapter = (root / "models/base/state_dict_adapter.py").read_text()
     stack = re.search(r'fused_key=f"\{prefix\}w13\.\{name\}",\s*logical_keys=\(\s*f"\{prefix\}w1\.\{name\}",\s*f"\{prefix\}w3\.\{name\}",\s*\),\s*dim=0', adapter)
     assert stack, "w13 is no longer unbound as (w1, w3) on dim 0"
