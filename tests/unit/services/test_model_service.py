@@ -322,11 +322,12 @@ def test_delete_model_finishes_when_checkpoint_record_is_damaged(tmp_path):
 
         (storage.checkpoints_dir / "m").mkdir(parents=True, exist_ok=True)
         (storage.checkpoints_dir / "m" / "bad.json").write_text("{")
+        storage.update_training_run(training_run_id, {"last_request_time": "2000-01-01T00:00:00"})
 
         result = await service.delete_model("m", clients, storage)
         assert result["model_id"] == "m"
         assert clients == {} and service.backend._models == {}
-        run_record = storage.load_training_run(training_run_id)
-        assert run_record is not None and "last_request_time" in run_record
+        # catches a delete that stops after the failed release: the create had written the field already
+        assert storage.load_training_run(training_run_id)["last_request_time"] != "2000-01-01T00:00:00"
 
     asyncio.run(scenario())
