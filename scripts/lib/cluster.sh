@@ -4,23 +4,24 @@
 # site file, TINKERCLOUD_SITE (default ~/.config/tinkercloud/site.env; shell assignments, as in a .pin file).
 # KUBECONFIG or NS found in neither stops the script that sources this file, unless it sources it with
 # CLUSTER_SETTINGS_LATER=1 and calls require_cluster_settings itself before it reaches a cluster (the deploy script,
-# whose other targets use none). DEFAULT_NODE may stay empty: a script that reads it checks it there. TUNNEL_HINT, optional and read the same way, is the command that restores the API
-# server's tunnel. Every other value is fixed here.
+# whose other targets use none). DEFAULT_NODE may stay empty: a script that reads it checks it there. Two more
+# are optional and read the same way: TUNNEL_HINT, the command that restores the API server's tunnel, and
+# HF_CACHE_HOSTPATH, the host directory the deploy mounts as a pod's HF cache. Every other value is fixed here.
 _site="${TINKERCLOUD_SITE:-$HOME/.config/tinkercloud/site.env}"
 [ -z "${TINKERCLOUD_SITE:-}" ] || [ -f "$_site" ] || { echo "ERROR: TINKERCLOUD_SITE=$_site does not exist" >&2; exit 2; }
 # the site file runs once, in a bash of its own under -eu (a subshell left of || would ignore its -e), with only its
-# own values for the four settings; what it prints goes to stderr, so stdout holds the four values, one a line, and
+# own values for the five settings; what it prints goes to stderr, so stdout holds the five values, one a line, and
 # an end line
 if [ -f "$_site" ]; then
   # shellcheck disable=SC2016  # expanded by the inner bash
-  _site_out=$(env -u KUBECONFIG -u NS -u DEFAULT_NODE -u TUNNEL_HINT bash -euc '. "$1" >&2
-    printf "%s\n" "${KUBECONFIG-}" "${NS-}" "${DEFAULT_NODE-}" "${TUNNEL_HINT-}" end' _ "$_site") \
+  _site_out=$(env -u KUBECONFIG -u NS -u DEFAULT_NODE -u TUNNEL_HINT -u HF_CACHE_HOSTPATH bash -euc '. "$1" >&2
+    printf "%s\n" "${KUBECONFIG-}" "${NS-}" "${DEFAULT_NODE-}" "${TUNNEL_HINT-}" "${HF_CACHE_HOSTPATH-}" end' _ "$_site") \
     || { echo "ERROR: the site file $_site failed (its error is above)" >&2; exit 2; }
   mapfile -t _site_values <<< "$_site_out"
-  [ "${#_site_values[@]}" = 5 ] && [ "${_site_values[4]}" = end ] \
+  [ "${#_site_values[@]}" = 6 ] && [ "${_site_values[5]}" = end ] \
     || { echo "ERROR: the site file $_site gives a setting that spans lines" >&2; exit 2; }
   _i=0
-  for _var in KUBECONFIG NS DEFAULT_NODE TUNNEL_HINT; do
+  for _var in KUBECONFIG NS DEFAULT_NODE TUNNEL_HINT HF_CACHE_HOSTPATH; do
     [ -n "${!_var:-}" ] || printf -v "$_var" '%s' "${_site_values[_i]:-}"
     _i=$((_i + 1))
   done
@@ -28,7 +29,7 @@ if [ -f "$_site" ]; then
 fi
 unset _var
 # defined, empty when unset, so a script that defers the check can read them under set -u
-KUBECONFIG=${KUBECONFIG:-} NS=${NS:-} DEFAULT_NODE=${DEFAULT_NODE:-}
+KUBECONFIG=${KUBECONFIG:-} NS=${NS:-} DEFAULT_NODE=${DEFAULT_NODE:-} HF_CACHE_HOSTPATH=${HF_CACHE_HOSTPATH:-}
 CLUSTER_SITE_FILE=$_site
 unset _site
 export KUBECONFIG
@@ -405,6 +406,7 @@ tree_verdict() {
 
 # recreate_hint <deploy script> <profile>: print the command that recreates pod $POD as it runs now: its GPUs,
 # image, memory limit, /data PVC and HF cache. Without DATA_PVC_SIZE the new pod mounts an empty emptyDir at /data.
+# A pod without an HF cache is recreated with the site file's HF_CACHE_HOSTPATH, when it names one.
 recreate_hint() {
   local gpus image mem hf pvc
   # a failed read prints no command: an empty value would let the deploy's defaults fill it in unseen

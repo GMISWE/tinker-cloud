@@ -206,8 +206,8 @@ if [ -n "$API_KEY_FILE" ]; then
 fi
 # k8s: a host directory in HF_HOME layout (hub/models--...) mounted at
 # /data/.cache/huggingface, so weights outlive the pod and are shared by
-# every pod on the node. Blank keeps the cache in the pod's emptyDir.
-HF_CACHE_HOSTPATH="${HF_CACHE_HOSTPATH:-}"
+# every pod on the node: HF_CACHE_HOSTPATH, from the env or the site file
+# (lib/cluster.sh). Blank in both keeps the cache in the pod's emptyDir.
 # k8s: size of a PersistentVolumeClaim "<pod>-data" for /data (the cluster's
 # default StorageClass), so checkpoints, metadata and logs outlive the pod.
 # Blank keeps /data an emptyDir. The claim is left in place when the pod goes.
@@ -400,7 +400,24 @@ $(for kv in "${TARGET_ENV[@]}"; do printf '    - {name: %s, value: "%s"}\n' "${k
     $DATA_VOLUME_YAML
   $HF_VOLUME_YAML
 EOF
-    [ -n "$(kx get pod "$POD" --ignore-not-found -o name)" ] && check_pod_caps
+    CREATED=$(kx get pod "$POD" --ignore-not-found -o jsonpath='{.metadata.creationTimestamp}')
+    if [ -n "$CREATED" ]; then
+      check_pod_caps
+      # the API server updates a pod's image in place and refuses a change to most other fields with a diff of
+      # the whole spec ("pod updates may not change fields", Kubernetes' ValidatePodUpdate); a dry run asks first,
+      # so the deploy says what to do instead. Any other failure (RBAC, a dropped tunnel) prints as it came.
+      dry=$(kubectl apply --dry-run=server -f "$TMP/pod.yaml" 2>&1) || {
+        case "$dry" in
+          *"pod updates may not change fields"*)
+            echo "ERROR: pod $POD exists (created $CREATED), and this deploy's spec differs from it in more than the image:" \
+                 "redeploy its code with --code-only, or delete the pod and run this deploy again"
+            echo "  To recreate it as it runs now instead:"
+            recreate_hint "$0" "$PROFILE" ;;
+          *) echo "$dry" ;;
+        esac
+        exit 1
+      }
+    fi
     kubectl apply -f "$TMP/pod.yaml"
     echo "==> waiting for Ready on $IMAGE (image pull can take ~5-10 min on a cold node)"
     # NB: GPUS must be <= the node's UNALLOCATED nvidia.com/gpu (idle pods still
