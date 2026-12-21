@@ -10,7 +10,7 @@ import os
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +27,18 @@ def _contained(base: Path, *parts: str) -> Path:
     if not path.startswith(root + os.sep):
         raise ValueError(f"{'/'.join(parts)!r} leaves {root}")
     return Path(path)
+
+
+def _newest_first(paths: Iterable[Path]) -> List[Path]:
+    """The records by modification time, newest first; a record deleted after the glob is left out,
+    as the listings leave out one deleted before its open."""
+    stamped = []
+    for path in paths:
+        try:
+            stamped.append((path.stat().st_mtime, path))
+        except FileNotFoundError:
+            continue
+    return [path for _, path in sorted(stamped, key=lambda t: t[0], reverse=True)]
 
 
 def _write_json(path: Path, data: Dict[str, Any]) -> None:
@@ -211,11 +223,7 @@ class MetadataStorage:
         runs = []
 
         # Load all training run files
-        for metadata_path in sorted(
-            self.training_runs_dir.glob("*.json"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True  # Most recent first
-        ):
+        for metadata_path in _newest_first(self.training_runs_dir.glob("*.json")):
             if limit is not None and len(runs) >= limit:
                 break
 
@@ -325,11 +333,7 @@ class MetadataStorage:
             return []
 
         checkpoints = []
-        for checkpoint_path in sorted(
-            model_checkpoints_dir.glob("*.json"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True  # Most recent first
-        ):
+        for checkpoint_path in _newest_first(model_checkpoints_dir.glob("*.json")):
             if len(checkpoints) >= limit:
                 break
 
