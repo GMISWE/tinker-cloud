@@ -142,3 +142,23 @@ def test_a_pass_of_an_unknown_kind_is_refused():
             await h.scheduler.submit_pass(pass_key("m", "sample", "cross_entropy", None),
                                           _PassInput([ce_datum([1, 2])], None))
     asyncio.run(main())
+
+
+@pytest.mark.parametrize("with_datum", [False, True], ids=["only-empty", "after-real-pass"])
+def test_an_empty_forward_backward_does_not_update_weights(with_datum):
+    """An empty batch added a fake microbatch, so the next step moved by an extra learning rate."""
+    async def main():
+        backend = FakeBackend()
+        handle = await backend.create_model("m", "r", "fake/tiny", 0, optimizer="adamw")
+        try:
+            if with_datum:
+                await backend.forward_backward(handle, [ce_datum([1, 2])], "cross_entropy")
+            result = await backend.forward_backward(handle, [], "cross_entropy")
+            assert result["loss_fn_outputs"] == []
+            assert result["metrics"]["loss:sum"] == 0.0
+
+            step = await backend.apply_optimizer_step(handle, AdamParams(learning_rate=0.125))
+            assert step["metrics"]["fake_w"] == (0.125 if with_datum else 0.0)
+        finally:
+            await backend.close()
+    asyncio.run(main())

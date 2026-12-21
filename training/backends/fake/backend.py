@@ -13,7 +13,7 @@ function of the inputs:
 - grad_norm   = number of optimizer steps taken on the model (1-based)
 - sample      = tokens derived from (prompt, seed, sample index); the same
                 seed always yields the same tokens
-- weights     = a scalar `w` advanced by lr * pending_microbatches per step,
+- weights     = a scalar `w` advanced by lr * nonempty pending microbatches per step,
                 so a save/load round trip is checkable
 
 A model's training operations run on its own GroupScheduler (common/scheduler.py), one at a
@@ -255,7 +255,8 @@ class FakeBackend(TrainingBackend[FakeHandle]):
             while (Path(self._gate) / f"{h.model_id}.fb.hold").exists():
                 await asyncio.sleep(0.02)
         outputs, loss = self._outputs(data)
-        h.pending += 1
+        if data:
+            h.pending += 1
         self._trace("forward_backward", h.model_id, n=len(data), loss_fn=loss_fn, loss_fn_config=loss_fn_config)
         metrics = {"loss:sum": loss, **_clip_range(loss_fn, loss_fn_config)}
         return {
