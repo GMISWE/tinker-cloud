@@ -20,7 +20,7 @@ mac_setup() {
   CP "$1" /tmp/setup_mac.sh \
     && EX "MAC_DIR=$MAC_DIR bash /tmp/setup_mac.sh check" \
     && { EX "$(mac_server_stop)" || {
-      echo "ERROR: the deploy stopped here; the state server (Valkey) of $MAC_DIR/data/state runs on the Mac (pkill -f 'valkey-server unixsocket:.*$MAC_DIR/data/state/' ends it)"; false; }; } \
+      echo "ERROR: the deploy stopped here; the state server (Valkey) of $MAC_DIR/data/state still runs. If no API server of $MAC_DIR runs, end it on the Mac, from the home directory: tar xzOf /tmp/code.tar.gz tinker-cloud/scripts/lib/state_server.sh | bash -s stop $MAC_DIR/data/state"; false; }; } \
     && EX "MAC_DIR=$MAC_DIR bash /tmp/setup_mac.sh"
 }
 
