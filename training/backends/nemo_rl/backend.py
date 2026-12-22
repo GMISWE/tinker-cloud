@@ -519,6 +519,7 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
             await asyncio.to_thread(
                 _policy_load_checkpoint, handle.policy, weights_path, optimizer_path,
             )
+            handle.step_refusal = None   # the step it refused trained on the weights this load replaced
 
             if handle.policy_generation is not None and not handle.debug_train_only:
                 # The policy was offloaded after the last refit, so the loaded
@@ -845,9 +846,10 @@ def _row_cap(h: NemoRLHandle, cap: int) -> int:
 
 
 def _valid_tokens(batch: Any) -> float:
-    """The token count the workers' finish divides the step by and refuses at 0 (`local_counts` of NeMo RL's
-    `ObjectiveReduction`): token_mask past position 0, weighted by sample_mask."""
-    return float((batch["token_mask"][:, 1:].sum(-1) * batch["sample_mask"]).sum())
+    """The token count the DTensor worker's finish refuses at 0, counted as the losses' reduction counts it:
+    the positions past 0 that carry a weight, in rows the sample mask keeps."""
+    from .loss_config import weighted_tokens_per_row
+    return float(weighted_tokens_per_row(batch).sum())
 
 
 async def _train_pass(handle: NemoRLHandle, key: PassKey, batched_data: Any, row_cap: int) -> StepRows:
@@ -889,10 +891,14 @@ async def _train_pass(handle: NemoRLHandle, key: PassKey, batched_data: Any, row
 
 
 async def _open_step(handle: NemoRLHandle, loss_fn: str, loss_fn_config: Dict[str, float], cap: int) -> OpenStep:
-    """Take the workers and open the step on them. A begin that raises on the Megatron worker fails the model:
+    """Take the workers and open the step on them. Workers that cannot be taken refuse the step on both
+    workers, the model kept: no step is open yet. A begin that raises on the Megatron worker fails the model:
     it changes the model's hooks before it records the step."""
-    await _take_workers(handle)
     loss = _step_loss_fn(handle, loss_fn, loss_fn_config)
+    try:
+        await _take_workers(handle)
+    except Exception as e:
+        raise await _abort_failed_step(handle, e) from e
     try:
         await asyncio.to_thread(_begin_step, handle.policy, loss, cap,
                                 handle.config["policy"]["train_micro_batch_size"])
@@ -905,7 +911,7 @@ async def _open_step(handle: NemoRLHandle, loss_fn: str, loss_fn_config: Dict[st
 
 
 async def _abort_failed_step(handle: NemoRLHandle, error: Exception) -> BackendError:
-    """A forward_backward failed in the DTensor workers: abort the step and record why, so the client's later
+    """A forward_backward failed in the workers and the model survives it: abort the step and record why, so the client's later
     calls of that step are refused until its optim_step clears the record. Returns the error to raise."""
     reason = (f"a forward_backward of this optimizer step failed in the workers ({_last_line(error)}); the step "
               f"was aborted and its gradients dropped: send optim_step to clear it")
@@ -941,10 +947,10 @@ async def _wake_with_current_weights(handle: NemoRLHandle) -> None:
     if handle.generation_state == "generation_ready":
         return
     if handle.policy_generation is not None and not handle.debug_train_only:
+        if handle.colocated_inference:
+            handle.training_resident = False   # the wake offloads the policy; set first, it may raise after
         await asyncio.to_thread(_wake_generation_stale, handle.policy,
                                 handle.policy_generation, handle.colocated_inference)
-        if handle.colocated_inference:
-            handle.training_resident = False   # the wake offloaded the policy
     async with handle._generation_state_lock:
         handle.generation_state = "generation_ready"
 
@@ -1038,6 +1044,8 @@ async def _wake_engine(handle: NemoRLHandle) -> None:
     if handle.generation_state == "generation_ready":   # an earlier sample's wake
         return
     behind = handle.weight_version - handle.generation_synced_version
+    if handle.colocated_inference:
+        handle.training_resident = False   # every branch offloads the policy; set first, one may raise after
     if handle.step is not None:
         await _pause_step(handle, handle.step, behind)
     elif behind == 0:
@@ -1049,8 +1057,6 @@ async def _wake_engine(handle: NemoRLHandle) -> None:
                        handle.generation_synced_version, handle.weight_version)
         await _refit(handle)
         handle.generation_synced_version = handle.weight_version
-    if handle.colocated_inference:
-        handle.training_resident = False  # the policy was offloaded either way
     async with handle._generation_state_lock:
         handle.generation_state = "generation_ready"
 

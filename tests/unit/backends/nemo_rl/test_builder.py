@@ -358,6 +358,31 @@ _OPTIONAL_UPSTREAM_KEYS = {
     "automodel_cfg.dp_replicate_size",    # .get (models/automodel/setup.py:464)
     "automodel_cfg.automodel_kwargs",     # .get (models/automodel/setup.py:678)
     "automodel_cfg.lora_cfg.match_all_linear",  # PeftConfig.from_dict default; target_modules are explicit
+    "tokenizer.use_gigatoken",                                  # .get (algorithms/utils.py:483)
+    "automodel_cfg.checkpoint.single_rank_consolidation",       # presence-checked (models/automodel/checkpoint.py:115)
+    "automodel_cfg.checkpoint.consolidation_timeout_minutes",   # presence-checked (models/automodel/checkpoint.py:115)
+    "automodel_cfg.deterministic",                              # .get (models/policy/lm_policy.py:233)
+    "automodel_cfg.lora_cfg.restore_from",                      # .get (models/automodel/setup.py:1187)
+    # megatron_cfg: models/megatron/setup.py unless another file is named
+    "megatron_cfg.checkpoint",                                  # .get (:1192)
+    "megatron_cfg.clear_memory_caches_before_refit",            # .get (policy/workers/megatron_policy_worker.py:5105)
+    "megatron_cfg.cuda_graph_impl",                             # presence-checked (:2023)
+    "megatron_cfg.cuda_graph_modules",                          # presence-checked (:2031)
+    "megatron_cfg.cuda_graph_warmup_steps",                     # presence-checked (:2033)
+    "megatron_cfg.distributed_timeout_minutes",                 # .get (:532)
+    "megatron_cfg.fine_grained_activation_offloading",          # .get (:2048)
+    "megatron_cfg.offload_modules",                             # .get, under fine_grained_activation_offloading (:2058)
+    "megatron_cfg.flash_attention_version",                     # .get (:2004)
+    "megatron_cfg.fp32_lm_head",                                # .get (:1770)
+    "megatron_cfg.freeze_params_regex",                         # .get (:2760)
+    "megatron_cfg.use_fused_linear_logprobs",                   # .get (:2911)
+    "megatron_cfg.fused_linear_logprobs_chunk_size",            # read under use_fused_linear_logprobs only (:2913)
+    "megatron_cfg.manual_gc",                                   # .get (models/megatron/manual_gc.py:55)
+    "megatron_cfg.manual_gc_interval",                          # .get, under manual_gc (models/megatron/manual_gc.py:57)
+    "megatron_cfg.optimizer.overlap_cpu_optimizer_d2h_h2d",     # .get (:2097)
+    "megatron_cfg.peft.restore_from",                           # .get (:2828)
+    "megatron_cfg.reuse_logits_storage",                        # .get (:2115)
+    "megatron_cfg.use_gloo_process_groups",                     # presence-checked (:2293)
 }
 
 

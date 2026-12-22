@@ -30,3 +30,10 @@ TINKER_PG_LOSS_DEFAULTS = {
 ROW_LOSS = "tinker_row_loss"
 # Per-row count of the positions whose importance ratio the clamp changed, a "sample" row output.
 ROW_CLAMPED = "tinker_row_clamped_positions"
+
+
+def weighted_tokens_per_row(batch):
+    """Per row, the count of positions past 0 that carry a weight, zero for a row the sample mask drops.
+    The positions are counted, not the weights summed: cross_entropy's `token_mask` holds the client's signed
+    weights, whose sum can be zero or negative on a step that trains (a custom loss sends -dC/dlogprob)."""
+    return (batch["token_mask"][:, 1:] != 0).sum(-1) * batch["sample_mask"].float()

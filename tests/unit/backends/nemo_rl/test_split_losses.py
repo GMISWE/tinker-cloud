@@ -110,3 +110,15 @@ def test_every_metric_the_loss_returns_has_a_normalization(loss_fn):
     loss = _loss(loss_fn)
     _, metrics = _call(loss, *_batch())
     assert set(metrics) - {ROW_OUTPUTS_KEY} <= set(loss.metric_normalizations)
+
+
+@pytest.mark.parametrize("loss_fn", LOSS_FNS)
+def test_the_reduction_counts_the_positions_that_carry_a_weight(loss_fn):
+    """Regression guarded: the parent's count, the sum of token_mask. cross_entropy's token_mask holds the
+    client's signed weights; at a sum of zero or less the DTensor worker's finish raises "no valid response
+    tokens" on a step that trained, and the backend's stand-in tests cannot see that worker."""
+    _, batch = _batch()
+    batch["token_mask"][0, 1:] = torch.tensor([0.5, -0.7, 0.0, -2.0, 0.0, 0.0])
+    sequences, tokens, contribution = _loss(loss_fn).objective_reduction.local_counts(batch)
+    # row 0: three weighted positions; row 1: POSITIONS less the two masked; row 2: sample_mask 0
+    assert (sequences.item(), tokens.item(), contribution.item()) == (2.0, 3.0 + POSITIONS - 2, 3.0 + POSITIONS - 2)

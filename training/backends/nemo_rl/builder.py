@@ -181,6 +181,9 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
             "offload_optimizer_for_logprob": False,
             # Read by the Megatron worker only: its optimizer state leaves the GPU for the refit.
             "offload_optimizer_for_refit": True,
+            # Read by NeMo RL's weight synchronizer factory, which this backend does not call: the
+            # backend offloads the policy itself before a refit.
+            "offload_policy_before_refit": False,
             "automodel_cfg": {
                 "enabled": True,
                 # The worker's checkpoint format, read when the Policy is built. "false": no consolidated
@@ -195,6 +198,7 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
                 "activation_checkpointing": False,
                 "tensor_parallel_size": tp_size,
                 "context_parallel_size": cp_size,
+                "pipeline_parallel_size": 1,
                 "custom_parallel_plan": None,
             },
             "megatron_cfg": {
@@ -214,6 +218,11 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
                 "temperature": 1.0,
                 "top_p": 1.0,
                 "top_k": None,
+                # NeMo RL's validation sampling profile, required keys of its VllmConfig. Its chat routes
+                # compare a request with it; this backend samples through routes that take each request's own.
+                "val_temperature": 1.0,
+                "val_top_p": 1.0,
+                "val_top_k": None,
                 "stop_token_ids": None,
                 "stop_strings": None,
                 "vllm_cfg": {
