@@ -73,6 +73,8 @@ case_is "  the stop names the pod, its age and the two ways on" 1 \
 case_is "  and prints the recreate command" 1 "$(grep -c 'recreate it: kubectl -n ns delete pod p && POD=p NODE=node-b GPUS=4 IMAGE=img:1 ' <<< "$out")"
 # the deploy's own node and profile (node, automodel) are what the pod may differ in
 case_is "  with the pod's profile, not the deploy's" 1 "$(grep -c 'deploy_tinkercloud.sh --profile nemo_rl$' <<< "$out")"
+case_is "  and says before it that the profile is read from the backend" 1 \
+  "$(grep -B1 'recreate it:' <<< "$out" | grep -c 'deployed with BACKEND=nemo_rl, name its own profile')"
 # the stub's pod has no HF cache: without the empty value the site file's would give the new pod one
 case_is "  which keeps a pod without an HF cache without one" 1 "$(grep -c ' HF_CACHE_HOSTPATH= [^ ]*deploy_tinkercloud.sh ' <<< "$out")"
 case_is "  but not Kubernetes' refusal" 0 "$(grep -c 'may not change fields' <<< "$out")"
