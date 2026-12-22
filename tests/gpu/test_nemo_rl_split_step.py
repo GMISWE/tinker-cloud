@@ -2,7 +2,8 @@
 worker: each forward_backward returns its datums' logprobs in datum order, a step of two calls on the same
 datums has twice the gradient norm of a step of one, a clipped loss reports its range and the step no loss of
 its own, a colocated sample sent inside a step returns before the step closes and the step keeps its
-gradients, and the Megatron worker refuses a LoRA seed below 1 by name.
+gradients, a step whose weights sum below zero trains, and the Megatron worker refuses a LoRA seed below 1
+by name.
 
 Needs 2 GPUs and the model in the HF cache; starts its own Ray instance and its own server per worker.
 
@@ -107,5 +108,18 @@ def test_a_step_on_the_split_train_api(live_sdk, worker):
         print(f"[split] {worker} (e) sample inside the step returned after {waited:.1f} s; grad_norm of the two "
               f"calls around it {around}, without it {two}, ratio {around / two:.6f}")
         assert waited < SAMPLE_BOUND_S and around == pytest.approx(two, rel=NORM_REL)
+
+        # (f) weights that sum below zero train: the same datums with every weight negated give the
+        # negated gradient, so the norm of (b)'s one call (a custom loss sends signed weights)
+        negated = [types.Datum(model_input=datum.model_input, loss_fn_inputs={
+            "target_tokens": datum.loss_fn_inputs["target_tokens"],
+            "weights": types.TensorData(data=[-m for m in MASK], dtype="float32", shape=[len(MASK)]),
+        }) for datum in batch]
+        sent = client.forward_backward(negated, "cross_entropy")
+        signed = client.optim_step(adam).result().metrics["grad_norm"]
+        sent.result()
+        print(f"[split] {worker} (f) grad_norm with every weight negated {signed}, positive {one}, "
+              f"ratio {signed / one:.6f}")
+        assert signed == pytest.approx(one, rel=NORM_REL)
     finally:
         unload(live_sdk.servers[-1], client.model_id)

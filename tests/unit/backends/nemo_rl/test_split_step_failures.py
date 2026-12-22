@@ -251,3 +251,77 @@ def test_a_step_with_no_valid_token_is_refused_before_the_close(monkeypatch):
         assert (await _optim(backend, handle))["grad_norm"] == 1.0
 
     run(make_rig(monkeypatch, megatron=False), body)
+
+
+def test_a_step_whose_weights_sum_to_zero_or_less_trains(monkeypatch):
+    """Regression guarded: the valid-token count taken as the sum of the weights. A custom loss sends signed
+    weights (-dC/dlogprob); a step whose weights summed to zero or less was refused as "no valid token"."""
+    async def body(backend, handle, log):
+        handle.policy.outcomes = [1.0, 1.0]
+        await _fb(backend, handle, [ce_datum([1, 2, 3], weights=[0.5, -0.7, 0.0])])
+        assert (await _optim(backend, handle))["grad_norm"] == 1.0
+        await _fb(backend, handle, [ce_datum([1, 2, 3], weights=[1.0, -1.0, 0.0])])
+        assert (await _optim(backend, handle))["grad_norm"] == 1.0
+        assert "policy.abort_train_step" not in log and handle.weight_version == 2
+
+    run(make_rig(monkeypatch, megatron=False), body)
+
+
+@pytest.mark.parametrize("megatron", [False, True])
+def test_a_first_forward_backward_that_cannot_take_the_workers_is_remembered(monkeypatch, megatron):
+    """Regression guarded: a step's first forward_backward failed while the policy came back to the GPUs,
+    before the begin, and no refusal was recorded: the step's next forward_backward opened a step of its
+    own and the optim_step took an update that lacked the failed call's rows. On Megatron also: the model
+    failed for it, with no step open on its workers."""
+    async def body(backend, handle, log):
+        handle.policy.prepare_error = RuntimeError("CUDA out of memory")
+        handle.policy.outcomes = [1.0]
+        with pytest.raises(BackendError, match="CUDA out of memory"):
+            await _fb(backend, handle)
+        assert handle.step is None and handle.failure is None
+        with pytest.raises(BackendError, match="CUDA out of memory"):
+            await _fb(backend, handle)
+        with pytest.raises(BackendError, match="CUDA out of memory"):
+            await _optim(backend, handle)
+        assert "policy.train_microbatch" not in log and "policy.finish_train_step" not in log
+        await _fb(backend, handle)
+        assert (await _optim(backend, handle))["grad_norm"] == 1.0
+
+    run(make_rig(monkeypatch, megatron=megatron), body)
+
+
+@pytest.mark.parametrize("megatron", [False, True])
+def test_a_wake_inside_a_step_that_raises_leaves_the_policy_marked_offloaded(monkeypatch, megatron):
+    """Regression guarded: the policy marked resident after a wake that offloaded it and then raised. The
+    step's next pass skipped prepare_for_training: the Megatron worker refuses a pass on a paused step
+    (the model fails), and the DTensor worker runs it on a model on the CPU."""
+    async def body(backend, handle, log):
+        handle.policy.outcomes = [1.0]
+        await _fb(backend, handle)
+        prepared = log.count("policy.prepare_for_training")
+        handle.policy_generation.wake_error = RuntimeError("the wake failed")
+        with pytest.raises(RuntimeError, match="the wake failed"):
+            await asyncio.wait_for(_sample(handle, log), 5)
+        await _fb(backend, handle)
+        assert log.count("policy.prepare_for_training") == prepared + 1
+        assert (await _optim(backend, handle))["grad_norm"] == 1.0 and handle.failure is None
+
+    run(make_rig(monkeypatch, megatron=megatron), body)
+
+
+def test_a_load_clears_the_refusal_of_a_failed_step(monkeypatch, tmp_path):
+    """Regression guarded: the refusal a failed forward_backward recorded outliving a load of other weights:
+    every forward_backward after the load was refused for a step that trained on the replaced weights."""
+    monkeypatch.setattr(nb, "_policy_load_checkpoint", lambda policy, w, o: policy.log.append("policy.load"))
+    monkeypatch.setattr(nb, "_stage_foreign_adapter", lambda path: path)
+
+    async def body(backend, handle, log):
+        handle.policy.microbatch_errors = [RuntimeError("CUDA out of memory")]
+        handle.policy.outcomes = [1.0]
+        with pytest.raises(BackendError, match="CUDA out of memory"):
+            await _fb(backend, handle)
+        await backend.load_checkpoint(handle, tmp_path)
+        await _fb(backend, handle)
+        assert (await _optim(backend, handle))["grad_norm"] == 1.0
+
+    run(make_rig(monkeypatch, megatron=False), body)

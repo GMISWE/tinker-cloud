@@ -21,6 +21,7 @@ from nemo_rl.algorithms.loss.interfaces import (
 
 from ..common.importance_ratio import CLAMPED_POSITIONS, RATIO_LOG_CLAMP, importance_ratio
 from .loss_config import NO_CLIP, NO_GRAD_CLIP, ROW_CLAMPED, ROW_LOSS, TINKER_PG_LOSS_DEFAULTS  # noqa: F401  (re-exported)
+from .loss_config import weighted_tokens_per_row
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,15 @@ class _SumReduction(GlobalTokenMeanReduction):
 
     def loss_divisor(self, *, global_valid_toks, global_valid_seqs, global_objective_denominator):
         return torch.ones_like(global_valid_toks)
+
+    def local_counts(self, data):
+        """The parent's counts with the token count of `weighted_tokens_per_row`: the DTensor worker refuses
+        a step whose count is not positive, and the parent's count is the sum of the weights."""
+        sample_mask = data["sample_mask"].float()
+        weighted = weighted_tokens_per_row(data)
+        sequences, tokens = sample_mask.sum(), weighted.sum()
+        return sequences, tokens, self.denominator_contribution(
+            data, valid_tokens_per_response=weighted, sequence_count=sequences, token_count=tokens)
 
 
 @dataclass(frozen=True)

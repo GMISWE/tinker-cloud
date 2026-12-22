@@ -40,10 +40,11 @@ def _step(client, tinker, batch, loss_fn, learning_rate):
 
 
 @pytest.mark.parametrize("extreme_rows", [ROWS, 1])
-@pytest.mark.parametrize("scale", [1e30, 3e38])
-def test_a_step_with_a_non_finite_gradient_norm_fails_and_the_weights_stay(live_sdk, scale, extreme_rows):
-    """Weights of 1e30 leave the loss finite and the gradient norm infinite; 3e38 makes the loss infinite
-    too. With one extreme row, one training rank alone holds the extreme gradients. A step before it moves
+def test_a_step_with_a_non_finite_gradient_norm_fails_and_the_weights_stay(live_sdk, extreme_rows):
+    """Weights of 3e38 make the loss and the gradient norm non-finite: the forward_backward fails on its
+    loss and the optim_step on the norm. (Weights of 1e30 no longer do: the worker's norm, summed in
+    float64, read 1.8e32 on 2026-12-21 and the step was taken.) With one extreme row, one training rank
+    alone holds the extreme gradients. A step before it moves
     the LoRA off its zero start and fills the optimizer's momentum: without it a step taken on gradients
     the clip scaled to zero leaves the logprobs where they were, and the check below passes on a step
     that was taken. The sample after the refusal reads the engine: one left asleep by the refused step
@@ -52,6 +53,7 @@ def test_a_step_with_a_non_finite_gradient_norm_fails_and_the_weights_stay(live_
     import tinker
     from tinker import types
 
+    scale = 3e38
     ce = [sdk_ce_datum(types, tokens) for tokens in token_rows(ROWS)]
     extreme = [types.Datum(model_input=datum.model_input, loss_fn_inputs={
         "target_tokens": datum.loss_fn_inputs["target_tokens"],
@@ -67,8 +69,12 @@ def test_a_step_with_a_non_finite_gradient_norm_fails_and_the_weights_stay(live_
                       sampling_params=types.SamplingParams(max_tokens=4, temperature=0.0))
         sampled_before = sampler.sample(**greedy).result().sequences[0].tokens
         before = _logprob_sum(client, ce)
+        trained = client.forward_backward(extreme, "cross_entropy")
+        stepped = client.optim_step(tinker.AdamParams(learning_rate=1e-3))
+        with pytest.raises(ValueError, match="loss:sum.*not finite"):
+            trained.result()
         with pytest.raises(ValueError, match="grad norm is (inf|nan).*not taken") as refused:
-            _step(client, tinker, extreme, "cross_entropy", 1e-3)
+            stepped.result()
         started = time.monotonic()
         sampled_after = sampler.sample(**greedy).result(timeout=120).sequences[0].tokens
         sample_s = time.monotonic() - started

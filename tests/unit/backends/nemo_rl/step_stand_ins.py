@@ -102,7 +102,8 @@ class Policy:
     """The policy's split train calls, recorded in the log. `outcomes`: what each `finish_train_step` returns
     (a gradient norm) or raises (an exception), in order; `hold` blocks it until set. `microbatch_errors`:
     what each `train_microbatch` raises, in order, None for one that returns. `abort_error`: what
-    `abort_train_step` raises; `begin_error`: what the next `begin_train_step` raises. `begun` holds each step's (loss, gbs, mbs); `trained` each batch sent."""
+    `abort_train_step` raises; `begin_error`: what the next `begin_train_step` raises. `prepare_error`: what the next
+    `prepare_for_training` raises. `begun` holds each step's (loss, gbs, mbs); `trained` each batch sent."""
 
     def __init__(self, log):
         self.log = log
@@ -110,6 +111,7 @@ class Policy:
         self.microbatch_errors = []
         self.abort_error = None
         self.begin_error = None
+        self.prepare_error = None
         self.hold = None
         self.entered = threading.Event()
         self.begun = []
@@ -118,6 +120,9 @@ class Policy:
 
     def prepare_for_training(self):
         self.log.append("policy.prepare_for_training")
+        if self.prepare_error is not None:
+            error, self.prepare_error = self.prepare_error, None
+            raise error
 
     def begin_train_step(self, loss_fn, gbs, mbs):
         self.log.append("policy.begin_train_step")
