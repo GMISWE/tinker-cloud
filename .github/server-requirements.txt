@@ -12,7 +12,8 @@ fastapi==0.141.1
 pydantic==2.12.3
 httpx==0.27.2
 aiohttp==3.14.5
-tinkercloud-state-client==0.1.0
+# PyPI has no Linux arm64 build; there, the tests that start no server process still run
+tinkercloud-state-client==0.1.0 ; platform_machine == "x86_64"
 huggingface_hub==1.9.2
 safetensors
 numpy

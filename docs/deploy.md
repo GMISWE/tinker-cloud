@@ -26,7 +26,10 @@ MAC_HOST=my-mac ./scripts/deploy_tinkercloud.sh --source git --profile mlx --tar
 The server itself is `python -m training [--backend miles|nemo_rl|...]`; the deploy script runs it
 behind a Ray head. Its settings: [configuration.md](configuration.md). It needs the state server (Valkey), which the
 deploy starts beside it with `scripts/lib/state_server.sh`: data and unix socket in the target's `/data/state` (on a Mac
-`MAC_DIR/data/state`). A redeploy and `scripts/pod_rotate_server.sh` leave it running.
+`MAC_DIR/data/state`). A redeploy and `scripts/pod_rotate_server.sh` leave it running, and restart it only when another
+version of Valkey is installed; its data stays. Two state servers on one directory destroy the data. On Slurm the
+directory is in `data_dir`, which nodes may share: the deploy refuses a second job of the same `POD`, and a job's state
+server ends with the job. A Linux target must be x86_64: Valkey and the client package have no Linux arm64 build.
 
 Common knobs:
 
