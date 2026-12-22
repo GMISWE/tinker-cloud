@@ -9,7 +9,7 @@ class StateUnavailable(ConnectionError):
 class StateRefused(RuntimeError):
     """The server answered with an error: its memory is full, a script failed, a key has another type."""
 
-class State:
+class StateClient:
     """A connection every task of the process shares. A command that meets a broken connection, or gets no answer in
     10 s, raises StateUnavailable and is not sent again; the next one has a new connection. Calls in flight
     together reach the server in any order: await the first where the order matters. A command that waits
@@ -17,8 +17,9 @@ class State:
 
     def __init__(self, url: str) -> None:
         """Connects and pings; StateUnavailable when no server answers there, ValueError for a
-        URL that does not parse."""
-    def run(self, *args: bytes) -> Future[Reply]:
-        """Runs one command. Called on a running event loop, as `script` is."""
-    def script(self, source: str, keys: Sequence[bytes], args: Sequence[bytes]) -> Future[Reply]:
-        """Runs a Lua script; no other client's command runs between its first and its last."""
+        URL that does not parse or names a database other than 0."""
+    def execute_command(self, *args: bytes) -> Future[Reply]:
+        """Runs one command. Called on a running event loop, as `execute_script` is."""
+    def execute_script(self, source: str, keys: Sequence[bytes], args: Sequence[bytes]) -> Future[Reply]:
+        """Runs a Lua script; no other client's command runs between its first and its last. An error it raises
+        holds UTF-8 text only: another one breaks the connection and arrives as StateUnavailable."""

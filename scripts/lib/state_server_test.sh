@@ -83,6 +83,16 @@ before=$(pid)
 bash "$T/other_version.sh" start "$d" > /dev/null
 case_is "a start with another version installed restarts it" "restarted v" "$([ "$(pid)" != "$before" ] && echo restarted) $(ask GET kept)"
 
+# catches: a second server over the same files where the processes cannot be listed
+mkdir "$T/no_ps"; printf '#!/bin/sh\nexit 1\n' > "$T/no_ps/ps"; chmod +x "$T/no_ps/ps"
+before=$(pid)
+case_is "a start that cannot list the processes is refused" "1 $before" \
+  "$(PATH=$T/no_ps:$PATH "$script" start "$d" 2>&1 | grep -c 'cannot list the processes') $(pid)"
+
+# catches: a server no later call finds (`ps` in another locale), or whose URL names another socket (#, ?, %)
+case_is "a directory with a character a URL or ps changes is refused" "1 1" \
+  "$("$script" start "$T/é" 2>&1 | grep -c 'holds a character') $("$script" start "$T/run#1" 2>&1 | grep -c 'holds a character')"
+
 long=$T/$(printf 'x%.0s' $(seq 1 100))
 case_is "a directory too long for a socket is refused" 1 "$("$script" start "$long" 2>&1 | grep -c 'too long for a unix socket')"
 exit $fails

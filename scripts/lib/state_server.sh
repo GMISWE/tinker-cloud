@@ -40,13 +40,13 @@ install_server() {
 
 # valkey-cli waits for an answer without end, and macOS has no `timeout`: perl's alarm ends it after 2 s
 ask() { perl -e 'alarm 2; exec @ARGV' "$bin/valkey-cli" -s "$dir/valkey.sock" "$@" 2>&1; }
-# the pid of the server of $dir, if one runs. A server's title names its socket, as does its child's, which
+# the pid of the server of $dir, if one runs, and for a moment that of the child it has just forked. A server's title names its socket, as does its child's, which
 # rewrites the append-only file under another program's name; the working directory tells it from
 # one of another container's $dir, which a host's process list shows too (Linux only: a Mac runs no container of ours)
-pid_of_server() {
-  local pid
-  # shellcheck disable=SC2009  # pgrep prints no title on macOS, and reads the path as a pattern
-  ps -axww -o pid=,command= | title="valkey-server unixsocket:$dir/valkey.sock" awk 'index($0, ENVIRON["title"]) { print $1 }' \
+pids_of_server() {
+  local processes pid
+  processes=$(ps -axww -o pid=,command=) || die "cannot list the processes, so not tell whether a server of $dir runs"
+  title="valkey-server unixsocket:$dir/valkey.sock" awk 'index($0, ENVIRON["title"]) { print $1 }' <<< "$processes" \
     | while read -r pid; do [ -d /proc ] && ! [ "/proc/$pid/cwd" -ef "$dir" ] || echo "$pid"; done
 }
 wait_for_answer() {  # <what failed>: without a limit while the server says that it reads its data
@@ -57,14 +57,19 @@ wait_for_answer() {  # <what failed>: without a limit while the server says that
     sleep 0.05
   done
 }
-gone() { [ -z "$(pid_of_server)" ]; }
+gone() {
+  local pids
+  pids=$(pids_of_server) || exit 1   # by hand: `set -e` is off inside a condition
+  [ -z "$pids" ]
+}
 stop_server() {
-  local pid end=$((SECONDS + WAIT_S))
-  pid=$(pid_of_server)
-  [ -n "$pid" ] || return 0
-  kill "$pid"   # TERM: it writes its data and exits
+  local pid pids end=$((SECONDS + WAIT_S))
+  pids=$(pids_of_server)
+  for pid in $pids; do
+    kill "$pid" || true   # TERM: it writes its data and exits. One that is gone by now is no error; the loop judges
+  done
   until gone; do
-    [ "$SECONDS" -lt "$end" ] || die "the server of $dir (pid $pid) still runs after $WAIT_S s; its log: $dir/valkey.log"
+    [ "$SECONDS" -lt "$end" ] || die "the server of $dir (pid $pids) still runs after $WAIT_S s; its log: $dir/valkey.log"
     sleep 0.05
   done
 }
@@ -78,14 +83,16 @@ esac
 if [ "$cmd" = stop ] && [ ! -d "$2" ]; then exit 0; fi
 umask 077   # the data is as private as the socket
 mkdir -p "$2"
-dir=$(cd "$2" && pwd -P)   # one spelling: pid_of_server compares it
+dir=$(cd "$2" && pwd -P)   # one spelling: pids_of_server compares it
+# `ps` prints other characters as the locale has it, and a URL reads some of them as its own
+[[ ! $dir =~ [^A-Za-z0-9/._-] ]] || die "$dir holds a character other than A-Z a-z 0-9 / . _ -"
 # sun_path holds 104 bytes on macOS and 108 on Linux, the closing NUL included
 [ "$(printf %s "$dir/valkey.sock" | wc -c)" -lt 104 ] || die "$dir is too long for a unix socket's path"
 if [ "$cmd" = stop ]; then stop_server; exit 0; fi
 
 install_server
 if ! gone; then   # by its process, not its socket: a second server on the same files would ruin them
-  wait_for_answer "the server of $dir (pid $(pid_of_server)) runs but does not answer"
+  wait_for_answer "the server of $dir (pid $(pids_of_server)) runs but does not answer"
   running=$(ask INFO server | tr -d '\r' | sed -n 's/^valkey_version://p')
   installed=$("$bin/valkey-server" --version | sed -E 's/.* v=([^ ]+).*/\1/')
   [ "$running" = "$installed" ] || stop_server
