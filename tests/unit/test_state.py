@@ -3,6 +3,8 @@ leaves nothing behind."""
 import os
 import subprocess
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -15,11 +17,7 @@ ENTRY_POINTS = {
 }
 
 
-@pytest.mark.parametrize("url", [None, "redis://:hunter2@127.0.0.1:1", "hunter2"])
-@pytest.mark.parametrize("process", ENTRY_POINTS)
-def test_an_entry_point_refuses_to_start_without_the_state_server(process, url, tmp_path):
-    """Catches an entry point that starts anyway, and fails at the first request that needs the state; one that
-    refuses only after it has moved files in METADATA_DIR; and a message that puts the URL's password in the log."""
+def assert_refuses(process, url, tmp_path):
     env = {**os.environ, "PYTHONPATH": str(REPO), "METADATA_DIR": str(tmp_path / "meta"),
            "TINKERCLOUD_CHECKPOINT_BASE": str(tmp_path / "ckpt"), "TINKERCLOUD_CONTROL_SOCKET": str(tmp_path / "c.sock"),
            "TINKER_API_KEY": "k"}
@@ -33,3 +31,24 @@ def test_an_entry_point_refuses_to_start_without_the_state_server(process, url, 
     assert last.startswith(f"{process}: ") and "TINKERCLOUD_STATE_URL" in last, r.stderr[-2000:]
     assert "hunter2" not in r.stderr
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("url", [None, "redis://:hunter2@127.0.0.1:1", "hunter2"])
+@pytest.mark.parametrize("process", ENTRY_POINTS)
+def test_an_entry_point_refuses_to_start_without_the_state_server(process, url, tmp_path):
+    """Catches an entry point that starts anyway, and fails at the first request that needs the state; one that
+    refuses only after it has moved files in METADATA_DIR; and a message that puts the URL's password in the log."""
+    assert_refuses(process, url, tmp_path)
+
+
+@pytest.mark.parametrize("process", ENTRY_POINTS)
+def test_an_entry_point_names_the_setting_when_an_http_server_answers(process, tmp_path):
+    """The client's error for an answer that is not Redis has several lines: catches a message whose last line names
+    neither the process nor the setting."""
+    server = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        assert_refuses(process, f"redis://:hunter2@127.0.0.1:{server.server_port}", tmp_path)
+    finally:
+        server.shutdown()
+        server.server_close()
