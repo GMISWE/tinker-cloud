@@ -5,6 +5,7 @@ This module defines Pydantic models for all API request payloads,
 providing validation and documentation.
 """
 import math
+import struct
 from typing import Annotated, Any, Dict, Iterable, List, Literal, Optional, Sequence, Union
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt, ValidationError, validator, model_validator
@@ -391,10 +392,28 @@ def refuse_empty_model_inputs(data: Sequence[Datum]) -> None:
 # a zero advantage is NaN). -inf stays a value of `logprobs`: a sampler returns it for a token whose
 # logprob was not finite, and the RL losses clamp and count it.
 NAN_REFUSED_INPUTS = ("logprobs", "advantages", "weights")
+# The loss inputs in which a value whose magnitude is beyond float32 is refused too: the backends read them as
+# float32, where such a value is inf (a JSON 1e39 as much as a proto inf). An advantage or a weight
+# multiplies its position's term of the loss, so one infinite value makes the loss and every gradient of the pass
+# inf or NaN; the pass's future fails, and the gradients it added fail the next optim_step for all the passes
+# accumulated with it (verl's engine then zeroes them).
+INF_REFUSED_INPUTS = ("advantages", "weights")
+# the largest finite float32, from its bit pattern: this module is imported by the gateway, which loads no numpy
+# (tests/unit/gateway/test_imports.py)
+FLOAT32_MAX = struct.unpack("<f", bytes.fromhex("ffff7f7f"))[0]
 
 
-def refuse_nan_inputs(data: Sequence[Datum]) -> None:
-    """Raises ValueError (a 400) naming the first datum and input of NAN_REFUSED_INPUTS that holds NaN."""
+def _beyond_float32(values: Any) -> bool:
+    """Whether a value of `values` (a list or an array) is inf, or a finite number too large for float32.
+    The list's values are not typed at the boundary: one that is not a number is left to the converter."""
+    if is_array(values):
+        return bool((abs(values) > FLOAT32_MAX).any())
+    return any(isinstance(v, (int, float)) and abs(v) > FLOAT32_MAX for v in values)
+
+
+def refuse_non_finite_inputs(data: Sequence[Datum]) -> None:
+    """Raises ValueError (a 400) naming the first datum and input of NAN_REFUSED_INPUTS that holds NaN, or of
+    INF_REFUSED_INPUTS that holds a value beyond float32."""
     for i, datum in enumerate(data):
         for name in NAN_REFUSED_INPUTS:
             if name not in datum.loss_fn_inputs:   # a loss reads some of them
@@ -403,6 +422,8 @@ def refuse_nan_inputs(data: Sequence[Datum]) -> None:
             # NaN is the one value that differs from itself; an array compares elementwise
             if (values != values).any() if is_array(values) else any(v != v for v in values):
                 raise ValueError(f"loss_fn_inputs[{name!r}] of datum {i} holds NaN")
+            if name in INF_REFUSED_INPUTS and _beyond_float32(values):
+                raise ValueError(f"loss_fn_inputs[{name!r}] of datum {i} holds a value that is inf as float32")
 
 
 def refuse_misshapen_inputs(data: Sequence[Datum]) -> None:

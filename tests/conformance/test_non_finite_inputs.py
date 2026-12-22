@@ -1,6 +1,6 @@
 """Numbers no loss can train on are refused with 400 when the request is posted, on the JSON and on the
-proto arrival: NaN in a datum's `logprobs`, `advantages` or `weights`, and a `loss_fn_config` number
-that is inf or NaN. Before this the request was queued and its future failed, or returned NaN metrics.
+proto arrival: NaN in a datum's `logprobs`, `advantages` or `weights`, inf in its `advantages` or `weights`,
+and a `loss_fn_config` number that is inf or NaN. Before this the request was queued and its future failed, or returned NaN metrics.
 A body the request model refuses is 422 when it holds NaN or Infinity, as when it does not."""
 import json
 import math
@@ -8,7 +8,7 @@ import math
 import numpy as np
 import pytest
 
-from tinkercloud.training.models.requests import NAN_REFUSED_INPUTS
+from tinkercloud.training.models.requests import INF_REFUSED_INPUTS, NAN_REFUSED_INPUTS
 from tinkercloud.training.proto import tinker_public_pb2 as pb
 
 from .test_proto_wire import PROTO
@@ -59,6 +59,19 @@ def test_nan_in_a_loss_input_is_400_naming_the_field(server, model, arrival, nam
     r = _post(server, arrival, model, {**inputs, name: [0.5, math.nan, 0.5]}, loss_fn)
     assert r.status_code == 400, (r.status_code, r.text)
     assert f"loss_fn_inputs['{name}']" in r.json()["error"] and "NaN" in r.json()["error"]
+
+
+@pytest.mark.parametrize("arrival", ARRIVALS)
+@pytest.mark.parametrize("name", INF_REFUSED_INPUTS)
+@pytest.mark.parametrize("value", [math.inf, -math.inf])
+def test_inf_in_an_advantage_or_a_weight_is_400_naming_the_field(server, model, arrival, name, value):
+    """The route checked for NaN alone and queued it; the fake backend reads neither input, so its future
+    succeeded here, while a real backend's loss was inf and its gradients failed the next optim_step."""
+    loss_fn = "cross_entropy" if name == "weights" else "importance_sampling"
+    inputs = {"weights": [1.0] * N} if name == "weights" else {"logprobs": [-0.5] * N, "advantages": [1.0] * N}
+    r = _post(server, arrival, model, {**inputs, name: [0.5, value, 0.5]}, loss_fn)
+    assert r.status_code == 400, (r.status_code, r.text)
+    assert f"loss_fn_inputs['{name}'] of datum 0 holds a value that is inf as float32" in r.json()["error"]
 
 
 @pytest.mark.parametrize("arrival", ARRIVALS)
