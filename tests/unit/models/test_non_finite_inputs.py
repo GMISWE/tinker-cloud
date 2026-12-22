@@ -1,13 +1,16 @@
-"""NaN in a datum's `logprobs`, `advantages` or `weights` is refused by field on both arrivals: a JSON
-body carries its values as a list, a proto body as an array. No loss can guard against NaN (a clamp
-keeps it). -inf in `logprobs` is accepted: a sampler returns it for a token whose logprob was not finite."""
+"""NaN in a datum's `logprobs`, `advantages` or `weights`, and inf in its `advantages` or `weights`, is
+refused by field on both arrivals: a JSON body carries its values as a list, a proto body as an array.
+No loss can guard against NaN (a clamp keeps it), and an infinite advantage or weight makes the loss
+infinite. -inf in `logprobs` is accepted: a sampler returns it for a token whose logprob was not finite."""
 import json
 import math
 
 import numpy as np
 import pytest
 
-from tinkercloud.training.models.requests import NAN_REFUSED_INPUTS, ForwardBackwardRequest, refuse_nan_inputs
+from tinkercloud.training.models.requests import (
+    INF_REFUSED_INPUTS, NAN_REFUSED_INPUTS, ForwardBackwardRequest, refuse_non_finite_inputs,
+)
 from tinkercloud.training.proto import tinker_public_pb2 as pb
 from tinkercloud.training.proto.request_conv import parse_forward_backward_request
 
@@ -43,11 +46,29 @@ def test_nan_in_a_loss_input_is_refused_by_field(arrival, name):
     """A check that reads lists only passes the proto arrival, and one written for arrays fails on a list."""
     inputs = {"advantages": [0.0, 1.0, 0.0], name: [0.5, math.nan, 0.5]}
     with pytest.raises(ValueError, match=rf"loss_fn_inputs\['{name}'\] of datum 0 holds NaN"):
-        refuse_nan_inputs(_datums(arrival, inputs))
+        refuse_non_finite_inputs(_datums(arrival, inputs))
+
+
+@pytest.mark.parametrize("arrival", ARRIVALS)
+@pytest.mark.parametrize("name", INF_REFUSED_INPUTS)
+@pytest.mark.parametrize("value", [math.inf, -math.inf])
+def test_inf_in_an_advantage_or_a_weight_is_refused_by_field(arrival, name, value):
+    """A check for NaN alone queues it: the pass's loss is inf, and its gradients fail the next optim_step."""
+    inputs = {"advantages": [0.0, 1.0, 0.0], name: [0.5, value, 0.5]}
+    with pytest.raises(ValueError, match=rf"loss_fn_inputs\['{name}'\] of datum 0 holds a value that is inf as float32"):
+        refuse_non_finite_inputs(_datums(arrival, inputs))
+
+
+@pytest.mark.parametrize("name", INF_REFUSED_INPUTS)
+def test_a_json_value_past_float32_is_refused(name):
+    """A check for inf alone passes 1e39, a finite JSON number that the backends' float32 reads as inf."""
+    inputs = {"advantages": [0.0, 1.0, 0.0], name: [0.5, -1e39, 0.5]}
+    with pytest.raises(ValueError, match=rf"loss_fn_inputs\['{name}'\] of datum 0 holds a value that is inf as float32"):
+        refuse_non_finite_inputs(_datums("json", inputs))
 
 
 @pytest.mark.parametrize("arrival", ARRIVALS)
 def test_minus_inf_in_logprobs_and_finite_extremes_are_accepted(arrival):
     """A refusal of every value that is not finite turns away the sampler's own -inf."""
-    refuse_nan_inputs(_datums(arrival, {"logprobs": [-math.inf, -1e30, -0.5], "advantages": [0.0, -1.0, 3e38],
+    refuse_non_finite_inputs(_datums(arrival, {"logprobs": [-math.inf, -1e30, -0.5], "advantages": [0.0, -1.0, 3e38],
                                         "weights": [1e30, 0.0, -1.0]}))
