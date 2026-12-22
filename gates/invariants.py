@@ -100,6 +100,17 @@ REGISTRY: dict[str, Invariant] = {
             paper_ref="sec:model (observation function, ver(S))",
         ),
         Invariant(
+            id="SAMPLE_TRAIN_PARITY",
+            statement=(
+                "the same tokens under the same weights have the same logprobs "
+                "in the sampler and in the trainer, before and after a step"
+            ),
+            level="E0",
+            comparator="e0_bitwise",
+            tolerance_source="exact",
+            paper_ref="none (no label yet)",
+        ),
+        Invariant(
             id="ADAPTER_ORACLE",
             statement=(
                 "training-engine logprobs match an offline fp32 HF(+PEFT) oracle "
