@@ -60,8 +60,9 @@ def test_a_callers_mistake_is_not_an_outage(server):
     for url in ("/data/state/valkey.sock", "redis+unx:///s"):
         with pytest.raises(ValueError, match="did not parse"):
             StateClient(url)
-    with pytest.raises(ValueError, match="names a database"):
-        StateClient(server.url + "?db=1")
+    for setting in ("db=1", "protocol=resp3"):
+        with pytest.raises(ValueError, match="names a database or a protocol"):
+            StateClient(f"{server.url}?{setting}")
 
     async def main():
         with pytest.raises(ValueError, match="empty command"):

@@ -24,6 +24,9 @@ first=$(pid)
 # catches: a second start (every rotate runs one) that starts another server over the same files
 "$script" start "$d" > /dev/null
 case_is "a second start keeps the running server" "$first" "$(pid)"
+# catches: a password for another server in the caller's environment taken for this one's failure
+case_is "a password in the environment changes nothing" "redis+unix://$d/valkey.sock" \
+  "$(REDISCLI_AUTH=x VALKEYCLI_AUTH=x "$script" start "$d" 2>&1)"
 # catches: a second server over the same files, reached by another spelling of their directory
 ln -s "$d" "$T/link"
 case_is "a start through a symlink finds the same server" "redis+unix://$d/valkey.sock $first" "$("$script" start "$T/link") $(pid)"
@@ -73,6 +76,12 @@ kill -CONT "$running"
   echo 'wait_for_answer "gave up"; echo waited'; } > "$T/loading.sh"
 case_is "a server that reads its data is waited for" waited "$(bash "$T/loading.sh" start "$d" 2>&1)"
 
+# catches: a start that waits for a server that is ending, then fails with none running
+running=$(pid); kill -STOP "$running"
+"$script" start "$d" > "$T/late_start" 2>&1 & late=$!
+sleep 1; kill -KILL "$running"; wait "$late"; rc=$?
+case_is "a start while the server ends brings up the next" "0 new" "$rc $([ "$(pid)" != "$running" ] && [ -n "$(pid)" ] && echo new)"
+
 # catches: a stop that needs the network where the build is not installed
 mkdir "$T/home"
 case_is "a stop installs nothing" "0 0" "$(HOME=$T/home "$script" stop "$T/never" > /dev/null 2>&1; echo $?) $(find "$T/home" -mindepth 1 | wc -l | tr -d ' ')"
@@ -88,6 +97,18 @@ mkdir "$T/no_ps"; printf '#!/bin/sh\nexit 1\n' > "$T/no_ps/ps"; chmod +x "$T/no_
 before=$(pid)
 case_is "a start that cannot list the processes is refused" "1 $before" \
   "$(PATH=$T/no_ps:$PATH "$script" start "$d" 2>&1 | grep -c 'cannot list the processes') $(pid)"
+
+# catches: a second server over the files of one that runs in another container, whose processes `ps` does not list
+printf '#!/bin/sh\n' > "$T/no_ps/ps"
+case_is "a start beside a server of another container is refused" "1 $before" \
+  "$(PATH=$T/no_ps:$PATH "$script" start "$d" 2>&1 | grep -c 'no process of this machine or container') $(pid)"
+
+# catches: another user's server taken for gone. Process 1 stands in for it: only root may read its directory
+if [ -d /proc ] && ! readlink /proc/1/cwd > /dev/null; then
+  printf '#!/bin/sh\necho "1 valkey-server unixsocket:%s/valkey.sock"\n' "$d" > "$T/no_ps/ps"
+  case_is "another user's server is neither started again nor called stopped" "1 1" \
+    "$(PATH=$T/no_ps:$PATH "$script" start "$d" 2>&1 | grep -c 'cannot tell') $(PATH=$T/no_ps:$PATH "$script" stop "$d" 2>&1 | grep -c 'cannot tell')"
+fi
 
 # catches: a server no later call finds (`ps` in another locale), or whose URL names another socket (#, ?, %)
 case_is "a directory with a character a URL or ps changes is refused" "1 1" \

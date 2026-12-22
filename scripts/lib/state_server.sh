@@ -9,7 +9,8 @@
 #
 # Linux runs Valkey's own build of VERSION, checked against SHA256, from ~/.cache/tinkercloud. A Mac runs
 # Homebrew's valkey, whatever its version: Valkey publishes no Mac build. The server listens on the socket only,
-# which its user alone may open. Two starts of one <dir> at the same time are not guarded against.
+# which its user alone may open. <dir> is on a local disk: a start cannot see the server of
+# another machine that shares it. Two starts of one <dir> at the same time are not guarded against.
 set -euo pipefail
 VERSION=9.2.2
 SHA256=b6c293fe97ca05fc189258ae5ebe8ff3efddfb68d4060305b2be024884ec7c73   # of the x86_64 build for glibc 2.35 and later
@@ -38,8 +39,9 @@ install_server() {
   mv -T "$tmp/$name" "$home" 2> /dev/null || [ -x "$bin/valkey-server" ] || die "could not put the build at $home"
 }
 
-# valkey-cli waits for an answer without end, and macOS has no `timeout`: perl's alarm ends it after 2 s
-ask() { perl -e 'alarm 2; exec @ARGV' "$bin/valkey-cli" -s "$dir/valkey.sock" "$@" 2>&1; }
+# valkey-cli waits for an answer without end, and macOS has no `timeout`: perl's alarm ends it after 2 s.
+# The server has no password: one in the caller's environment only adds a warning to the reply
+ask() { env -u REDISCLI_AUTH -u VALKEYCLI_AUTH perl -e 'alarm 2; exec @ARGV' "$bin/valkey-cli" -s "$dir/valkey.sock" "$@" 2>&1; }
 # the pid of the server of $dir, if one runs, and for a moment that of the child it has just forked. A server's title names its socket, as does its child's, which
 # rewrites the append-only file under another program's name; the working directory tells it from
 # one of another container's $dir, which a host's process list shows too (Linux only: a Mac runs no container of ours)
@@ -47,12 +49,22 @@ pids_of_server() {
   local processes pid
   processes=$(ps -axww -o pid=,command=) || die "cannot list the processes, so not tell whether a server of $dir runs"
   title="valkey-server unixsocket:$dir/valkey.sock" awk 'index($0, ENVIRON["title"]) { print $1 }' <<< "$processes" \
-    | while read -r pid; do [ -d /proc ] && ! [ "/proc/$pid/cwd" -ef "$dir" ] || echo "$pid"; done
+    | while read -r pid; do
+        if [ -d /proc ] && ! [ "/proc/$pid/cwd" -ef "$dir" ]; then
+          # another directory, or a process that has just ended (it has no command line then), or another user's
+          readlink "/proc/$pid/cwd" > /dev/null || [ -z "$(tr -d '\0' 2> /dev/null < "/proc/$pid/cmdline")" ] \
+            || die "process $pid may be the server of $dir, and this user cannot tell"
+        else
+          echo "$pid"
+        fi
+      done
 }
-wait_for_answer() {  # <what failed>: without a limit while the server says that it reads its data
+# without a limit while the server says that it reads its data; with may_end, also until its process ends
+wait_for_answer() {  # <what failed> [may_end]
   local end=$((SECONDS + WAIT_S)) reply
   until reply=$(ask PING); [ "$reply" = PONG ]; do
     case "$reply" in LOADING*) end=$((SECONDS + WAIT_S)) ;; esac
+    if [ "${2:-}" = may_end ] && gone; then return 0; fi
     [ "$SECONDS" -lt "$end" ] || die "$1 after $WAIT_S s; its log: $dir/valkey.log"
     sleep 0.05
   done
@@ -92,12 +104,19 @@ if [ "$cmd" = stop ]; then stop_server; exit 0; fi
 
 install_server
 if ! gone; then   # by its process, not its socket: a second server on the same files would ruin them
-  wait_for_answer "the server of $dir (pid $(pids_of_server)) runs but does not answer"
-  running=$(ask INFO server | tr -d '\r' | sed -n 's/^valkey_version://p')
+  wait_for_answer "the server of $dir (pid $(pids_of_server)) runs but does not answer" may_end
+fi
+if ! gone; then
+  running=$(ask INFO server | tr -d '\r' | sed -n 's/^valkey_version://p') \
+    || gone || die "the server of $dir does not tell its version"
   installed=$("$bin/valkey-server" --version | sed -E 's/.* v=([^ ]+).*/\1/')
   [ "$running" = "$installed" ] || stop_server
 fi
 if gone; then
+  case "$(ask PING)" in
+    "Could not connect"*) ;;
+    *) die "a server that is no process of this machine or container serves $dir" ;;
+  esac
   # noeviction: under a memory limit a full server refuses a write; an evicting one would drop records. No limit is
   # set here
   "$bin/valkey-server" --daemonize yes --port 0 --unixsocket "$dir/valkey.sock" --unixsocketperm 700 --dir "$dir" \

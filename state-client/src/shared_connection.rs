@@ -8,7 +8,7 @@ use std::{
 use pyo3_async_runtimes::tokio::get_runtime;
 use redis::{
     aio::{ConnectionManager, ConnectionManagerConfig},
-    Client, Cmd, ErrorKind, RedisError, RedisResult, Script, Value,
+    Client, Cmd, ErrorKind, ProtocolVersion, RedisError, RedisResult, Script, Value,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -31,12 +31,14 @@ struct NumberedManager {
 }
 
 impl SharedConnection {
-    /// Fails for a URL that does not parse or names a database; it connects at the first request.
+    /// Fails for a URL that does not parse, or names a database or another protocol than RESP2; it connects at the first request.
     pub fn new(url: &str) -> RedisResult<Self> {
         let client = Client::open(url)?;
-        // redis-rs reports a refused SELECT as if it were the answer to the command that follows
-        if client.get_connection_info().redis_settings().db() != 0 {
-            return Err((ErrorKind::InvalidClientConfig, "the URL names a database; the state server's is 0").into());
+        let settings = client.get_connection_info().redis_settings();
+        // redis-rs reports a refused SELECT, and a login refused in RESP3, as the answer to the command that follows
+        if settings.db() != 0 || !matches!(settings.protocol(), ProtocolVersion::RESP2) {
+            let reason = "the URL names a database or a protocol; the state client uses database 0 and RESP2";
+            return Err((ErrorKind::InvalidClientConfig, reason).into());
         }
         let manager = new_manager(&client)?;
         Ok(SharedConnection { client, current: Arc::new(Mutex::new(NumberedManager { number: 0, manager })) })
