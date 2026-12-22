@@ -5,8 +5,9 @@
 #                         [--source dev|git] [--target k8s|docker|slurm|mac] [--code-only]
 #
 # Profiles (cased by BASE IMAGE — the images ship incompatible stacks)
-#   nemo_rl  (default) NeMo RL server backend. Image nvcr.io/nvidia/nemo-rl:*.
-#            Overlays RL/nemo_rl, starts a Ray head + `python3 -m training`
+#   nemo_rl  (default) NeMo RL server backend. Image nvcr.io/nvidia/nemo-rl:*, brought to the RL checkout's
+#            commit by lib/nemo_rl_env.sh: a new pod installs that commit's packages, a later deploy
+#            finds them. The commit must be in RL_REPO. Overlays RL/nemo_rl, starts a Ray head + `python3 -m training`
 #            (TINKERCLOUD_BACKEND=nemo_rl), health-checks the API port (API_PORT). GPUS=4.
 #   megatron_bridge  cu13 recipe env (feature 004 P5, the FAITHFUL Evo2 classifier).
 #            Image nvcr.io/nvidia/pytorch:26.04-py3. Builds the bionemo-recipes
@@ -107,7 +108,7 @@ BACKEND_ENV=()   # backend knobs as KEY=VAL, exported to the server process (ste
 CONTAINER_USER=  # uid the container runs as; blank keeps the image's default user
 case "$PROFILE" in
   nemo_rl)
-    IMAGE="${IMAGE:-nvcr.io/nvidia/nemo-rl:v0.7.0}"
+    IMAGE="${IMAGE:-nvcr.io/nvidia/nemo-rl:v0.8.0}"
     BACKEND="${BACKEND:-nemo_rl}"
     GPUS="${GPUS:-4}"
     NODE="${NODE:-$DEFAULT_NODE}"
@@ -223,7 +224,7 @@ DOCKER="${DOCKER:-docker}"
 TINKER_CLOUD_REPO="${TINKER_CLOUD_REPO:-https://github.com/GMISWE/tinker-cloud.git}"
 TINKER_CLOUD_REF="${TINKER_CLOUD_REF:-main}"
 RL_REPO="${RL_REPO:-https://github.com/GavinZhu-GMI/RL.git}"
-RL_REF="${RL_REF:-main}"
+RL_REF="${RL_REF:-001-dual-backend-support}"
 TINKER_GMI_REPO="${TINKER_GMI_REPO:-https://github.com/GMISWE/tinker_gmi.git}"
 TINKER_GMI_REF="${TINKER_GMI_REF:-main}"
 COOKBOOK_REPO="${COOKBOOK_REPO:-https://github.com/GMISWE/tinker-cookbook.git}"
@@ -531,7 +532,7 @@ elif [ "$SOURCE" = git ]; then
   [ -n "$EXTRA_TAR_PATHS" ] && { echo "ERROR: --profile megatron_bridge needs --source dev (bionemo-recipes submodule)"; exit 1; }
   echo "    cloning: tinker-cloud@$TINKER_CLOUD_REF RL@$RL_REF tinker_gmi@$TINKER_GMI_REF tinker-cookbook@$COOKBOOK_REF"
   git clone -q --depth 1 --branch "$TINKER_CLOUD_REF" "$TINKER_CLOUD_REPO" "$TMP/src/tinker-cloud"
-  [ -f "$TMP/src/tinker-cloud/scripts/lib/pinned_checkout.sh" ] || {
+  [ -f "$TMP/src/tinker-cloud/scripts/lib/nemo_rl_env.sh" ] || {
     echo "ERROR: tinker-cloud@$TINKER_CLOUD_REF is older than this deploy script's bundle layout; deploy it with its own scripts/deploy_tinkercloud.sh"; exit 1; }
   git clone -q --depth 1 --branch "$RL_REF"           "$RL_REPO"           "$TMP/src/RL"
   git clone -q --depth 1 --branch "$TINKER_GMI_REF"   "$TINKER_GMI_REPO"   "$TMP/src/tinker_gmi"
@@ -544,7 +545,7 @@ tar -C "$SRC" -czf "$TMP/code.tar.gz" \
   --exclude='.git' --exclude='__pycache__' --exclude='*.pyc' --exclude='.pytest_cache' \
   --exclude='.venv' --exclude='tinker-cookbook/attic' \
   tinker-cloud/training tinker-cloud/tests tinker-cloud/gates tinker-cloud/pyproject.toml \
-  tinker-cloud/scripts/gates tinker-cloud/scripts/lib/pinned_checkout.sh \
+  tinker-cloud/scripts/gates tinker-cloud/scripts/lib/pinned_checkout.sh tinker-cloud/scripts/lib/nemo_rl_env.sh \
   RL/nemo_rl \
   tinker_gmi/src tinker_gmi/pyproject.toml tinker_gmi/README.md \
   tinker-cookbook/tinker_cookbook tinker-cookbook/pyproject.toml tinker-cookbook/README.md \
@@ -577,6 +578,7 @@ start_server() {
 
 # --- 3. copy in --------------------------------------------------------------
 if [ "$TARGET" = mac ]; then echo "==> [3/6] copying code into target"; else echo "==> [3/6] copying code + token into target"; fi
+[ "$TARGET" != k8s ] || ex_long_idle "$SETUP_RUN"   # an earlier deploy's setup may still read the files below
 CP "$TMP/code.tar.gz" /tmp/code.tar.gz
 if [ "$TARGET" = mac ]; then
   # no token is copied: a Mac user's own Hugging Face login serves the downloads
@@ -600,6 +602,16 @@ else
   EX "$HF_TOKEN_CHECK" > /dev/null || echo "    note: no HF token, or the exec failed (fine for public weights)"
 fi
 
+RL_COMMIT=$(git -C "$SRC/RL" rev-parse HEAD)
+if [ "$PROFILE" = nemo_rl ]; then
+  # the newest of the RL files the install reads (scripts/lib/nemo_rl_env.sh): a commit without it fails half way
+  git -C "$SRC/RL" cat-file -e "$RL_COMMIT:docker/install_mooncake.sh" 2> /dev/null || {
+    echo "ERROR: RL commit $RL_COMMIT has no docker/install_mooncake.sh, which the package install runs; deploy a later one"; exit 1; }
+  # the setup fetches this commit in the target: a commit that was never pushed must fail before the server stops
+  EX "d=\$(mktemp -d) && git init -q --bare \$d && git -C \$d fetch -q --depth 1 --filter=tree:0 '$RL_REPO' $RL_COMMIT; rc=\$?; rm -rf \$d; exit \$rc" || {
+    echo "ERROR: the target could not fetch RL commit $RL_COMMIT from $RL_REPO; push it, or name its repository in RL_REPO"; exit 1; }
+fi
+
 # --- 4. in-container setup ---------------------------------------------------
 # A running server stops here, once: after every step that can fail without touching the target,
 # before setup replaces its code and packages and step 5 its Ray head. A RUN_SERVER=0 profile runs
@@ -609,7 +621,13 @@ if [ "$RUN_SERVER" = 1 ]; then
   EX "$SERVER_STOP"
 fi
 echo "==> [4/6] running in-container setup (profile=$PROFILE)"
-EX "PROFILE=$PROFILE MILES_REPO='${MILES_REPO:-}' MILES_REF='${MILES_REF:-}' bash /tmp/setup_container.sh"
+SETUP="PROFILE=$PROFILE RL_REPO='$RL_REPO' RL_COMMIT=$RL_COMMIT MILES_REPO='${MILES_REPO:-}' MILES_REF='${MILES_REF:-}' bash /tmp/setup_container.sh"
+if [ "$TARGET" = k8s ]; then
+  echo "    its output prints when it ends; until then: /tmp/$SETUP_RUN.log on the pod"
+  EX_LONG "$SETUP_RUN" 21600 "$SETUP"
+else
+  EX "$SETUP"
+fi
 
 if [ "$RUN_SERVER" = 0 ]; then
   # env only: no Ray, no server
