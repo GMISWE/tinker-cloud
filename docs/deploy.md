@@ -28,8 +28,9 @@ behind a Ray head. Its settings: [configuration.md](configuration.md). It needs 
 deploy starts beside it with `scripts/lib/state_server.sh`: data and unix socket in the target's `/data/state` (on a Mac
 `MAC_DIR/data/state`). A redeploy and `scripts/pod_rotate_server.sh` leave it running, and restart it only when another
 version of Valkey is installed; its data stays. Two state servers on one directory destroy the data. On Slurm the
-directory is in `data_dir`, which nodes may share: the deploy refuses a second job of the same `POD`, and a job's state
-server ends with the job. A Linux target must be x86_64: Valkey and the client package have no Linux arm64 build.
+directory is in `data_dir`, which nodes may share: the deploy refuses a `POD` that has a job, but two deploys of one
+`POD` started together both pass that check, so start one at a time. A job's state server ends with the job. A Linux
+target must be x86_64: Valkey and the client package have no Linux arm64 build.
 
 Common knobs:
 

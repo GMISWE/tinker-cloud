@@ -2,8 +2,6 @@
 `scripts/lib/state_server.sh` starts it."""
 import sys
 
-from tinkercloud_state_client import StateClient, StateRefused, StateUnavailable
-
 from .config import StorageConfig
 
 
@@ -13,6 +11,8 @@ def require_state(storage: StorageConfig, process: str) -> None:
     if storage.state_url is None:
         print(f"{process}: TINKERCLOUD_STATE_URL is unset: it names the state server; {how}", file=sys.stderr)
         sys.exit(1)
+    # imported here: the entry points' modules, and so their tests, also load where the package has no build
+    from tinkercloud_state_client import StateClient, StateRefused, StateUnavailable
     try:
         StateClient(storage.state_url)
     except (StateUnavailable, StateRefused, ValueError) as exc:   # ValueError: the URL does not parse
