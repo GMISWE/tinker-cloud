@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Cases for scripts/lib/state_server.sh with a real Valkey, in a directory of the test's own. One line per case,
+# `ok <case>` or `not ok <case>`; exit 1 if any case is not ok. The first run downloads the server.
+#
+#   scripts/lib/state_server_test.sh
+set -uo pipefail
+script=$(cd "$(dirname "$0")" && pwd)/state_server.sh
+T=$(mktemp -d /tmp/tcstate.XXXXXX)   # a unix socket's path is short
+d=$T/state
+trap '"$script" stop "$d"; rm -rf "$T"' EXIT
+fails=0
+case_is() {  # <name> <want> <got>
+  if [ "$2" = "$3" ]; then echo "ok $1"; else echo "not ok $1: want '$2', got '$3'"; fails=1; fi
+}
+"$script" install || { echo "not ok install"; exit 1; }
+cli=$HOME/.cache/tinkercloud/$(sed -n 's/^VERSION=/valkey-/p' "$script")/bin/valkey-cli
+[ "$(uname -s)" = Linux ] || cli=/opt/homebrew/bin/valkey-cli
+ask() { "$cli" -s "$d/valkey.sock" "$@" 2>&1 | tr -d '\r'; }
+pid() { ask INFO server | sed -n 's/^process_id://p'; }
+
+case_is "start prints the URL alone" "redis+unix://$d/valkey.sock" "$("$script" start "$d")"
+first=$(pid)
+# catches: a second start (every rotate runs one) that starts another server over the same files
+"$script" start "$d" > /dev/null
+case_is "a second start keeps the running server" "$first" "$(pid)"
+# catches: a server that evicts records when it is full, or listens beyond its socket
+ask SET old v > /dev/null; ask CONFIG SET maxmemory 1 > /dev/null
+case_is "a full server refuses a write and drops nothing" "OOM v" "$(ask SET new v | cut -c1-3) $(ask GET old)"
+ask CONFIG SET maxmemory 0 > /dev/null
+case_is "it listens on no port" 0 "$(ask CONFIG GET port | tail -1)"
+case_is "only its user opens the socket" srwx------ "$(find "$d/valkey.sock" -printf '%M' 2> /dev/null || stat -f %Sp "$d/valkey.sock")"
+# catches: data another user of the host can read, where /data is a host or cluster directory
+case_is "only its user reads the data" 0 "$(find "$d" -mindepth 1 -perm -040 -o -mindepth 1 -perm -004 | wc -l | tr -d ' ')"
+
+ask SET kept v > /dev/null
+"$script" stop "$d"
+case_is "stop ends it" "Could not connect" "$(ask PING | cut -c1-17)"
+"$script" stop "$d"; case_is "a stop with no server is no error" 0 $?
+"$script" start "$d" > /dev/null
+case_is "a start after a stop has the data" v "$(ask GET kept)"
+# catches: data that lives only in memory. A pod's end is a kill, with no shutdown to write anything
+ask SET killed v > /dev/null; sleep 1.5   # appendfsync everysec
+kill -9 "$(pid)"
+"$script" start "$d" > /dev/null
+case_is "a start after a kill has the data, over the stale socket" v "$(ask GET killed)"
+
+# catches: a server taken for gone because its socket is: a second one over the same files splits the state
+running=$(pid); rm "$d/valkey.sock"
+sed 's/^WAIT_S=20 /WAIT_S=1 /' "$script" > "$T/short_wait.sh"
+case_is "a server that lost its socket gets no second one" "1 1" \
+  "$(bash "$T/short_wait.sh" start "$d" 2>&1 | grep -c "pid $running) runs but does not answer") $(pgrep -f "valkey-server unixsocket:$d/" | wc -l | tr -d ' ')"
+"$script" stop "$d"; case_is "  and stop still ends it" gone "$(kill -0 "$running" 2> /dev/null || echo gone)"
+"$script" start "$d" > /dev/null
+
+# catches: a start that waits without end on a server that takes connections and answers nothing
+running=$(pid); kill -STOP "$running"; before=$SECONDS
+bash "$T/short_wait.sh" start "$d" > /dev/null 2>&1; rc=$?
+case_is "a stuck server fails the start in time" "1 in time" "$rc $([ $((SECONDS - before)) -lt 10 ] && echo in time)"
+kill -CONT "$running"
+
+# catches: a stop that needs the network where the build is not installed
+mkdir "$T/home"
+case_is "a stop installs nothing" "0 0" "$(HOME=$T/home "$script" stop "$T/never" > /dev/null 2>&1; echo $?) $(find "$T/home" -mindepth 1 | wc -l | tr -d ' ')"
+
+# catches: an upgrade that never takes effect, since a deploy leaves the server running
+sed 's/^  installed=.*/  installed=0.0.0/' "$script" > "$T/other_version.sh"
+before=$(pid)
+bash "$T/other_version.sh" start "$d" > /dev/null
+case_is "a start with another version installed restarts it" "restarted v" "$([ "$(pid)" != "$before" ] && echo restarted) $(ask GET kept)"
+
+long=$T/$(printf 'x%.0s' $(seq 1 100))
+case_is "a directory too long for a socket is refused" 1 "$("$script" start "$long" 2>&1 | grep -c 'too long for a unix socket')"
+exit $fails

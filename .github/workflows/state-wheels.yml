@@ -1,0 +1,67 @@
+name: state-wheels
+
+# The wheels of native/ (`tinkercloud-state-client`): built and tested on every change to it, published to PyPI by a
+# tag `state-client-v<version>`. abi3: one wheel per platform serves every Python from 3.12.
+on:
+  push:
+    tags: ["state-client-v*"]
+  pull_request:
+    paths: ["native/**", "scripts/lib/state_server*.sh", ".github/workflows/state-wheels.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  wheel:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-latest, target: x86_64}
+          - {runner: macos-latest, target: aarch64}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: native
+          target: ${{ matrix.target }}
+          manylinux: "2_28"   # the oldest glibc the wheel runs on; read on Linux only
+          args: --release --locked --out dist
+      - if: runner.os == 'macOS'
+        run: brew install valkey
+      - run: scripts/lib/state_server_test.sh
+      # the wheel itself, not a build of the tree
+      - run: pip install pytest pytest-timeout native/dist/*.whl
+      - run: python -m pytest native/tests -q -p no:cacheprovider
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.target }}
+          path: native/dist/*.whl
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push'
+    needs: wheel
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write   # PyPI's trusted publishing: no token is stored
+    steps:
+      - uses: actions/checkout@v7
+      - name: the tag names the crate's version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' native/Cargo.toml)
+          [ "$GITHUB_REF_NAME" = "state-client-v$version" ] || { echo "tag $GITHUB_REF_NAME, crate version $version"; exit 1; }
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: wheel-*
+          merge-multiple: true
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1

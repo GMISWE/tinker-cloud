@@ -1,0 +1,13 @@
+[build-system]
+requires = ["maturin>=1.15,<2"]
+build-backend = "maturin"
+
+[project]
+name = "tinkercloud-state-client"
+dynamic = ["version"]
+description = "TinkerCloud's client to its state server (Valkey or Redis)"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+
+[project.urls]
+Repository = "https://github.com/GMISWE/tinker-cloud"

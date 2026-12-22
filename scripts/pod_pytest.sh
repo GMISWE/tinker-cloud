@@ -97,11 +97,13 @@ fi
 
 # every script a test names by its path from the root ("scripts/<path>", in its code or its docstring),
 # so the test runs this tree's copy
-mapfile -t NAMED_SCRIPTS < <(grep -rhoE --include='*.py' 'scripts/[A-Za-z0-9_./-]+[.](sh|py)' "$ROOT/tests" | sort -u)
+# a checkout from before the extension (TREE) has no native/tests
+EXTENSION=(); [ ! -d "$ROOT/native/tests" ] || EXTENSION=(native/tests)
+mapfile -t NAMED_SCRIPTS < <(grep -rhoE --include='*.py' 'scripts/[A-Za-z0-9_./-]+[.](sh|py)' "$ROOT/tests" "${EXTENSION[@]/#/$ROOT/}" | sort -u)
 TEST_SCRIPTS=()
 # under BEFORE run_tree takes them from that commit, and leaves out one the commit lacks
 for f in "${NAMED_SCRIPTS[@]}"; do [ -z "${BEFORE:-}" ] && [ ! -f "$ROOT/$f" ] || TEST_SCRIPTS+=("$f"); done
-TREE_PATHS=$(run_tree "$ROOT" "$TMP/tree" "${BEFORE:-}" training tests gates lift docs pyproject.toml "${TEST_SCRIPTS[@]}")
+TREE_PATHS=$(run_tree "$ROOT" "$TMP/tree" "${BEFORE:-}" training tests "${EXTENSION[@]}" gates lift docs pyproject.toml "${TEST_SCRIPTS[@]}")
 mapfile -t TREE_PATHS <<< "$TREE_PATHS"
 # every named script, not only the pushed ones: one deleted from the working tree is a difference from HEAD
 COMMIT=$(tree_commit "$ROOT" "${BEFORE:-}" "${TREE_PATHS[@]}" "${NAMED_SCRIPTS[@]}") || { COMMIT=-; exit 1; }

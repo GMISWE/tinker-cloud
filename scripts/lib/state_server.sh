@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# The state server (Valkey) of one deployment: the deploy scripts, the tests, CI and a developer all start it here.
+#
+#   state_server.sh install        put the server's programs in place; needs the network the first time only
+#   state_server.sh start <dir>    start the server that keeps its data and its unix socket in <dir>, and print
+#                                  its URL, the value of TINKERCLOUD_STATE_URL. One already serving <dir> stays,
+#                                  unless it is another version than the installed one: that one is restarted
+#   state_server.sh stop <dir>     stop it, its data written; no server there is not an error
+#
+# Linux runs Valkey's own build of VERSION, checked against SHA256, from ~/.cache/tinkercloud. A Mac runs
+# Homebrew's valkey, whatever its version: Valkey publishes no Mac build. The server listens on the socket only,
+# which its user alone may open. Two starts of one <dir> at the same time are not guarded against.
+set -euo pipefail
+VERSION=9.2.2
+SHA256=b6c293fe97ca05fc189258ae5ebe8ff3efddfb68d4060305b2be024884ec7c73   # of the x86_64 build for glibc 2.35 and later
+WAIT_S=20   # for a start (it reads its data first) and for a stop
+die() { echo "state_server: $*" >&2; exit 1; }
+
+case "$(uname -sm)" in
+  "Linux x86_64") bin=$HOME/.cache/tinkercloud/valkey-$VERSION/bin ;;
+  "Darwin arm64") bin=/opt/homebrew/bin ;;
+  *) die "no Valkey build is named for $(uname -sm)" ;;
+esac
+
+install_server() {
+  [ ! -x "$bin/valkey-server" ] || return 0
+  [ "$(uname -s)" = Linux ] || die "no $bin/valkey-server; install it: brew install valkey"
+  local home tmp name=valkey-$VERSION-jammy-x86_64
+  home=$(dirname "$bin")
+  mkdir -p "$(dirname "$home")"
+  tmp=$(mktemp -d "$home.XXXXXX")
+  # shellcheck disable=SC2064  # $tmp is this call's
+  trap "rm -rf '$tmp'" EXIT
+  curl -sSfL --max-time 300 -o "$tmp/build.tgz" "https://download.valkey.io/releases/$name.tar.gz"
+  echo "$SHA256  $tmp/build.tgz" | sha256sum -c --quiet - >&2 || die "$name.tar.gz is not the build SHA256 names"
+  tar -C "$tmp" -xzf "$tmp/build.tgz"
+  # another install may have finished meanwhile: a rename onto its directory fails, and its build is the same one
+  mv -T "$tmp/$name" "$home" 2> /dev/null || [ -x "$bin/valkey-server" ] || die "could not put the build at $home"
+}
+
+# valkey-cli waits for an answer without end, and macOS has no `timeout`: perl's alarm ends it after 2 s
+ask() { perl -e 'alarm 2; exec @ARGV' "$bin/valkey-cli" -s "$dir/valkey.sock" "$@" 2>&1; }
+# the pid of the server of $dir, if one runs. A server's title names its socket; the working directory tells it from
+# one of another container's $dir, which a host's process list shows too (Linux only: a Mac runs no container of ours)
+pid_of_server() {
+  local pid
+  # shellcheck disable=SC2009  # pgrep prints no title on macOS, and reads the path as a pattern
+  ps -axww -o pid=,command= | title="unixsocket:$dir/valkey.sock" awk 'index($0, ENVIRON["title"]) { print $1 }' \
+    | while read -r pid; do [ -d /proc ] && ! [ "/proc/$pid/cwd" -ef "$dir" ] || echo "$pid"; done
+}
+wait_until() {  # <what failed> <command>...
+  local end=$((SECONDS + WAIT_S)) what=$1
+  shift
+  until "$@"; do
+    [ "$SECONDS" -lt "$end" ] || die "$what after $WAIT_S s; its log: $dir/valkey.log"
+    sleep 0.05
+  done
+}
+answers() { [ "$(ask PING)" = PONG ]; }
+gone() { [ -z "$(pid_of_server)" ]; }
+stop_server() {
+  local pid
+  pid=$(pid_of_server)
+  [ -n "$pid" ] || return 0
+  kill "$pid"   # TERM: it writes its data and exits
+  wait_until "the server of $dir (pid $pid) still runs" gone
+}
+
+cmd=${1:-}
+case "$cmd $#" in
+  "install 1") install_server; exit 0 ;;
+  "start 2"|"stop 2") ;;
+  *) die "usage: $0 install | start <dir> | stop <dir>" ;;
+esac
+if [ "$cmd" = stop ] && [ ! -d "$2" ]; then exit 0; fi
+umask 077   # the data is as private as the socket
+mkdir -p "$2"
+dir=$(cd "$2" && pwd)
+# sun_path holds 104 bytes on macOS and 108 on Linux, the closing NUL included
+[ "$(printf %s "$dir/valkey.sock" | wc -c)" -lt 104 ] || die "$dir is too long for a unix socket's path"
+if [ "$cmd" = stop ]; then stop_server; exit 0; fi
+
+install_server
+if ! gone; then   # by its process, not its socket: a second server on the same files would ruin them
+  wait_until "the server of $dir (pid $(pid_of_server)) runs but does not answer" answers
+  running=$(ask INFO server | tr -d '\r' | sed -n 's/^valkey_version://p')
+  installed=$("$bin/valkey-server" --version | sed -E 's/.* v=([^ ]+).*/\1/')
+  [ "$running" = "$installed" ] || stop_server
+fi
+if gone; then
+  # noeviction: under a memory limit a full server refuses a write; an evicting one would drop records. No limit is
+  # set here
+  "$bin/valkey-server" --daemonize yes --port 0 --unixsocket "$dir/valkey.sock" --unixsocketperm 700 --dir "$dir" \
+    --logfile "$dir/valkey.log" --appendonly yes --appendfsync everysec --save "" --maxmemory-policy noeviction \
+    > /dev/null || die "the server did not start; its log: $dir/valkey.log"
+  wait_until "the server of $dir is not ready" answers
+fi
+echo "redis+unix://$dir/valkey.sock"
