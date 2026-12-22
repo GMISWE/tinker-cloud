@@ -45,7 +45,7 @@ deploy() {  # <site file> [VAR=value...]: run the deploy up to the stub's apply 
   printf '%s\n' "$1" > "$T/home/.config/tinkercloud/site.env"; shift
   rm -f "$T/pod.yaml" "$T/claim.yaml"
   env -i USER=u PATH="$T/bin:$PATH" HOME="$T/home" FAKE_DIR="$T" HF_TOKEN_FILE="$T/token" POD=p "$@" \
-    bash "$here/../deploy_tinkercloud.sh" --profile automodel 2>&1
+    bash -c 'exec bash "$0" --profile automodel ${CODE_ONLY_ARG:+--code-only} 2>&1' "$here/../deploy_tinkercloud.sh"
 }
 applied() { [ -f "$T/pod.yaml" ] && echo applied || echo "not applied"; }
 site='KUBECONFIG=/k
@@ -88,6 +88,11 @@ out=$(deploy "$site
 HF_CACHE_HOSTPATH=/site/hf" FAKE_CREATED=2026-12-20T01:02:03Z FAKE_FORBIDDEN=1 FAKE_CAPS=)
 case_is "a pod that lacks a capability gets the same stop" 2 \
   "$(grep -c -e '^ERROR: pod p exists (created 2026-12-20T01:02:03Z)' -e 'its HF cache differs' <<< "$out")"
+case_is "  and is told --code-only is no way on for it" 1 "$(grep -c 'lacks SYS_PTRACE, which --code-only refuses too' <<< "$out")"
+case_is "a pod of another backend is told what --code-only would do to its server" 1 \
+  "$(grep -c "the pod has 'nemo_rl', this deploy 'automodel'; --code-only .* replaces the pod's server" <<< "$out")"
+out=$(deploy "$site" FAKE_CREATED=2026-12-20T01:02:03Z FAKE_FORBIDDEN=1 FAKE_BACKEND=automodel)
+case_is "  and one that has both gets neither line" 0 "$(grep -c -e 'its backend differs' -e 'it lacks' <<< "$out")"
 out=$(deploy "$site" FAKE_CREATED=2026-12-20T01:02:03Z FAKE_FORBIDDEN=1 FAKE_BACKEND=)
 line=$(sed -n 's/^  recreate it: //p' <<< "$out")
 case_is "a pod that names no backend gets the command with its profile left open" 1 "$(grep -c -- '--profile <its profile>$' <<< "$line")"
@@ -106,4 +111,6 @@ out=$(deploy "$site
 HF_CACHE_HOSTPATH=/site/hf" NODE=other FAKE_NOT_READY=1)
 case_is "a pod that never gets Ready names the cache directory its node needs" 1 \
   "$(grep -c 'HF cache /site/hf, which must exist on other; HF_CACHE_HOSTPATH= deploys without one' <<< "$out")"
+out=$(deploy "$site" CODE_ONLY_ARG=1 FAKE_CAPS=)
+case_is "--code-only refuses a pod that lacks a capability" 1 "$(grep -c '^ERROR: pod p lacks SYS_PTRACE' <<< "$out")"
 exit "$fails"

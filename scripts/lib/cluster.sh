@@ -406,6 +406,8 @@ tree_verdict() {
   if [ -z "$tree" ]; then echo unknown; elif [ "$tree" = "$1" ]; then echo same; else echo stale; fi
 }
 
+# the backend a pod was deployed with; empty for a pod whose env names none
+BACKEND_JSONPATH='{.spec.containers[0].env[?(@.name=="TINKERCLOUD_BACKEND")].value}'
 # the host directory a pod mounts as its HF cache; empty for a pod without one
 HF_CACHE_JSONPATH='{.spec.volumes[?(@.name=="hfcache")].hostPath.path}'
 
@@ -416,7 +418,7 @@ recreate_hint() {
   local node backend profile gpus image mem hf pvc
   # a failed read prints no command: an empty value would let the deploy's defaults fill it in unseen
   node=$(kx get pod "$POD" -o jsonpath='{.spec.nodeName}') && [ -n "$node" ] \
-    && backend=$(kx get pod "$POD" -o jsonpath='{.spec.containers[0].env[?(@.name=="TINKERCLOUD_BACKEND")].value}') \
+    && backend=$(kx get pod "$POD" -o jsonpath="$BACKEND_JSONPATH") \
     && gpus=$(kx get pod "$POD" -o jsonpath='{.spec.containers[0].resources.limits.nvidia\.com/gpu}') \
     && image=$(kx get pod "$POD" -o jsonpath='{.spec.containers[0].image}') \
     && mem=$(kx get pod "$POD" -o jsonpath='{.spec.containers[0].resources.limits.memory}') \

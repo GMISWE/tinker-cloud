@@ -248,17 +248,23 @@ if [ "$TARGET" = k8s ]; then
   # Capabilities the pod spec adds. Kubernetes fixes them at pod creation and
   # `kubectl apply` changes only the image, so an older pod keeps its old set.
   POD_CAPS="SYS_PTRACE"
-  check_pod_caps() {
-    local live cap
+  # the capabilities the pod spec adds that the live pod lacks, separated by spaces
+  missing_pod_caps() {
+    local live cap missing=""
     live=$(kx get pod "$POD" -o jsonpath='{.spec.containers[0].securityContext.capabilities.add}') \
-      || { echo "ERROR: could not read pod $POD's capabilities"; exit 1; }
+      || { echo "ERROR: could not read pod $POD's capabilities" >&2; return 1; }
     for cap in $POD_CAPS; do
-      case "$live" in *"\"$cap\""*) ;; *)
-        echo "ERROR: pod $POD lacks $cap, which the pod spec adds (live: ${live:-none})"
-        recreate_hint "$0"
-        exit 1 ;;
-      esac
+      case "$live" in *"\"$cap\""*) ;; *) missing+="${missing:+ }$cap" ;; esac
     done
+    echo "$missing"
+  }
+  check_pod_caps() {
+    local missing
+    missing=$(missing_pod_caps) || exit 1
+    [ -n "$missing" ] || return 0
+    echo "ERROR: pod $POD lacks $missing, which the pod spec adds"
+    recreate_hint "$0"
+    exit 1
   }
 elif [ "$TARGET" = docker ]; then
   # shellcheck disable=SC2086  # DOCKER may carry words ("sg docker -c")
@@ -397,6 +403,13 @@ EOF
           *"pod updates may not change fields"*)
             echo "ERROR: pod $POD exists (created $CREATED), and this deploy's spec differs from it in more than the image:" \
                  "redeploy its code with --code-only, or delete the pod and run this deploy again"
+            # the two pods --code-only does not help: it stops on the first, and gives the second another backend's server
+            missing=$(missing_pod_caps) || exit 1
+            [ -z "$missing" ] || echo "  it lacks $missing, which --code-only refuses too: only a new pod gets it"
+            live_backend=$(kx get pod "$POD" -o jsonpath="$BACKEND_JSONPATH") || exit 1
+            [ "$live_backend" = "$BACKEND" ] \
+              || echo "  its backend differs: the pod has '$live_backend', this deploy '$BACKEND';" \
+                      "--code-only with this profile replaces the pod's server with a $BACKEND one"
             live_hf=$(kx get pod "$POD" -o jsonpath="$HF_CACHE_JSONPATH") || exit 1
             [ "$live_hf" = "$HF_CACHE_HOSTPATH" ] \
               || echo "  its HF cache differs: the pod has '$live_hf', this deploy '$HF_CACHE_HOSTPATH';" \
