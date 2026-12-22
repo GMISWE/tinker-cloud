@@ -10,6 +10,7 @@ All arms run at lr=0.0 so every arm sees identical weights. Outcomes:
   E0_ALIGNED_ONLY aligned arm bit-identical, non-aligned differ at
                   ~fp-noise (eager prediction: Thm 1 holds, Prop 2 fails)
   E0_BROKEN       even the aligned arm differs
+  NO_GRADIENT     the reference arm's grad_norm is missing, zero or NaN
   INCONCLUSIVE    determinism control failed (A2 != A1)
 """
 
@@ -29,6 +30,7 @@ DEFAULT_ARMS: list[tuple[str, list[int]]] = [
 ]
 
 OUTCOME_VERDICTS = {
+    "NO_GRADIENT": "NO GRADIENT: the reference arm's grad_norm is {ref!r}, so arms that agree show nothing",
     "INCONCLUSIVE": "INCONCLUSIVE: backend is not run-to-run deterministic (A2 != A1)",
     "NO_NONALIGNED_ARM": (
         "INCONCLUSIVE: the sweep contains no non-aligned segmentation, so it "
@@ -143,15 +145,20 @@ class SegSweep:
         return verdict(rows, comparator)
 
 
+def _norm(row: dict) -> float:
+    """The row's grad_norm; NaN when the optim_step reported none, since the comparators take numbers only."""
+    return float("nan") if row["grad_norm"] is None else row["grad_norm"]
+
+
 def verdict(rows: list[dict], comparator) -> dict:
     """Pure function of the observation rows; mutates rows in place with
     per-arm bit_identical/rel_diff exactly as the 008/013 probes did."""
-    ref = rows[0]["grad_norm"]
+    ref = _norm(rows[0])
     for r in rows[1:]:
-        cmp: Comparison = comparator(ref, r["grad_norm"])
+        cmp: Comparison = comparator(ref, _norm(r))
         r["bit_identical"] = cmp.passed
         r["rel_diff"] = (
-            rel_diff(ref, r["grad_norm"]) if ref else float("nan")
+            rel_diff(ref, _norm(r)) if ref else float("nan")
         )
 
     det = next(r for r in rows if r["arm"] == "A2")["bit_identical"]
@@ -167,12 +174,14 @@ def verdict(rows: list[dict], comparator) -> dict:
             base = next((q for q in nonalign if q["arm"] == r["arm"][:-2]), None)
             if base:
                 nonalign_reproducible = comparator(
-                    base["grad_norm"], r["grad_norm"]
+                    _norm(base), _norm(r)
                 ).passed
     all_nonalign_bit = all(r["bit_identical"] for r in nonalign)
     max_rel = max((r["rel_diff"] for r in nonalign), default=0.0)
 
-    if not det:
+    if not (ref and ref > 0):
+        outcome = "NO_GRADIENT"
+    elif not det:
         outcome = "INCONCLUSIVE"
     elif not nonalign:
         # Aligned arms alone cannot separate "invariant under every
@@ -188,7 +197,7 @@ def verdict(rows: list[dict], comparator) -> dict:
 
     return {
         "outcome": outcome,
-        "verdict": OUTCOME_VERDICTS[outcome].format(max_rel=max_rel),
+        "verdict": OUTCOME_VERDICTS[outcome].format(max_rel=max_rel, ref=ref),
         # strict SPLIT_INV@E0; None = the sweep could not decide (determinism
         # control failed, or no non-aligned arm was submitted)
         "passed": (

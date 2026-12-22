@@ -43,6 +43,19 @@ Common knobs:
 k8s note: `GPUS` must fit the node's *unallocated* `nvidia.com/gpu` (idle pods
 still hold their allocation), or kubelet rejects the pod.
 
+miles note: the backend loads a base model from `$HF_HOME/<name>` and its Megatron checkpoint from
+`$HF_HOME/<name>_torch_dist` beside it. The deploy makes neither; make both in the target before the first
+`create_model`, and again after a target is recreated on an empty `/data`. For `Qwen/Qwen2.5-0.5B`:
+
+```bash
+export HF_HOME=/data/.cache/huggingface HF_TOKEN=$(cat /tmp/hf_token.txt)
+M=$HF_HOME/Qwen2.5-0.5B
+ln -sfn "$(python3 -c 'from huggingface_hub import snapshot_download as d; print(d("Qwen/Qwen2.5-0.5B"))')" $M
+cd /root/miles && source scripts/models/qwen2.5-0.5B.sh   # sets MODEL_ARGS; one file per model
+PYTHONPATH=/root/Megatron-LM torchrun --nproc-per-node 1 tools/convert_hf_to_torch_dist.py \
+  "${MODEL_ARGS[@]}" --hf-checkpoint $M --save ${M}_torch_dist
+```
+
 Only the API port checks a key: the vLLM servers behind it answer whoever reaches them, so the network has to keep
 others off the remaining ports.
 
