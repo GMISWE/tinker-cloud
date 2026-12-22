@@ -1,6 +1,7 @@
 """The routing decision: pure CPU, returns a destination or a status, never bytes.
 
-`Decider.decide` reads the API key, the id the request carries (path, query, JSON field or
+`Decider.authorized` checks the API key from the headers alone, before the body is read. `Decider.decide`
+runs after it and checks no key: it reads the id the request carries (path, query, JSON field or
 field 1 of the proto skeleton, a zstd body's decompressed start), the sampler cache, the
 registry and the engines table, and answers with a `Route` (the engine, the headers to add,
 what to record) or a `Reject` (a status and a message). It never awaits. It reads the store
@@ -100,11 +101,8 @@ class Decider:
         return self._keys is None or key_matches(_header(headers, self._key_header).decode("latin-1"), self._keys)
 
     def decide(self, path: str, query: bytes, headers: Headers, body: Optional[bytes]) -> Union[Route, Reject]:
-        """`path` is `routing.canonical_path`'s. `body` is the whole body when `routing.reads_body(path)`, else None
-        (it streams past the decision)."""
-        denied = self.authorized(path, headers)
-        if denied is not None:
-            return Reject(401, denied)
+        """The request has passed `authorized`. `path` is `routing.canonical_path`'s. `body` is the whole body when
+        `routing.reads_body(path)`, else None (it streams past the decision)."""
         if not _header(headers, b"host"):
             return Reject(400, "a Host header is required: the engine builds the URLs it returns from it")
         content_type = _header(headers, b"content-type")

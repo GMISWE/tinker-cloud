@@ -28,8 +28,6 @@ def test_decide_is_synchronous_and_covers_every_shape():
     assert not asyncio.iscoroutinefunction(Decider.decide)
     d, store = _decider()
     assert isinstance(d.decide("/api/v1/healthz", b"", [(b"host", b"x")], None), Route)                 # public path, no key needed
-    r = d.decide("/api/v1/create_model", b"", [(b"host", b"x")], b"{}")
-    assert isinstance(r, Reject) and r.status == 401
     r = d.decide("/api/v1/create_model", b"", HEADERS[1:], b"{}")
     assert isinstance(r, Reject) and r.status == 400 and "Host" in r.message
     r = d.decide("/api/v1/optim_step", b"", HEADERS, orjson.dumps({"model_id": "model_other_0123456789abcdef"}))
