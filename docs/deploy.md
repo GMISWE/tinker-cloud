@@ -43,6 +43,17 @@ Common knobs:
 k8s note: `GPUS` must fit the node's *unallocated* `nvidia.com/gpu` (idle pods
 still hold their allocation), or kubelet rejects the pod.
 
+Only the API port checks a key: the vLLM servers behind it answer whoever reaches them, so the network has to keep
+others off the remaining ports.
+
+- **k8s:** the deploy applies a NetworkPolicy that admits other pods on the API port alone. It holds only where the
+  cluster's CNI enforces NetworkPolicy. The deploy ends with `scripts/pod_ports_check.sh <pod>`, which tries the ports
+  from another tinkercloud pod of the namespace and warns when one answers, or when there is no pod to ask from.
+- **docker:** only the API port is published, which keeps other machines off. The box itself and containers on the same
+  docker network still reach the others.
+- **slurm:** the container shares its node's network and nothing closes a port. Run it only where everyone who can
+  reach the compute nodes may use the server.
+
 ## 2. Run a recipe
 
 ```bash
