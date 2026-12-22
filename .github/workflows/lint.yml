@@ -41,6 +41,7 @@ jobs:
       - run: scripts/lib/setup_pins_test.sh
       - run: scripts/lib/pod_spec_test.sh
       - run: scripts/lib/deploy_pod_test.sh
+      - run: scripts/lib/pod_ports_check_test.sh
       - run: scripts/lib/pod_pytest_tree_test.sh
       - run: scripts/lib/mac_test.sh
       - run: scripts/lib/cluster_site_test.sh

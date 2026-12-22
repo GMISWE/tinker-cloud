@@ -628,3 +628,10 @@ EX "$(ray_head ensure "$GPUS")"
 EX "ray status 2>/dev/null | grep GPU || true"
 
 start_server
+
+# The NetworkPolicy above holds only where the CNI enforces it, and the cluster's network is its operator's: a pod
+# found open is a warning here, and the server stays up. Its verdict line says the rest.
+if [ "$TARGET" = k8s ]; then
+  "$SCRIPT_DIR/pod_ports_check.sh" "$POD" \
+    || echo "WARNING: the deploy did not see $POD's ports closed to other pods (the line above); check again: $SCRIPT_DIR/pod_ports_check.sh $POD"
+fi
