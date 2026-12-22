@@ -30,6 +30,7 @@ case "$*" in
       rbac) echo 'Error from server (Forbidden): pods "p" is forbidden: User "u" cannot patch resource "pods"' >&2; exit 1 ;;
       container) echo 'The Pod "p" is invalid: spec.containers: Forbidden: pod updates may not add or remove containers' >&2; exit 1 ;;
       toleration) printf 'The Pod "p" is invalid: \n* spec.tolerations: Forbidden: existing toleration can not be modified except its tolerationSeconds\n' >&2; exit 1 ;;
+      mixed) printf 'The Pod "p" is invalid: \n* spec.volumes[2].hostPath.path: Invalid value: "/a/../b": must not contain dots\n* spec: Forbidden: pod updates may not change fields other than image\n' >&2; exit 1 ;;
       invalid) echo 'The Pod "p" is invalid: spec.containers[0].image: Required value' >&2; exit 1 ;;
       ?*) echo 'The Pod "p" is invalid: spec: Forbidden: pod updates may not change fields other than `spec.containers[*].image`' >&2; exit 1 ;;
     esac ;;
@@ -110,6 +111,15 @@ for field in container toleration; do
 done
 out=$(deploy "$site" FAKE_CREATED=2026-12-20T01:02:03Z FAKE_FORBIDDEN=invalid)
 case_is "a spec that is wrong in itself prints as it came" 1 "$(grep -c 'Required value' <<< "$out")"
+# the caller deleted the pod as told, and the new one was refused for the same wrong value
+out=$(deploy "$site" FAKE_CREATED=2026-12-20T01:02:03Z FAKE_FORBIDDEN=mixed)
+case_is "  also beside a refused change, with no word of deleting the pod" "1 0" \
+  "$(grep -c 'Invalid value' <<< "$out") $(grep -c 'delete' <<< "$out")"
+out=$(deploy "$site" FAKE_CREATED=2026-12-20T01:02:03Z FAKE_FORBIDDEN=1 GPUS=8)
+case_is "a pod with another GPU count is told how --code-only keeps it" 1 \
+  "$(grep -c 'the pod has 4, this deploy 8; run --code-only without GPUS=$' <<< "$out")"
+out=$(deploy "$site" FAKE_CREATED=2026-12-20T01:02:03Z FAKE_FORBIDDEN=1 FAKE_BACKEND=fake)
+case_is "a backend that is no profile leaves the command's profile open" 1 "$(grep -c -- '--profile <its profile>$' <<< "$out")"
 # a refusal that is not about the spec (RBAC, a dropped tunnel) is not reported as one
 out=$(deploy "$site" FAKE_CREATED=2026-12-20T01:02:03Z FAKE_FORBIDDEN=rbac)
 case_is "another refusal prints as it came" 1 "$(grep -c 'cannot patch resource' <<< "$out")"

@@ -399,17 +399,22 @@ EOF
       # ValidatePodUpdate). A dry run asks first, so the deploy says what to do instead. Any other failure (RBAC,
       # a dropped tunnel, a spec that is wrong in itself) prints as it came.
       dry=$(kubectl apply --dry-run=server -f "$TMP/pod.yaml" 2>&1) || {
+        # several causes print one a line, "* <field>: <kind>: ..."; one that is not Forbidden is the caller's to fix
+        if grep '^\* ' <<< "$dry" | grep -qv 'Forbidden: '; then echo "$dry"; exit 1; fi
         case "$dry" in
           *"The Pod \"$POD\" is invalid: "*"Forbidden: "*)
             echo "ERROR: pod $POD exists (created $CREATED), and this deploy's spec differs from it in more than the image:" \
                  "redeploy its code with --code-only, or delete the pod and run this deploy again"
-            # the two pods --code-only does not help: it stops on the first, and gives the second another backend's server
+            # what this deploy's settings do under --code-only, which does not compare them with the pod's
             missing=$(missing_pod_caps) || exit 1
             [ -z "$missing" ] || echo "  it lacks $missing, which --code-only refuses too: only a new pod gets it"
             live_backend=$(kx get pod "$POD" -o jsonpath="$BACKEND_JSONPATH") || exit 1
             [ "$live_backend" = "$BACKEND" ] \
               || echo "  its backend differs: the pod has '$live_backend', this deploy '$BACKEND';" \
                       "--code-only with this profile replaces the pod's server with a $BACKEND one"
+            live_gpus=$(kx get pod "$POD" -o jsonpath="$GPUS_JSONPATH") || exit 1
+            [ "${live_gpus:-0}" = "$GPUS" ] \
+              || echo "  its GPUs differ: the pod has ${live_gpus:-0}, this deploy $GPUS; run --code-only without GPUS="
             live_hf=$(kx get pod "$POD" -o jsonpath="$HF_CACHE_JSONPATH") || exit 1
             [ "$live_hf" = "$HF_CACHE_HOSTPATH" ] \
               || echo "  its HF cache differs: the pod has '$live_hf', this deploy '$HF_CACHE_HOSTPATH';" \

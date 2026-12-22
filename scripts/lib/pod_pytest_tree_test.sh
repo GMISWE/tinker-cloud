@@ -80,6 +80,8 @@ is "TREE pushes that checkout's code" c "$(cat "$T/pod/app/training/x.py")"
 is "  and the scripts its tests name from it" theirs "$(cat "$T/pod/app/scripts/tool.sh")"
 git -C "$R" checkout -q -- . && rm "$R/scripts/tool.sh"
 is "a script a test names, deleted and not committed, marks it dirty" 1 "$(run TREE="$R" | grep -c "(commit $c2+dirty, ")"
+run TREE="$R" BEFORE="$c1" > /dev/null
+is "  under BEFORE the run gets it from that commit" theirs "$(cat "$T/pod/app/scripts/tool.sh" 2>&1)"
 git -C "$R" checkout -q -- .
 is "  and with it back the tree is clean" 1 "$(run TREE="$R" | grep -c "(commit $c2, ")"
 mkdir -p "$T/plain/tests"
