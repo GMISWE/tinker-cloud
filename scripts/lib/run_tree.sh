@@ -41,6 +41,13 @@ run_tree() {
   printf '%s\n' "${now[@]}" "${code[@]}"
 }
 
+# require_checkout <root>: return 1, naming <root>, unless it is the top of a git checkout with a commit
+require_checkout() {
+  # a prefix: <root> lies inside another repository, whose HEAD is not the commit of this tree
+  git -C "$1" rev-parse -q --verify HEAD > /dev/null && [ -z "$(git -C "$1" rev-parse --show-prefix)" ] \
+    || { echo "ERROR: $1 is not a git checkout with a commit; a run names the commit it pushes" >&2; return 1; }
+}
+
 # tree_commit <root> <before> <path>...: print the commit of the tree run_tree builds from the same arguments:
 # HEAD's short hash, with "+dirty" when a path the working tree gives differs from HEAD. <before> a commit:
 # "code <before>, tests <HEAD>", where only the tests (tests/, and the *_test.py files of the other paths) can
@@ -51,9 +58,8 @@ tree_commit() {
   local root=$1 before=$2 head p changed
   shift 2
   local now=()
-  # a prefix: <root> lies inside another repository, whose HEAD is not the commit of this tree
-  head=$(git -C "$root" rev-parse -q --short --verify HEAD) && [ -z "$(git -C "$root" rev-parse --show-prefix)" ] \
-    || { echo "ERROR: $root is not a git checkout with a commit; a run names the commit it pushes" >&2; return 1; }
+  require_checkout "$root" || return 1
+  head=$(git -C "$root" rev-parse --short HEAD)
   if [ -z "$before" ]; then
     now=("$@")
   else

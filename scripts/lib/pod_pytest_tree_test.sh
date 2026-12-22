@@ -83,7 +83,8 @@ is "a script a test names, deleted and not committed, marks it dirty" 1 "$(run T
 git -C "$R" checkout -q -- .
 is "  and with it back the tree is clean" 1 "$(run TREE="$R" | grep -c "(commit $c2, ")"
 mkdir -p "$T/plain/tests"
-run TREE="$T/plain" > /dev/null
+out=$(run TREE="$T/plain")
+is "a TREE that is no checkout, with paths missing, is named" 1 "$(grep -c "^ERROR: $T/plain is not a git checkout" <<< "$out")"
 is "a TREE that is no git checkout stops before the push" "no push" "$([ -e "$T/pod/code.tgz" ] && echo pushed || echo "no push")"
 is "  and logs no commit" 1 "$(log_line | grep -c " p - TREE=$T/plain tests | no run")"
 cp -r "$R" "$T/export" && rm -rf "$T/export/.git"

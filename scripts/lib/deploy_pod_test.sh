@@ -17,9 +17,9 @@ cat > "$T/bin/kubectl" <<'STUB'
 case "$*" in
   *" version "*) ;;
   *creationTimestamp*) printf '%s' "${FAKE_CREATED:-}" ;;
-  *capabilities.add*) printf '["SYS_PTRACE"]' ;;
+  *capabilities.add*) printf '%s' "${FAKE_CAPS-[\"SYS_PTRACE\"]}" ;;
   *nodeName*) printf node-b ;;
-  *TINKERCLOUD_BACKEND*) printf nemo_rl ;;
+  *TINKERCLOUD_BACKEND*) printf '%s' "${FAKE_BACKEND-nemo_rl}" ;;
   *nvidia*) printf 4 ;;
   *".image}"*) printf img:1 ;;
   *limits.memory*) printf 64Gi ;;
@@ -83,6 +83,16 @@ HF_CACHE_HOSTPATH=/site/hf" FAKE_CREATED=2026-12-20T01:02:03Z FAKE_FORBIDDEN=1 D
 case_is "  a cache only the site file names is said, with the setting that keeps the pod's" 1 \
   "$(grep -c "the pod has '', this deploy '/site/hf'; HF_CACHE_HOSTPATH= keeps the pod's" <<< "$out")"
 case_is "  and no volume claim is left behind" "no claim" "$([ -e "$T/claim.yaml" ] && echo claim || echo "no claim")"
+# a pod from before the spec added a capability: a check of its own once stopped the deploy first, without these lines
+out=$(deploy "$site
+HF_CACHE_HOSTPATH=/site/hf" FAKE_CREATED=2026-12-20T01:02:03Z FAKE_FORBIDDEN=1 FAKE_CAPS=)
+case_is "a pod that lacks a capability gets the same stop" 2 \
+  "$(grep -c -e '^ERROR: pod p exists (created 2026-12-20T01:02:03Z)' -e 'its HF cache differs' <<< "$out")"
+out=$(deploy "$site" FAKE_CREATED=2026-12-20T01:02:03Z FAKE_FORBIDDEN=1 FAKE_BACKEND=)
+line=$(sed -n 's/^  recreate it: //p' <<< "$out")
+case_is "a pod that names no backend gets the command with its profile left open" 1 "$(grep -c -- '--profile <its profile>$' <<< "$line")"
+bash -n <<< "$line" 2> /dev/null
+case_is "  which no shell runs as it stands" 2 $?
 # a refusal that is not about the spec (RBAC, a dropped tunnel) is not reported as one
 out=$(deploy "$site" FAKE_CREATED=2026-12-20T01:02:03Z FAKE_FORBIDDEN=rbac)
 case_is "another refusal prints as it came" 1 "$(grep -c 'cannot patch resource' <<< "$out")"

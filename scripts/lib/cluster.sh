@@ -413,11 +413,10 @@ HF_CACHE_JSONPATH='{.spec.volumes[?(@.name=="hfcache")].hostPath.path}'
 # memory limit, /data PVC, HF cache and profile (the backend its env names). Without DATA_PVC_SIZE the new pod mounts an empty emptyDir at /data.
 # HF_CACHE_HOSTPATH is printed for a pod without a cache too, empty: the site file's would give it one.
 recreate_hint() {
-  local node backend gpus image mem hf pvc
+  local node backend profile gpus image mem hf pvc
   # a failed read prints no command: an empty value would let the deploy's defaults fill it in unseen
   node=$(kx get pod "$POD" -o jsonpath='{.spec.nodeName}') && [ -n "$node" ] \
     && backend=$(kx get pod "$POD" -o jsonpath='{.spec.containers[0].env[?(@.name=="TINKERCLOUD_BACKEND")].value}') \
-    && [ -n "$backend" ] \
     && gpus=$(kx get pod "$POD" -o jsonpath='{.spec.containers[0].resources.limits.nvidia\.com/gpu}') \
     && image=$(kx get pod "$POD" -o jsonpath='{.spec.containers[0].image}') \
     && mem=$(kx get pod "$POD" -o jsonpath='{.spec.containers[0].resources.limits.memory}') \
@@ -426,9 +425,16 @@ recreate_hint() {
     && { [ -z "$pvc" ] || pvc=$(kx get pvc "$pvc" -o jsonpath='{.spec.resources.requests.storage}'); } \
     || { echo "  (could not read pod $POD's spec; recreate it by hand with its node, profile, GPUs, image and memory limit)"; return; }
   # a pod records its backend, not its profile, and BACKEND= can set one the profile does not default to
-  echo "  (--profile below is the pod's backend; if it was deployed with BACKEND=$backend, name its own profile and BACKEND)"
+  if [ -n "$backend" ]; then
+    profile=$backend
+    echo "  (--profile below is the pod's backend; if it was deployed with BACKEND=$backend, name its own profile and BACKEND)"
+  else
+    # as it stands the shell refuses the whole line, so a pasted command deletes nothing
+    profile="<its profile>"
+    echo "  (the pod's env names no backend: put its profile in the command)"
+  fi
   echo "  recreate it: kubectl -n $NS delete pod $POD && POD=$POD NODE=$node GPUS=${gpus:-0} IMAGE=$image POD_MEMORY_LIMIT=$mem" \
-       "${pvc:+DATA_PVC_SIZE=$pvc }HF_CACHE_HOSTPATH=$hf $1 --profile $backend"
+       "${pvc:+DATA_PVC_SIZE=$pvc }HF_CACHE_HOSTPATH=$hf $1 --profile $profile"
   [ -n "$pvc" ] || echo "  (its /data is an emptyDir: the recreate loses it)"
   case $(EX "[ -e $API_KEY_POD_FILE ] && echo held || echo none" 2> /dev/null) in
     held) echo "  (it holds an operator API key: when the recreate loses $API_KEY_POD_FILE, add API_KEY_FILE=<file>)" ;;
