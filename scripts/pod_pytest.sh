@@ -32,6 +32,9 @@
 # TREE=<dir> pushes the tree of another git checkout (a pull request's worktree), its tests and the scripts
 # they name included, while this copy of the script and its scripts/lib/ drive the run.
 #
+# state-client/tests run against the extension installed on the pod (or on SDK_PYTHONPATH), not against this tree's
+# source: the verdict names its version, and BEFORE is refused.
+#
 # The push line and the log name the commit of the pushed tree (tree_commit, scripts/lib/run_tree.sh). Every run
 # appends `date pod commit args | verdict` to ~/.cache/tinkercloud/pod_pytest.log, also one that stops before
 # pytest (tunnel down, push failed, Ray head up), with `-` for a commit not read yet.
@@ -80,6 +83,11 @@ trap on_exit EXIT
 # after the trap: a TREE that is no directory is a run that stopped, and logs so
 ROOT="$(cd "${TREE:-$(dirname "$0")/..}" && pwd)"
 require_checkout "$ROOT"
+EXTENSION_RUN=0
+case " $* " in *" state-client"*) EXTENSION_RUN=1 ;; esac
+if [ "$EXTENSION_RUN" = 1 ] && [ -n "${BEFORE:-}" ]; then
+  echo "ERROR: BEFORE cannot revert the installed extension that state-client/tests run against" >&2; exit 1
+fi
 require_tunnel
 
 # GPU suites start their own head, so none may run; a state that cannot be read stops the run.
@@ -97,11 +105,13 @@ fi
 
 # every script a test names by its path from the root ("scripts/<path>", in its code or its docstring),
 # so the test runs this tree's copy
-mapfile -t NAMED_SCRIPTS < <(grep -rhoE --include='*.py' 'scripts/[A-Za-z0-9_./-]+[.](sh|py)' "$ROOT/tests" | sort -u)
+# a checkout from before the extension (TREE) has no state-client/tests
+EXTENSION=(); [ ! -d "$ROOT/state-client/tests" ] || EXTENSION=(state-client/tests)
+mapfile -t NAMED_SCRIPTS < <(grep -rhoE --include='*.py' 'scripts/[A-Za-z0-9_./-]+[.](sh|py)' "$ROOT/tests" "${EXTENSION[@]/#/$ROOT/}" | sort -u)
 TEST_SCRIPTS=()
 # under BEFORE run_tree takes them from that commit, and leaves out one the commit lacks
 for f in "${NAMED_SCRIPTS[@]}"; do [ -z "${BEFORE:-}" ] && [ ! -f "$ROOT/$f" ] || TEST_SCRIPTS+=("$f"); done
-TREE_PATHS=$(run_tree "$ROOT" "$TMP/tree" "${BEFORE:-}" training tests gates lift docs pyproject.toml "${TEST_SCRIPTS[@]}")
+TREE_PATHS=$(run_tree "$ROOT" "$TMP/tree" "${BEFORE:-}" training tests "${EXTENSION[@]}" gates lift docs pyproject.toml "${TEST_SCRIPTS[@]}")
 mapfile -t TREE_PATHS <<< "$TREE_PATHS"
 # every named script, not only the pushed ones: one deleted from the working tree is a difference from HEAD
 COMMIT=$(tree_commit "$ROOT" "${BEFORE:-}" "${TREE_PATHS[@]}" "${NAMED_SCRIPTS[@]}") || { COMMIT=-; exit 1; }
@@ -116,6 +126,9 @@ for try in 1 2 3; do
 done
 kx exec "$POD" -- bash -c "rm -rf '$REMOTE/app' && mkdir -p '$REMOTE/app' && tar -C '$REMOTE/app' -xzf '$REMOTE.tgz' && ln -sfn '$REMOTE/app' '$REMOTE/tinkercloud'"
 echo "==> $POD:$REMOTE/app (commit $COMMIT, sha $SHA)"
+if [ "$EXTENSION_RUN" = 1 ]; then
+  EXTENSION_VERSION=$(kx exec "$POD" -- env PYTHONPATH="${SDK_PYTHONPATH:-}" python -c 'from importlib.metadata import version; print(version("tinkercloud-state-client"))')
+fi
 # the tests pick their own backend and Ray head; keep the pod's real backend env out
 # not retried: a non-zero exit here is pytest's verdict, not a dropped connection
 # SDK_PYTHONPATH: a candidate tinker SDK (src dir, plus its deps) to shadow the pod's installed one
@@ -124,6 +137,7 @@ timeout "$KX_TIMEOUT" kubectl -n "$NS" exec "$POD" -- bash -c "cd '$REMOTE/app' 
   | tee "$TMP/run.log" || RC=$?
 # the verdict is pytest's summary line ("N passed, M skipped in ...", "N tests collected", "no tests ran", "ERROR: ...")
 VERDICT="$(grep -E '^(=+ )?([0-9]+ (passed|failed|errors?|skipped|tests? collected|deselected)|no tests ran|ERROR)' "$TMP/run.log" | tail -1 | tr -d '=' | sed 's/^ *//;s/ *$//' || true)"
+[ "$EXTENSION_RUN" = 0 ] || VERDICT="${VERDICT:-no pytest summary}; against the installed tinkercloud-state-client $EXTENSION_VERSION"
 # A file skipped at collection (a module it imports is missing on the pod, or a module-level skip) did
 # not run, and pytest still exits 0. Its count is on pytest's collection line, "collected 14 items / 5
 # skipped", also behind "collecting ... " (-v) and "/ 3 deselected" (-k, -m): pytest's
@@ -149,5 +163,6 @@ if [ -n "$SKIPS" ]; then
 elif grep -qE '[0-9]+ skipped' <<< "$VERDICT"; then
   echo "==> tests were skipped on $POD; add -rs to name the reasons" >&2
 fi
+[ "$EXTENSION_RUN" = 0 ] || echo "==> $VERDICT"
 printf '%s %s %s %s | %s\n' "$(date -u +%FT%TZ)" "$POD" "$COMMIT" "$ARGS" "${VERDICT:-no pytest summary (rc $RC)}" >> "$LOG"; LOGGED=1
 exit $RC

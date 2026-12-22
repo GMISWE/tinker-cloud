@@ -60,16 +60,18 @@ case "$*" in
   *" cp "*) cp "${@: -2:1}" "$FAKE_POD/code.tgz" ;;
   *" sha256sum "*) sha256sum "$FAKE_POD/code.tgz" ;;
   *"tar -C"*) mkdir -p "$FAKE_POD/app" && tar -C "$FAKE_POD/app" -xzf "$FAKE_POD/code.tgz" ;;
+  *importlib.metadata*) echo 0.1.0 ;;
   *"python -m pytest"*) echo "collected 1 item"; echo "1 passed in 0.01s" ;;
   *"rm -rf"*) ;;
   *) echo "stub kubectl: unexpected $*" >&2; exit 1 ;;
 esac
 STUB
 chmod +x "$T/bin/kubectl"
+tests=tests
 run() {  # [VAR=value...]: this checkout's pod_pytest.sh on pod p; prints what it says
   rm -rf "$T/pod/app" "$T/pod/code.tgz"
   env -i USER=u PATH="$T/bin:$PATH" HOME="$T/home" KUBECONFIG=/k NS=ns FAKE_POD="$T/pod" "$@" \
-    bash "$here/../pod_pytest.sh" p tests 2>&1
+    bash "$here/../pod_pytest.sh" p "$tests" 2>&1
 }
 log_line() { tail -1 "$T/home/.cache/tinkercloud/pod_pytest.log"; }
 out=$(run TREE="$R")
@@ -95,4 +97,11 @@ is "a full tree without its .git is refused, and the log holds - for its commit"
   "$(log_line | grep -c " p - TREE=$T/export tests | no run")"
 run TREE="$T/none" > /dev/null
 is "a TREE that does not exist logs the stop" 1 "$(log_line | grep -c " p - TREE=$T/none tests | no run")"
+
+# a run of the extension's tests that reads as a verdict on this tree's Rust source
+tests=state-client/tests
+run TREE="$R" > /dev/null
+is "a run of the extension's tests names the installed version" 1 \
+  "$(log_line | grep -c "| 1 passed in 0.01s; against the installed tinkercloud-state-client 0.1.0")"
+is "  and refuses BEFORE, which cannot revert it" 1 "$(run TREE="$R" BEFORE="$c1" | grep -c "^ERROR: BEFORE cannot revert")"
 exit "$fails"

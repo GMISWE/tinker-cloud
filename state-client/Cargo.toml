@@ -1,0 +1,21 @@
+[package]
+name = "tinkercloud-state-client"
+version = "0.1.0"
+edition = "2021"
+description = "TinkerCloud's client to its state server (Valkey or Redis)"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "tinkercloud_state_client"
+crate-type = ["cdylib"]
+
+[dependencies]
+# abi3: one wheel serves every Python from 3.12, the oldest the server supports
+pyo3 = { version = "0.29", features = ["abi3-py312", "extension-module"] }
+pyo3-async-runtimes = { version = "0.29", features = ["tokio-runtime"] }
+tokio = { version = "1.47", features = ["rt-multi-thread"] }
+redis = { git = "https://github.com/GavinZhu-GMI/redis-rs", rev = "1d3b3ae8a5ab6f43b7a373c52439d7b4f31cad21", default-features = false, features = ["aio", "connection-manager", "script", "tokio-comp"] }
+
+[profile.release]
+strip = true
