@@ -16,10 +16,11 @@ from datetime import datetime
 from typing import Any, Awaitable, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 import orjson
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, StrictBool, StrictInt, ValidationError, field_validator
 from starlette.requests import ClientDisconnect
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from ..config import ENGINES_ENV, EnginesTable, TrainingConfig
 from ..models.requests import (
@@ -360,16 +361,34 @@ class Gateway:
 
 # ------------------------------------------------------------ the SDK face
 
+class KeyGate:
+    """Refuses a request without a valid key from its headers; its body is discarded as it arrives. A route's
+    dependency is too late for that: FastAPI reads the body a route declares before it runs the dependencies."""
+
+    def __init__(self, app: ASGIApp, decider: Decider) -> None:
+        self._app = app
+        self._decider = decider
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            path = routing.canonical_path(scope["raw_path"].decode("latin-1"))
+            denied = self._decider.authorized(path, scope["headers"])
+            if denied is not None:
+                # answered after the body: uvicorn arms no keep-alive timer again once body bytes follow an answer
+                while (message := await receive()).get("more_body", False):
+                    pass
+                if message["type"] == "http.request":   # else the client left
+                    await _send_reply(send, _error(401, denied, path))
+                return
+        await self._app(scope, receive, send)
+
+
 def sdk_face(gateway: Gateway) -> FastAPI:
     """The FastAPI app of the SDK's routes."""
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+    app.add_middleware(KeyGate, decider=gateway.decider)
     app.state.gateway = gateway
     store = gateway.store
-
-    async def require_key(request: Request) -> None:
-        denied = gateway.decider.authorized(request.url.path, request.headers.raw)
-        if denied is not None:
-            raise HTTPException(status_code=401, detail=denied)
 
     @app.exception_handler(HTTPException)
     async def http_exception_handler(request: Request, exc: HTTPException):
@@ -384,7 +403,7 @@ def sdk_face(gateway: Gateway) -> FastAPI:
         return _response(_error(503, f"engine registry busy: {exc}", request.url.path))
 
     @app.post("/api/v1/create_session", response_model=CreateSessionResponse)
-    async def create_session(request: CreateSessionRequest, _: None = Depends(require_key)):
+    async def create_session(request: CreateSessionRequest):
         if request.project_id is not None:
             require_known_projects([request.project_id])
         # the SDK may send no metadata; the session reads back {} (its dict shape), as before the split
@@ -393,7 +412,7 @@ def sdk_face(gateway: Gateway) -> FastAPI:
         return CreateSessionResponse(session_id=session_id, info_message=None, warning_message=None, error_message=None)
 
     @app.post("/api/v1/session_heartbeat", response_model=SessionHeartbeatResponse)
-    async def session_heartbeat(request: SessionHeartbeatRequest, _: None = Depends(require_key)):
+    async def session_heartbeat(request: SessionHeartbeatRequest):
         touched = store.touch(request.session_id)
         if touched is None:
             raise HTTPException(status_code=404, detail=f"Session not found: {request.session_id}")
@@ -405,7 +424,7 @@ def sdk_face(gateway: Gateway) -> FastAPI:
         return SessionHeartbeatResponse()
 
     @app.post("/api/v1/create_sampling_session", response_model=CreateSamplingSessionResponse)
-    async def create_sampling_session(request: CreateSamplingSessionRequest, _: None = Depends(require_key)):
+    async def create_sampling_session(request: CreateSamplingSessionRequest):
         """A sampler names its owning model: a tinker:// model_path does, through the engine that
         holds the checkpoint. A bare base_model is a base-model sampler when the engine serves that
         base model; the engine's verdict (400 when it does not) is the answer."""
@@ -442,7 +461,7 @@ def sdk_face(gateway: Gateway) -> FastAPI:
         return CreateSamplingSessionResponse(sampling_session_id=sampling_session_id)
 
     @app.post("/api/v1/join_sampling_session", response_model=JoinSamplingSessionResponse)
-    async def join_sampling_session(request: JoinSamplingSessionRequest, _: None = Depends(require_key)):
+    async def join_sampling_session(request: JoinSamplingSessionRequest):
         """A client id for a new client (unpickled SamplingClient) of an existing sampling session:
         the creator is 0; joiners get 1, 2, ... and put their seq_ids in the block 1e9 * client id."""
         counter = store.join(request.sampling_session_id)
@@ -451,7 +470,7 @@ def sdk_face(gateway: Gateway) -> FastAPI:
         return JoinSamplingSessionResponse(client_counter=counter)
 
     @app.post("/api/v1/sessions/{session_id}/finish", response_model=FinishSessionResponse)
-    async def finish_session(session_id: str, request: FinishSessionRequest, _: None = Depends(require_key)):
+    async def finish_session(session_id: str, request: FinishSessionRequest):
         """First-wins; models and samplers are untouched: the reaper frees them once heartbeats stop."""
         session = store.finish(session_id, request.reason.type, request.detail)
         if session is None:
@@ -462,12 +481,11 @@ def sdk_face(gateway: Gateway) -> FastAPI:
 
     @app.get("/api/v1/sessions", response_model=ListSessionsResponse)
     async def list_sessions(limit: int = Query(20, ge=1, le=MAX_PAGE_LIMIT),
-                            offset: int = Query(0, ge=0, le=2**63 - 1),   # SQLite's largest integer
-                            _: None = Depends(require_key)):
+                            offset: int = Query(0, ge=0, le=2**63 - 1)):   # SQLite's largest integer
         return ListSessionsResponse(sessions=store.list_sessions(limit, offset))
 
     @app.get("/api/v1/sessions/{session_id}", response_model=GetSessionResponse)
-    async def get_session(session_id: str, _: None = Depends(require_key)):
+    async def get_session(session_id: str):
         session = store.get_session(session_id)
         if session is None:
             raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
@@ -475,7 +493,7 @@ def sdk_face(gateway: Gateway) -> FastAPI:
                                   user_metadata=str_metadata(session.user_metadata), display_name=session.display_name)
 
     @app.post("/api/v1/sessions/search", response_model=SessionSearchResponse)
-    async def search_sessions(request: SessionSearchRequest, _: None = Depends(require_key)):
+    async def search_sessions(request: SessionSearchRequest):
         page, next_cursor = search(store.sessions_newest_first(), request)
         summaries = []
         for s in page:
@@ -507,7 +525,7 @@ def sdk_face(gateway: Gateway) -> FastAPI:
         return total
 
     @app.get("/api/v1/samplers/{sampler_id}", response_model=GetSamplerResponse)
-    async def get_sampler(sampler_id: str, _: None = Depends(require_key)):
+    async def get_sampler(sampler_id: str):
         sampler = gateway.samplers.lookup(sampler_id)
         if sampler is None:
             raise HTTPException(status_code=404, detail=f"Sampler not found: {sampler_id}")
@@ -516,7 +534,7 @@ def sdk_face(gateway: Gateway) -> FastAPI:
         return GetSamplerResponse(sampler_id=sampler.sampler_id, base_model=sampler.base_model, model_path=sampler.model_path)
 
     @app.get("/api/v1/get_server_capabilities", response_model=ServerCapabilities)
-    async def get_server_capabilities(_: None = Depends(require_key)):
+    async def get_server_capabilities():
         """The models the registered engines declared, UP or DOWN, each listed only by the engine the table
         gives it; 503 while none is registered."""
         gateway.registry.refresh()
