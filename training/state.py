@@ -17,5 +17,6 @@ def require_state(storage: StorageConfig, process: str) -> None:
         StateClient(storage.state_url)
     except (StateUnavailable, StateRefused, ValueError) as exc:   # ValueError: the URL does not parse
         # the URL itself stays out of the log: it may hold a password
-        print(f"{process}: no state server answers at TINKERCLOUD_STATE_URL: {exc}; {how}", file=sys.stderr)
+        reason = " ".join(str(exc).split())   # one line: the error for an answer that is not Redis has several
+        print(f"{process}: no state server answers at TINKERCLOUD_STATE_URL: {reason}; {how}", file=sys.stderr)
         sys.exit(1)
