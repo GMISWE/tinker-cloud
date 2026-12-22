@@ -86,6 +86,19 @@ class TestSegSweepVerdict:
         assert v["outcome"] == "INCONCLUSIVE"
         assert v["passed"] is None
 
+    @pytest.mark.parametrize("grad_norm", [0.0, None, float("nan")])
+    def test_equal_grad_norms_without_a_gradient_fail(self, grad_norm):
+        # catches a backend that drops the loss or the grads: every arm agrees, on nothing
+        v = verdict(rows_for([grad_norm] * 6), E0)
+        assert (v["outcome"], v["passed"]) == ("NO_GRADIENT", False)
+
+    @pytest.mark.parametrize("missing, outcome", [(0, "NO_GRADIENT"), (2, "E0_ALIGNED_ONLY"), (5, "INCONCLUSIVE")])
+    def test_one_missing_grad_norm_gets_a_verdict(self, missing, outcome):
+        # catches a comparator handed None: it raised, and the run left no verdict
+        norms = [3.0] * 6
+        norms[missing] = None
+        assert verdict(rows_for(norms), E0)["outcome"] == outcome
+
     def test_verdict_string_formats_max_rel(self):
         v = verdict(rows_for([3.0, 3.0, 3.0 + 3e-6, 3.0 + 3e-6, 3.0 + 3e-6, 3.0]), E0)
         assert "max rel 1.000e-06" in v["verdict"]

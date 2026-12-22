@@ -84,7 +84,7 @@ Each trace owns a vocabulary; the runner records it verbatim and
 
 | trace | outcomes |
 |---|---|
-| `seg_sweep` | `E0_ARBITRARY` · `E0_ALIGNED_ONLY` · `E0_BROKEN` · `NO_NONALIGNED_ARM`⁰ · `INCONCLUSIVE`⁰ |
+| `seg_sweep` | `E0_ARBITRARY` · `E0_ALIGNED_ONLY` · `E0_BROKEN` · `NO_GRADIENT` · `NO_NONALIGNED_ARM`⁰ · `INCONCLUSIVE`⁰ |
 | `order_perm` | `INVARIANT` · `PARTITION_INVARIANT_ORDER_SENSITIVE` · `PARTITION_SENSITIVE` · `ORDER_SENSITIVE_UNCLASSIFIED`⁰ · `NO_PARTITION_ARM`⁰ · `NO_DETERMINISM_CONTROL`⁰ · `INCONCLUSIVE`⁰ |
 | `seed_repro` | `SEED_HONORED` · `SEED_IGNORED` · `NOT_REPRODUCIBLE` · `NO_CONTRAST_ARM`⁰ · `NO_REPEAT_ARM`⁰ |
 
@@ -164,7 +164,7 @@ results JSONs under `specs/*/probes/results/` remain comparable.
 | G1b segmentation sweep (0.5B + 8B) | SPLIT_INV | `specs/008 probes/g1b_segmentation.py`, `specs/013 probes/g1b_8b.py` | **migrated** → `traces/seg_sweep.py` |
 | Order permutation (partition sensitivity) | PARTITION_INV | `specs/014 probes/order_perm_probe.py` | **migrated** → `traces/order_perm.py` |
 | Seed reproducibility | SEED_REPRO | (none — found by hand, tinker-cloud `995945e` + `GavinZhu-GMI/RL` `faba0bfc3`) | **new** → `traces/seed_repro.py` |
-| G1 grad-accum split | SPLIT_INV | `scripts/gates/g1_seam_parity.py` | pending (subsumed by seg_sweep default arms) |
+| G1 grad-accum split | SPLIT_INV | (deleted) | **covered** by the default arms of `traces/seg_sweep.py` |
 | G1c admission sweep | SPLIT_INV (admission clause) | `specs/008 probes/g1c_admission_sweep.py` | pending |
 | G2 client-order / pipelined | DEFER_OBS | `scripts/gates/g2_client_order.py`, `g2_pipelined.py` | pending |
 | G3 30-step SFT e2e | ENDPOINT_NLL | `scripts/gates/g3_sl_basic.py` | pending |

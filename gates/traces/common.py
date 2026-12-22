@@ -1,8 +1,7 @@
 """Shared trace ingredients.
 
-synthetic_lm_datums reproduces the generator of scripts/gates/g1_seam_parity.py
-and specs/008+013 g1b probes token-for-token, so gate results stay comparable
-with the recorded results JSONs.
+The recorded results JSONs were made on exactly these tokens: a changed generator makes
+new results incomparable with them.
 """
 
 
