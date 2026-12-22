@@ -18,6 +18,7 @@ from typing import Dict, Tuple
 from ..backends.base import UnsupportedFeatureError
 from ..models.requests import (
     ForwardRequest, ForwardBackwardRequest, OptimStepRequest, refuse_empty_model_inputs, refuse_misshapen_inputs, refuse_non_finite_inputs,
+    refuse_non_token_targets,
 )
 from ..models.responses import AsyncOperationResponse
 from ..services.training_service import TrainingService
@@ -64,6 +65,7 @@ def _submit_pass(
         refuse_empty_model_inputs(batch.data)
         refuse_non_finite_inputs(batch.data)
         refuse_misshapen_inputs(batch.data)
+        refuse_non_token_targets(batch.data)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     try:
