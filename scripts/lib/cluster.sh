@@ -6,7 +6,8 @@
 # CLUSTER_SETTINGS_LATER=1 and calls require_cluster_settings itself before it reaches a cluster (the deploy script,
 # whose other targets use none). DEFAULT_NODE may stay empty: a script that reads it checks it there. Two more
 # are optional and read the same way: TUNNEL_HINT, the command that restores the API server's tunnel, and
-# HF_CACHE_HOSTPATH, the host directory the deploy mounts as a pod's HF cache. Every other value is fixed here.
+# HF_CACHE_HOSTPATH, the host directory the deploy mounts as a pod's HF cache; set to the empty string in the
+# environment, it means no cache, whatever the site file says. Every other value is fixed here.
 _site="${TINKERCLOUD_SITE:-$HOME/.config/tinkercloud/site.env}"
 [ -z "${TINKERCLOUD_SITE:-}" ] || [ -f "$_site" ] || { echo "ERROR: TINKERCLOUD_SITE=$_site does not exist" >&2; exit 2; }
 # the site file runs once, in a bash of its own under -eu (a subshell left of || would ignore its -e), with only its
@@ -22,7 +23,8 @@ if [ -f "$_site" ]; then
     || { echo "ERROR: the site file $_site gives a setting that spans lines" >&2; exit 2; }
   _i=0
   for _var in KUBECONFIG NS DEFAULT_NODE TUNNEL_HINT HF_CACHE_HOSTPATH; do
-    [ -n "${!_var:-}" ] || printf -v "$_var" '%s' "${_site_values[_i]:-}"
+    # an empty HF_CACHE_HOSTPATH is a value (no cache); an empty one of the others is no setting
+    [ -n "${!_var:-}" ] || { [ "$_var" = HF_CACHE_HOSTPATH ] && [ -n "${!_var+set}" ]; } || printf -v "$_var" '%s' "${_site_values[_i]:-}"
     _i=$((_i + 1))
   done
   unset _site_out _site_values _i
@@ -404,21 +406,24 @@ tree_verdict() {
   if [ -z "$tree" ]; then echo unknown; elif [ "$tree" = "$1" ]; then echo same; else echo stale; fi
 }
 
+# the host directory a pod mounts as its HF cache; empty for a pod without one
+HF_CACHE_JSONPATH='{.spec.volumes[?(@.name=="hfcache")].hostPath.path}'
+
 # recreate_hint <deploy script> <profile>: print the command that recreates pod $POD as it runs now: its GPUs,
 # image, memory limit, /data PVC and HF cache. Without DATA_PVC_SIZE the new pod mounts an empty emptyDir at /data.
-# A pod without an HF cache is recreated with the site file's HF_CACHE_HOSTPATH, when it names one.
+# HF_CACHE_HOSTPATH is printed for a pod without a cache too, empty: the site file's would give it one.
 recreate_hint() {
   local gpus image mem hf pvc
   # a failed read prints no command: an empty value would let the deploy's defaults fill it in unseen
   gpus=$(kx get pod "$POD" -o jsonpath='{.spec.containers[0].resources.limits.nvidia\.com/gpu}') \
     && image=$(kx get pod "$POD" -o jsonpath='{.spec.containers[0].image}') \
     && mem=$(kx get pod "$POD" -o jsonpath='{.spec.containers[0].resources.limits.memory}') \
-    && hf=$(kx get pod "$POD" -o jsonpath='{.spec.volumes[?(@.name=="hfcache")].hostPath.path}') \
+    && hf=$(kx get pod "$POD" -o jsonpath="$HF_CACHE_JSONPATH") \
     && pvc=$(kx get pod "$POD" -o jsonpath='{.spec.volumes[?(@.name=="data")].persistentVolumeClaim.claimName}') \
     && { [ -z "$pvc" ] || pvc=$(kx get pvc "$pvc" -o jsonpath='{.spec.resources.requests.storage}'); } \
     || { echo "  (could not read pod $POD's spec; recreate it by hand with its GPUs, image and memory limit)"; return; }
   echo "  recreate it: kubectl -n $NS delete pod $POD && POD=$POD GPUS=${gpus:-0} IMAGE=$image POD_MEMORY_LIMIT=$mem" \
-       "${pvc:+DATA_PVC_SIZE=$pvc }${hf:+HF_CACHE_HOSTPATH=$hf }$1 --profile $2"
+       "${pvc:+DATA_PVC_SIZE=$pvc }HF_CACHE_HOSTPATH=$hf $1 --profile $2"
   [ -n "$pvc" ] || echo "  (its /data is an emptyDir: the recreate loses it)"
   case $(EX "[ -e $API_KEY_POD_FILE ] && echo held || echo none" 2> /dev/null) in
     held) echo "  (it holds an operator API key: when the recreate loses $API_KEY_POD_FILE, add API_KEY_FILE=<file>)" ;;
