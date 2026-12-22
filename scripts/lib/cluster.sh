@@ -425,6 +425,8 @@ recreate_hint() {
     && pvc=$(kx get pod "$POD" -o jsonpath='{.spec.volumes[?(@.name=="data")].persistentVolumeClaim.claimName}') \
     && { [ -z "$pvc" ] || pvc=$(kx get pvc "$pvc" -o jsonpath='{.spec.resources.requests.storage}'); } \
     || { echo "  (could not read pod $POD's spec; recreate it by hand with its node, profile, GPUs, image and memory limit)"; return; }
+  # a pod records its backend, not its profile, and BACKEND= can set one the profile does not default to
+  echo "  (--profile below is the pod's backend; if it was deployed with BACKEND=$backend, name its own profile and BACKEND)"
   echo "  recreate it: kubectl -n $NS delete pod $POD && POD=$POD NODE=$node GPUS=${gpus:-0} IMAGE=$image POD_MEMORY_LIMIT=$mem" \
        "${pvc:+DATA_PVC_SIZE=$pvc }HF_CACHE_HOSTPATH=$hf $1 --profile $backend"
   [ -n "$pvc" ] || echo "  (its /data is an emptyDir: the recreate loses it)"

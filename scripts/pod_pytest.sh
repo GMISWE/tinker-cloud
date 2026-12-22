@@ -102,7 +102,7 @@ for f in "${NAMED_SCRIPTS[@]}"; do [ ! -f "$ROOT/$f" ] || TEST_SCRIPTS+=("$f"); 
 TREE_PATHS=$(run_tree "$ROOT" "$TMP/tree" "${BEFORE:-}" training tests gates lift docs pyproject.toml "${TEST_SCRIPTS[@]}")
 mapfile -t TREE_PATHS <<< "$TREE_PATHS"
 # every named script, not only the pushed ones: one deleted from the working tree is a difference from HEAD
-COMMIT=$(tree_commit "$ROOT" "${BEFORE:-}" "${TREE_PATHS[@]}" "${NAMED_SCRIPTS[@]}")
+COMMIT=$(tree_commit "$ROOT" "${BEFORE:-}" "${TREE_PATHS[@]}" "${NAMED_SCRIPTS[@]}") || { COMMIT=-; exit 1; }
 tar -C "$TMP/tree" -czf "$TMP/code.tgz" "${TREE_PATHS[@]}"
 SHA="$(sha256sum "$TMP/code.tgz" | cut -d' ' -f1)"
 PUSHED=1

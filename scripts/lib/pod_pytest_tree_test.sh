@@ -86,6 +86,10 @@ mkdir -p "$T/plain/tests"
 run TREE="$T/plain" > /dev/null
 is "a TREE that is no git checkout stops before the push" "no push" "$([ -e "$T/pod/code.tgz" ] && echo pushed || echo "no push")"
 is "  and logs no commit" 1 "$(log_line | grep -c " p - TREE=$T/plain tests | no run")"
+cp -r "$R" "$T/export" && rm -rf "$T/export/.git"
+run TREE="$T/export" > /dev/null
+is "a full tree without its .git is refused, and the log holds - for its commit" 1 \
+  "$(log_line | grep -c " p - TREE=$T/export tests | no run")"
 run TREE="$T/none" > /dev/null
 is "a TREE that does not exist logs the stop" 1 "$(log_line | grep -c " p - TREE=$T/none tests | no run")"
 exit "$fails"
