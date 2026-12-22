@@ -4,14 +4,15 @@ from collections.abc import Sequence
 Reply = None | int | bytes | str | list["Reply"]
 
 class StateUnavailable(ConnectionError):
-    """No answer: the server is down or still reading its data, or the connection broke with the command's outcome unknown."""
+    """No answer: the server is down, still reading its data or busy with a long script, or the connection broke with the command's outcome unknown."""
 
 class StateRefused(RuntimeError):
     """The server answered with an error: its memory is full, a script failed, a key has another type."""
 
 class State:
     """A connection every task of the process shares. A command that meets a broken connection, or gets no answer in
-    10 s, raises StateUnavailable and is not sent again; the next one has a new connection. A command that waits
+    10 s, raises StateUnavailable and is not sent again; the next one has a new connection. Calls in flight
+    together reach the server in any order: await the first where the order matters. A command that waits
     in the server (BLPOP) holds up every other task's."""
 
     def __init__(self, url: str) -> None:

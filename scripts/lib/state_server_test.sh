@@ -6,6 +6,7 @@
 set -uo pipefail
 script=$(cd "$(dirname "$0")" && pwd)/state_server.sh
 T=$(mktemp -d /tmp/tcstate.XXXXXX)   # a unix socket's path is short
+T=$(cd "$T" && pwd -P)   # macOS: /tmp is a link
 d=$T/state
 trap '"$script" stop "$d"; rm -rf "$T"' EXIT
 fails=0
@@ -23,6 +24,9 @@ first=$(pid)
 # catches: a second start (every rotate runs one) that starts another server over the same files
 "$script" start "$d" > /dev/null
 case_is "a second start keeps the running server" "$first" "$(pid)"
+# catches: a second server over the same files, reached by another spelling of their directory
+ln -s "$d" "$T/link"
+case_is "a start through a symlink finds the same server" "redis+unix://$d/valkey.sock $first" "$("$script" start "$T/link") $(pid)"
 # catches: a server that evicts records when it is full, or listens beyond its socket
 ask SET old v > /dev/null; ask CONFIG SET maxmemory 1 > /dev/null
 case_is "a full server refuses a write and drops nothing" "OOM v" "$(ask SET new v | cut -c1-3) $(ask GET old)"
@@ -33,8 +37,13 @@ case_is "only its user opens the socket" srwx------ "$(find "$d/valkey.sock" -pr
 case_is "only its user reads the data" 0 "$(find "$d" -mindepth 1 -perm -040 -o -mindepth 1 -perm -004 | wc -l | tr -d ' ')"
 
 ask SET kept v > /dev/null
+# catches: a stop that takes the child that rewrites the append-only file for a second server, and signals neither
+ask CONFIG SET rdb-key-save-delay 100000 > /dev/null; for i in $(seq 1 50); do ask SET "slow$i" v > /dev/null; done
+ask BGREWRITEAOF > /dev/null
+for _ in $(seq 1 50); do pgrep -f "valkey-aof-rewrite unixsocket:$d/" > /dev/null && break; sleep 0.1; done
+case_is "a rewrite of the append-only file runs" yes "$(pgrep -f "valkey-aof-rewrite unixsocket:$d/" > /dev/null && echo yes)"
 "$script" stop "$d"
-case_is "stop ends it" "Could not connect" "$(ask PING | cut -c1-17)"
+case_is "  and stop ends the server" "Could not connect" "$(ask PING | cut -c1-17)"
 "$script" stop "$d"; case_is "a stop with no server is no error" 0 $?
 "$script" start "$d" > /dev/null
 case_is "a start after a stop has the data" v "$(ask GET kept)"
@@ -57,6 +66,12 @@ running=$(pid); kill -STOP "$running"; before=$SECONDS
 bash "$T/short_wait.sh" start "$d" > /dev/null 2>&1; rc=$?
 case_is "a stuck server fails the start in time" "1 in time" "$rc $([ $((SECONDS - before)) -lt 10 ] && echo in time)"
 kill -CONT "$running"
+
+# catches: a server that reads a lot of data given up on; it says LOADING for 3 s here, past the wait of 1 s
+{ sed '/^case "$cmd $#" in/,$d' "$T/short_wait.sh"
+  echo "dir=$T; t0=\$SECONDS; ask() { if [ \$((SECONDS - t0)) -lt 3 ]; then echo 'LOADING x'; else echo PONG; fi; }"
+  echo 'wait_for_answer "gave up"; echo waited'; } > "$T/loading.sh"
+case_is "a server that reads its data is waited for" waited "$(bash "$T/loading.sh" start "$d" 2>&1)"
 
 # catches: a stop that needs the network where the build is not installed
 mkdir "$T/home"

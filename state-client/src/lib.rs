@@ -27,12 +27,15 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 fn to_py_err(e: RedisError) -> PyErr {
     let text = e.to_string();
     match (e.kind(), e.code()) {
-        // LOADING ends by itself, once a restarted server has read its data
-        (ErrorKind::Io, _) | (_, Some("LOADING")) => StateUnavailable::new_err(text),
+        // both end by themselves: LOADING when a restarted server has read its data, BUSY when a long script is over
+        (_, Some("LOADING" | "BUSY")) => StateUnavailable::new_err(text),
+        // Parse: what answers does not speak the protocol
+        (ErrorKind::Io | ErrorKind::Parse, _) => StateUnavailable::new_err(text),
         // a reply the server sent carries its code (OOM, WRONGTYPE, ...)
         (ErrorKind::AuthenticationFailed, _) | (_, Some(_)) => StateRefused::new_err(text),
         // the caller's: a URL that does not parse, an empty command
-        _ => PyValueError::new_err(text),
+        (ErrorKind::InvalidClientConfig | ErrorKind::Client, _) => PyValueError::new_err(text),
+        _ => PyRuntimeError::new_err(text),
     }
 }
 
@@ -51,13 +54,13 @@ fn to_py(py: Python<'_>, v: Value) -> PyResult<Py<PyAny>> {
     })
 }
 
-/// The connection every call of a `State` shares. The server answers one connection's commands in order, so one it
-/// does not answer holds up all that follow, and `ConnectionManager` replaces a broken connection only: `call`
-/// replaces it after a timeout.
+/// The connection every call of a `State` shares. `ConnectionManager` replaces it after an I/O error only. It keeps
+/// one whose login failed, and one whose command timed out, where every later command waits behind that one: `call`
+/// replaces it after any failure that is not an answer to the command.
 #[derive(Clone)]
 struct Shared {
     client: Client,
-    /// The number of the connection, so that of many calls that time out on one, the first alone replaces it.
+    /// The number of the connection, so that of many calls that fail on one, the first alone replaces it.
     current: Arc<Mutex<(u64, ConnectionManager)>>,
 }
 
@@ -79,17 +82,23 @@ impl Shared {
 
     async fn call<F>(&self, send: impl FnOnce(ConnectionManager) -> F) -> RedisResult<Value>
     where
-        F: Future<Output = RedisResult<Value>>,
+        F: Future<Output = RedisResult<Value>> + Send + 'static,
     {
+        let shared = self.clone();
         let (number, conn) = self.current.lock().unwrap().clone();
-        let reply = send(conn).await;
-        if reply.as_ref().is_err_and(RedisError::is_timeout) {
-            let mut current = self.current.lock().unwrap();
-            if current.0 == number {
-                *current = (number + 1, Self::connection(&self.client)?);
+        let sent = send(conn);
+        // a task of its own: a caller that gives up before the timeout must not leave the connection to the others
+        let task = get_runtime().spawn(async move {
+            let reply = sent.await;
+            if reply.as_ref().is_err_and(|e| e.kind() == ErrorKind::AuthenticationFailed || e.code().is_none()) {
+                let mut current = shared.current.lock().unwrap();
+                if current.0 == number {
+                    *current = (number + 1, Self::connection(&shared.client)?);
+                }
             }
-        }
-        reply
+            reply
+        });
+        task.await.expect("a call neither panics nor is aborted")
     }
 }
 
@@ -134,14 +143,16 @@ impl State {
         let script = redis::Script::new(source);
         let shared = self.shared.clone();
         future_into_py(py, async move {
-            let mut call = script.prepare_invoke();
-            keys.iter().for_each(|k| {
-                call.key(&k[..]);
-            });
-            args.iter().for_each(|a| {
-                call.arg(&a[..]);
-            });
-            let send = |mut conn| async move { call.invoke_async(&mut conn).await };
+            let send = |mut conn| async move {
+                let mut call = script.prepare_invoke();
+                keys.iter().for_each(|k| {
+                    call.key(&k[..]);
+                });
+                args.iter().for_each(|a| {
+                    call.arg(&a[..]);
+                });
+                call.invoke_async(&mut conn).await
+            };
             let reply = shared.call(send).await.map_err(to_py_err)?;
             Python::attach(|py| to_py(py, reply))
         })

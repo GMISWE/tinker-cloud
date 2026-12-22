@@ -68,14 +68,50 @@ def test_a_callers_mistake_is_not_an_outage(server):
 
 
 def test_a_command_the_server_never_answers_holds_up_no_later_one(server):
-    """Catches a call that times out and leaves its connection to the calls after it, which then all time out."""
-    async def main():
+    """Catches a call that times out, or whose caller gave up earlier, and leaves its connection to the calls after
+    it, which then all time out."""
+    async def waited_out():
         state = State(server.url)
-        held = [state.run(b"BLPOP", b"empty", b"0"), state.run(b"ECHO", b"behind it")]
-        for call in held:
+        held = state.run(b"BLPOP", b"empty", b"0")
+        await asyncio.sleep(0.5)   # calls in flight together reach the server in any order
+        for call in (state.run(b"ECHO", b"behind it"), held):
             with pytest.raises(StateUnavailable):
                 await call
         assert await asyncio.wait_for(state.run(b"ECHO", b"after"), 2) == b"after"
+
+    async def given_up():
+        state = State(server.url)
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(state.run(b"BLPOP", b"empty", b"0"), 1)
+        deadline = time.monotonic() + 13
+        while True:
+            try:
+                assert await asyncio.wait_for(state.run(b"ECHO", b"after"), 1) == b"after"
+                return
+            except asyncio.TimeoutError:
+                assert time.monotonic() < deadline, "the connection was never replaced"
+
+    async def main():
+        await asyncio.gather(waited_out(), given_up())
+    asyncio.run(main())
+
+
+def test_a_refused_login_is_tried_again(server):
+    """Catches a State that keeps the answer to one failed login for the life of the process."""
+    async def main():
+        await State(server.url).run(b"CONFIG", b"SET", b"requirepass", b"pw")
+        state = State(server.url + "?pass=pw")
+        server.stop()
+        server.start()   # it holds no password now, and refuses a login that names one
+        with pytest.raises(StateRefused):
+            while True:   # the first call may only find the old connection broken
+                try:
+                    await state.run(b"PING")
+                except StateUnavailable:
+                    continue
+        await State(server.url).run(b"CONFIG", b"SET", b"requirepass", b"pw")
+        assert await state.run(b"PING") == "PONG"
+        await state.run(b"CONFIG", b"SET", b"requirepass", b"")
     asyncio.run(main())
 
 
@@ -95,15 +131,18 @@ def test_an_error_the_server_answers_is_refused_and_not_unavailable(server):
     asyncio.run(main())
 
 
-def test_a_server_still_reading_its_data_is_unavailable():
-    """Catches LOADING reported as a refusal, which a caller that waits out a restart would not try again. A
-    stand-in answers: a real server's loading takes a large data set to see."""
+@pytest.mark.parametrize("reply", [b"-LOADING Valkey is loading the dataset in memory\r\n",
+                                   b"-BUSY Valkey is busy running a script\r\n", b"HTTP/1.1 400 Bad Request\r\n"])
+def test_a_reply_that_is_no_answer_is_unavailable(reply):
+    """Catches a state that ends by itself (LOADING, BUSY) reported as a refusal, which a caller would not try again,
+    and a reply outside the protocol reported as the caller's mistake. A stand-in answers: a real server is in
+    these states only with a large data set or a script of seconds."""
     listener = socket.create_server(("127.0.0.1", 0))
 
     def answer(connection):
         with connection:
             while request := connection.recv(65536):   # each command is one array, `*<n>`
-                connection.sendall(b"-LOADING Valkey is loading the dataset in memory\r\n" * request.count(b"*"))
+                connection.sendall(reply * request.count(b"*"))
 
     def serve():
         while True:
@@ -113,7 +152,7 @@ def test_a_server_still_reading_its_data_is_unavailable():
                 return
             threading.Thread(target=answer, args=(connection,), daemon=True).start()
     threading.Thread(target=serve, daemon=True).start()
-    with listener, pytest.raises(StateUnavailable, match="(?i)loading"):
+    with listener, pytest.raises(StateUnavailable):
         State(f"redis://127.0.0.1:{listener.getsockname()[1]}")
 
 
