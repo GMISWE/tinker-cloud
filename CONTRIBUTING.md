@@ -49,6 +49,10 @@ those too, and the `lint` job's steps list them.
 rules and the form a suppression must take. It needs bash 4.4, GNU grep and the pinned ruff. macOS
 ships bash 3.2 and BSD grep, so run it in a Linux container there.
 
+The unit and conformance tests start Valkey, the database a server needs. On Linux x86_64 the first run downloads it;
+on a Mac run `brew install valkey` first. To start a server by hand, set `TINKERCLOUD_STATE_URL` to the URL that
+`scripts/lib/state_server.sh start <dir>` prints.
+
 ### Unit tests
 
 The tests import the checkout as the `tinkercloud` package (see [tests/README.md](tests/README.md)),

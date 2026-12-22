@@ -3,7 +3,7 @@
 # /tmp/code.tar.gz. No container: the environment is a uv venv, and everything lives under one directory.
 #
 #   MAC_DIR=<dir> bash setup_mac.sh          build or update the environment
-#   MAC_DIR=<dir> bash setup_mac.sh check    only say whether this host can hold one, and start its state server
+#   MAC_DIR=<dir> bash setup_mac.sh check    only say whether this host can hold one
 #
 #   <dir>/tinker-cloud  the server tree (run as `PYTHONPATH=<dir>/tinker-cloud python -m training`)
 #   <dir>/tinker_gmi, <dir>/tinker-cookbook   the SDK and the cookbook, installed editable
@@ -18,8 +18,8 @@ PATH=$HOME/.local/bin:/opt/homebrew/bin:$PATH
 command -v uv > /dev/null || { echo "ERROR: no uv on this Mac; install it (https://docs.astral.sh/uv/)"; exit 1; }
 # the deploy's health probe runs python3 on this Mac; without the command line tools /usr/bin/python3 is a stub that fails
 python3 -c '' 2> /dev/null || { echo "ERROR: no working python3 on this Mac (xcode-select --install)"; exit 1; }
-# the state server, started by the bundle's own script before the old API server stops; it names what is missing
-mkdir -p "$dir" && (cd "$dir" && tar xzOf /tmp/code.tar.gz tinker-cloud/scripts/lib/state_server.sh | bash -s start data/state > /dev/null)
+# the state server's program, asked of the bundle's own script; the boot starts it (lib/mac.sh)
+tar xzOf /tmp/code.tar.gz tinker-cloud/scripts/lib/state_server.sh | bash -s install
 [ "${1:-}" != check ] || exit 0
 
 mkdir -p "$dir/data/metadata" "$dir/data/checkpoints"
