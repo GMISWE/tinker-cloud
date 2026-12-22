@@ -19,6 +19,8 @@ case_is() {  # <name> <want> <got>
 FAKE_GPUS="" FAKE_MEM=64Gi FAKE_PVC="" FAKE_HF=/mnt/hf
 kx() {
   case "$*" in
+    *nodeName*) echo node ;;
+    *TINKERCLOUD_BACKEND*) echo automodel ;;
     *nvidia*) echo "$FAKE_GPUS" ;;
     *image*) echo img:1 ;;
     *limits.memory*) [ "$FAKE_MEM" != FAIL ] || return 1; echo "$FAKE_MEM" ;;
@@ -37,11 +39,11 @@ case_is "a limit in Ti requests 128Gi" 128Gi "$(pod_memory_request 2Ti)"
 pod_memory_request 64G > /dev/null 2>&1; case_is "a decimal unit is refused" 1 $?
 
 # 2026-12-07: a pod with no GPU limit printed `GPUS=`, which the profile default turned into 4 GPUs
-hint=$(recreate_hint deploy.sh automodel)
+hint=$(recreate_hint deploy.sh)
 case "$hint" in *" GPUS=0 "*) got=GPUS=0 ;; *) got=$(grep -o 'GPUS=[^ ]*' <<< "$hint") ;; esac
 case_is "a pod without a GPU limit is recreated with GPUS=0" GPUS=0 "$got"
 FAKE_GPUS=4
-case_is "a pod with GPUs keeps its count" GPUS=4 "$(recreate_hint deploy.sh automodel | grep -o 'GPUS=[^ ]*')"
+case_is "a pod with GPUs keeps its count" GPUS=4 "$(recreate_hint deploy.sh | grep -o 'GPUS=[^ ]*')"
 # 2026-12-07: the hint copied a 64Gi limit under a fixed 128Gi request, and the recreate was refused
 deploy=$here/../deploy_tinkercloud.sh
 case_is "the deploy computes its request from the limit" 1 \
@@ -55,11 +57,11 @@ case_is "  and the pod spec names that user" 1 \
   "$(grep -c 'securityContext: {${CONTAINER_USER:+runAsUser: $CONTAINER_USER, }capabilities' "$deploy")"
 case_is "  and the docker container runs as that user" 1 \
   "$(grep -c 'DOCKER run .* ${CONTAINER_USER:+--user $CONTAINER_USER} ' "$deploy")"
-case_is "an emptyDir pod is warned about" 1 "$(recreate_hint deploy.sh automodel | grep -c 'emptyDir')"
+case_is "an emptyDir pod is warned about" 1 "$(recreate_hint deploy.sh | grep -c 'emptyDir')"
 FAKE_PVC=p-data
-case_is "a PVC pod keeps its size" 1 "$(recreate_hint deploy.sh automodel | grep -c 'DATA_PVC_SIZE=500Gi ')"
+case_is "a PVC pod keeps its size" 1 "$(recreate_hint deploy.sh | grep -c 'DATA_PVC_SIZE=500Gi ')"
 # a failed read must not print a command whose empty values the deploy's defaults fill in
 FAKE_MEM=FAIL
-case_is "a failed read prints no recreate command" 0 "$(recreate_hint deploy.sh automodel | grep -c 'recreate it:')"
+case_is "a failed read prints no recreate command" 0 "$(recreate_hint deploy.sh | grep -c 'recreate it:')"
 
 exit "$fails"

@@ -18,6 +18,8 @@ case "$*" in
   *" version "*) ;;
   *creationTimestamp*) printf '%s' "${FAKE_CREATED:-}" ;;
   *capabilities.add*) printf '["SYS_PTRACE"]' ;;
+  *nodeName*) printf node-b ;;
+  *TINKERCLOUD_BACKEND*) printf nemo_rl ;;
   *nvidia*) printf 4 ;;
   *".image}"*) printf img:1 ;;
   *limits.memory*) printf 64Gi ;;
@@ -68,7 +70,9 @@ out=$(deploy "$site" FAKE_CREATED=2026-12-20T01:02:03Z FAKE_FORBIDDEN=1)
 case_is "a pod whose spec differs is not applied" "not applied" "$(applied)"
 case_is "  the stop names the pod, its age and the two ways on" 1 \
   "$(grep -c '^ERROR: pod p exists (created 2026-12-20T01:02:03Z), .*--code-only, or delete the pod and run this deploy again$' <<< "$out")"
-case_is "  and prints the recreate command" 1 "$(grep -c 'recreate it: kubectl -n ns delete pod p && POD=p GPUS=4 IMAGE=img:1 ' <<< "$out")"
+case_is "  and prints the recreate command" 1 "$(grep -c 'recreate it: kubectl -n ns delete pod p && POD=p NODE=node-b GPUS=4 IMAGE=img:1 ' <<< "$out")"
+# the deploy's own node and profile (node, automodel) are what the pod may differ in
+case_is "  with the pod's profile, not the deploy's" 1 "$(grep -c 'deploy_tinkercloud.sh --profile nemo_rl$' <<< "$out")"
 # the stub's pod has no HF cache: without the empty value the site file's would give the new pod one
 case_is "  which keeps a pod without an HF cache without one" 1 "$(grep -c ' HF_CACHE_HOSTPATH= [^ ]*deploy_tinkercloud.sh ' <<< "$out")"
 case_is "  but not Kubernetes' refusal" 0 "$(grep -c 'may not change fields' <<< "$out")"
