@@ -44,6 +44,9 @@ python -m gates.runner order_perm --tag nemo_rl_dp2 --seed 7 \
 # SEED_REPRO: does the backend read LoraConfig.seed at all
 python -m gates.runner seed_repro --tag nemo_rl_dp4 \
     --expect SEED_HONORED
+
+# SAMPLE_TRAIN_PARITY: does the trainer give sampled tokens the sampler's logprobs, bit for bit
+python -m gates.runner sample_train --tag nemo_rl
 ```
 
 **DP width is not an arm anywhere in this suite.** Width is fixed by the
@@ -70,6 +73,7 @@ tolerance comes from, and the label it answers to in the manuscript.
 | `DEFER_OBS` | E0 | is deferring `fb` to `optim_step` the identity on observables |
 | `ISOLATION` | E0 | do co-located tenants observe what they would serialized |
 | `PIN_DRIFT` | E0 | does a pinned sampler stay bit-stable as training moves |
+| `SAMPLE_TRAIN_PARITY` | E0 | do sampler and trainer give the same tokens the same logprobs under the same weights |
 | `ADAPTER_ORACLE` | E1 | do engine logprobs match an offline fp32 HF(+PEFT) oracle |
 | `ENDPOINT_NLL` | E2 | does endpoint NLL land inside the measured rerun envelope |
 
@@ -87,6 +91,7 @@ Each trace owns a vocabulary; the runner records it verbatim and
 | `seg_sweep` | `E0_ARBITRARY` · `E0_ALIGNED_ONLY` · `E0_BROKEN` · `NO_GRADIENT` · `NO_NONALIGNED_ARM`⁰ · `INCONCLUSIVE`⁰ |
 | `order_perm` | `INVARIANT` · `PARTITION_INVARIANT_ORDER_SENSITIVE` · `PARTITION_SENSITIVE` · `ORDER_SENSITIVE_UNCLASSIFIED`⁰ · `NO_PARTITION_ARM`⁰ · `NO_DETERMINISM_CONTROL`⁰ · `INCONCLUSIVE`⁰ |
 | `seed_repro` | `SEED_HONORED` · `SEED_IGNORED` · `NOT_REPRODUCIBLE` · `NO_CONTRAST_ARM`⁰ · `NO_REPEAT_ARM`⁰ |
+| `sample_train` | `KL0` · `GAP` · `GAP_AFTER_STEP` · `TRAINER_NOT_REPEATABLE`⁰ · `NON_FINITE` · `WEIGHTS_DID_NOT_MOVE`⁰ |
 
 ⁰ = `passed: null`. **"Could not decide" is a first-class outcome**, distinct
 from False: a failed determinism control, an arm set that never asked the
@@ -164,6 +169,7 @@ results JSONs under `specs/*/probes/results/` remain comparable.
 | G1b segmentation sweep (0.5B + 8B) | SPLIT_INV | `specs/008 probes/g1b_segmentation.py`, `specs/013 probes/g1b_8b.py` | **migrated** → `traces/seg_sweep.py` |
 | Order permutation (partition sensitivity) | PARTITION_INV | `specs/014 probes/order_perm_probe.py` | **migrated** → `traces/order_perm.py` |
 | Seed reproducibility | SEED_REPRO | (none — found by hand, tinker-cloud `995945e` + `GavinZhu-GMI/RL` `faba0bfc3`) | **new** → `traces/seed_repro.py` |
+| Sampler–trainer parity | SAMPLE_TRAIN_PARITY | (none) | **new** → `traces/sample_train.py` |
 | G1 grad-accum split | SPLIT_INV | (deleted) | **covered** by the default arms of `traces/seg_sweep.py` |
 | G1c admission sweep | SPLIT_INV (admission clause) | `specs/008 probes/g1c_admission_sweep.py` | pending |
 | G2 client-order / pipelined | DEFER_OBS | `scripts/gates/g2_client_order.py`, `g2_pipelined.py` | pending |

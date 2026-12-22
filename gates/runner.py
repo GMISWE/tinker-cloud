@@ -159,8 +159,17 @@ def _build_seed_repro(args) -> tuple[Invariant, object]:
     )
 
 
+def _build_sample_train(args) -> tuple[Invariant, object]:
+    from gates.traces.sample_train import SampleTrain
+
+    return invariants.get("SAMPLE_TRAIN_PARITY"), SampleTrain(
+        model=args.model, rank=args.rank, seq=args.seq, n=args.n, seed=args.seed
+    )
+
+
 TRACES = {
     "order_perm": _build_order_perm,
+    "sample_train": _build_sample_train,
     "seed_repro": _build_seed_repro,
     "seg_sweep": _build_seg_sweep,
 }
