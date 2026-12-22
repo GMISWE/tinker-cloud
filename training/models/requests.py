@@ -206,6 +206,11 @@ class RetrieveFutureRequest(BaseModel):
     allow_metadata_only: bool = Field(default=False, description="Accepted for SDK compatibility; no effect")
 
 
+# The proto wire carries a sampling seed as a uint64, and the engines take no wider range: mlx's mx.random.seed
+# refuses a negative seed or one past 2**64 - 1 with TypeError, and torch's Generator.manual_seed one past 2**64 - 1.
+SEED_MAX = 2**64 - 1
+
+
 class SamplingParams(BaseModel):
     """Sampling parameters for text generation."""
 
@@ -223,7 +228,7 @@ class SamplingParams(BaseModel):
     stop_token_ids: Optional[TokenIds] = Field(default=None, description="Stop token IDs")
     # SDK SamplingParams carries seed; without this field pydantic silently
     # drops it and seeded sampling is non-reproducible (found in verl M2 G8)
-    seed: Optional[int] = Field(default=None, description="Random seed for reproducible generation")
+    seed: Optional[int] = Field(default=None, ge=0, le=SEED_MAX, description="Random seed for reproducible generation")
 
     @model_validator(mode="after")
     def normalize_stop(self):
