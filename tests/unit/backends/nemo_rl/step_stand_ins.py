@@ -176,26 +176,24 @@ class Policy:
 
 
 class Engine:
-    """The generation engine: its sleep, its wake and its worker group. `wake_error` is raised by the next wake,
-    `sleep_error` by the next sleep."""
+    """The generation engine: its sleep, its wake and its worker group. The next wake or sleep reports a
+    failure as VllmGeneration does, by returning False, when `wake_fails` or `sleep_fails` is set."""
 
     def __init__(self, log):
         self.log = log
-        self.wake_error = None
-        self.sleep_error = None
+        self.wake_fails = False
+        self.sleep_fails = False
         self.worker_group = WorkerGroup("engine", log)
 
     def finish_generation(self):
         self.log.append("engine.sleep")
-        if self.sleep_error is not None:
-            error, self.sleep_error = self.sleep_error, None
-            raise error
+        failed, self.sleep_fails = self.sleep_fails, False
+        return not failed
 
     def prepare_for_generation(self, tags=None):
         self.log.append("engine.wake")
-        if self.wake_error is not None:
-            error, self.wake_error = self.wake_error, None
-            raise error
+        failed, self.wake_fails = self.wake_fails, False
+        return not failed
 
     def shutdown(self):
         self.log.append("engine.shutdown")
@@ -211,7 +209,7 @@ def make_rig(monkeypatch, megatron: bool, colocated: bool = True, dp: int = 1, m
 
     def pause_megatron_step(policy, policy_generation):
         log.append("policy.pause_train_step")
-        policy_generation.prepare_for_generation()
+        nb._wake(policy_generation)
 
     async def refit(handle):
         log.append("refit")

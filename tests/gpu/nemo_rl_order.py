@@ -18,7 +18,7 @@ import asyncio
 import torch
 
 from tests.datums import random_ce_datum
-from tinkercloud.training.backends.nemo_rl.backend import NemoRLBackend
+from tinkercloud.training.backends.nemo_rl.backend import GpuHolder, NemoRLBackend
 from tinkercloud.training.models.requests import AdamParams, LoraConfig
 
 MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
@@ -41,7 +41,7 @@ def check_step_logprobs_follow_the_datums(megatron: bool, tmp_path) -> None:
             await backend.apply_optimizer_step(handle, AdamParams(learning_rate=1e-4, eps=1e-8))
             # train-only runs no refit: offload as a refit does, then save
             await asyncio.to_thread(handle.policy.offload_after_refit)
-            handle.training_resident = False
+            handle.gpus = GpuHolder.ENGINE
             await backend.save_checkpoint(handle, tmp_path / "ckpt", step=1)
         finally:
             await backend.delete_model(handle)

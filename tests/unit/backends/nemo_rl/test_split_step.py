@@ -65,7 +65,7 @@ def test_a_step_opens_once_trains_each_call_and_closes_at_the_optim_step(monkeyp
         assert _calls(log, "policy.set_learning_rate", "policy.finish", "refit") == [
             "policy.set_learning_rate(3e-05)", "policy.finish_train_step", "refit"]
         assert result["grad_norm"] == 1.0 and handle.weight_version == 1
-        assert handle.generation_state == "generation_ready" and handle.step is None
+        assert handle.admits_samples and handle.step is None
         handle.policy.outcomes = [2.0]
         await backend.forward_backward(handle, _ce(1), "cross_entropy")
         assert log.count("policy.begin_train_step") == 2
