@@ -1,5 +1,5 @@
 """A datum's `target_tokens` hold token ids, ints at or above 0, on both arrivals: a JSON body carries them as a
-list, a proto body as an array of the tensor's dtype. The converters other than torchtitan's read them with
+list, a proto body as an array of the tensor's dtype. verl's and automodel's converters read them with
 torch.long, which takes 2.5 as token 2 and leaves -4 to index outside the logits."""
 import json
 

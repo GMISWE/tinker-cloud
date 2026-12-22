@@ -461,8 +461,9 @@ def _not_a_token_id(values: Any) -> Any:
 
 def refuse_non_token_targets(data: Sequence[Datum]) -> None:
     """Raises ValueError (a 400) naming the first datum whose `target_tokens` holds a value that is not a token id.
-    Only torchtitan's converter checked them, in the task, and only against its vocabulary; the other converters
-    read them with torch.long, which takes 2.5 as token 2 and leaves -4 to index outside the logits."""
+    torchtitan's converter and the mlx backend checked them against their vocabularies, in the task; verl's and
+    automodel's converters read them with torch.long, which takes 2.5 as token 2 and leaves -4 to index outside
+    the logits."""
     for i, datum in enumerate(data):
         target = datum.loss_fn_inputs.get("target_tokens")   # RL datums may carry none
         if target is None:

@@ -1,6 +1,6 @@
 """A `target_tokens` value that is not a token id is refused with 400 when the request is posted, on the JSON and on
 the proto arrival. Before this the pass was queued: the fake backend reads no target, so its future succeeded here,
-while the converters other than torchtitan's trained 2.5 as token 2 and failed the pass on -4."""
+while verl's and automodel's converters read 2.5 as token 2 and -4 as an index outside the logits."""
 import json
 
 import numpy as np
