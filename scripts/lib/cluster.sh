@@ -201,8 +201,11 @@ api_key_ready() {
   api_key_file_check "$1" || return 1
   secret_write "$1" "$API_KEY_POD_FILE" "replaced the API key kept in $API_KEY_POD_FILE"
 }
+# Where a pod or container keeps the state server's data and socket, and its script (setup_container.sh puts it there).
+STATE_DIR=/data/state
+STATE_SERVER=/app/scripts/lib/state_server.sh
 # The variables every server boot exports, in order (server_boot's case table holds each value).
-SERVER_BOOT_KEYS=" PYTHONPATH NUM_GPUS RAY_ADDRESS TRAINING_PORT HF_TOKEN HF_HOME TINKER_API_KEY TINKERCLOUD_BACKEND ALLOW_PARTIAL_BATCHES "
+SERVER_BOOT_KEYS=" PYTHONPATH NUM_GPUS RAY_ADDRESS TRAINING_PORT HF_TOKEN HF_HOME TINKER_API_KEY TINKERCLOUD_BACKEND TINKERCLOUD_STATE_URL ALLOW_PARTIAL_BATCHES "
 # The bound on the boot's exec: the command detaches the server and returns after `sleep 2`.
 # shellcheck disable=SC2034  # read by the scripts that source this file
 SERVER_BOOT_TIMEOUT=30
@@ -210,13 +213,15 @@ SERVER_BOOT_TIMEOUT=30
 # server detached, with SERVER_BOOT_KEYS set and then each KEY=VAL quoted with %q, so a value
 # reaches the server unchanged. A KEY=VAL replaces a default (named on stderr), except
 # TRAINING_PORT, which is API_PORT above, and TINKER_API_KEY, which is the pod's key file or the dev
-# key. Refused before anything is printed: TRAINING_PORT=..., TINKER_API_KEY=...,
+# key. Refused before anything is printed: TRAINING_PORT=..., TINKER_API_KEY=..., TINKERCLOUD_STATE_URL=...,
 # an argument that is not a plain KEY=VAL, and a <log> that is not an absolute path of plain
 # [A-Za-z0-9_./-] characters (callers read the log by its bare path). Run it under EX_TIMEOUT
 # $SERVER_BOOT_TIMEOUT and judge the launch by a fresh probe: EX_TIMEOUT drops the exec's exit.
 server_boot() {
   local gpus=$1 backend=$2 log=$3 kv key val cmd="$HF_TOKEN_CHECK"$'\n'"$API_KEY_RESOLVE"$'\n'
   shift 3
+  # the caller started it before it stopped the old API server, where a failure counts; here it only names the URL
+  cmd+="state_url=\$(bash $STATE_SERVER start $STATE_DIR) || exit 1"$'\n'
   [[ "$log" =~ ^/[A-Za-z0-9_./-]+$ ]] || { echo "ERROR: log path '$log' is not an absolute plain [A-Za-z0-9_./-] path" >&2; return 1; }
   for key in $SERVER_BOOT_KEYS; do
     case "$key" in
@@ -228,6 +233,7 @@ server_boot() {
       HF_HOME) val=/data/.cache/huggingface ;;
       TINKER_API_KEY) val=\$api_key ;;
       TINKERCLOUD_BACKEND) val=$(printf '%q' "$backend") ;;
+      TINKERCLOUD_STATE_URL) val=\$state_url ;;
       ALLOW_PARTIAL_BATCHES) val=true ;;
       *) echo "ERROR: SERVER_BOOT_KEYS names $key, which has no default" >&2; return 1 ;;
     esac
@@ -240,6 +246,9 @@ server_boot() {
     fi
     if [ "$key" = TRAINING_PORT ]; then
       echo "ERROR: '$kv': the port is API_PORT in lib/cluster.sh, not a KEY=VAL" >&2; return 1
+    fi
+    if [ "$key" = TINKERCLOUD_STATE_URL ]; then
+      echo "ERROR: TINKERCLOUD_STATE_URL as KEY=VAL: the server uses the state server of its own pod or container" >&2; return 1
     fi
     if [ "$key" = TINKER_API_KEY ]; then
       echo "ERROR: TINKER_API_KEY is no KEY=VAL (it would be on a command line): give the key as API_KEY_FILE=<file>" >&2; return 1

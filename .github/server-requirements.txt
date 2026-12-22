@@ -12,6 +12,7 @@ fastapi==0.141.1
 pydantic==2.12.3
 httpx==0.27.2
 aiohttp==3.14.5
+tinkercloud-state-client==0.1.0
 huggingface_hub==1.9.2
 safetensors
 numpy

@@ -18,6 +18,7 @@ import requests
 from tinkercloud.training.proto import PROTO_CONTENT_TYPE
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+STATE_SERVER = str(REPO_ROOT / "scripts/lib/state_server.sh")
 API_KEY = "tml-protocol-test-key"
 SIGNING_KEY = "protocol-test-url-signing-key"  # tests forge expired download tokens with it
 ACCEPT_PROTO = {"Accept": PROTO_CONTENT_TYPE}
@@ -49,10 +50,13 @@ class Server:
         self.gate = tmp / "gate"   # the fake backend holds or fails a model's create on a file here
         for d in (self.metadata_dir, self.checkpoint_base, self.gate):
             d.mkdir(parents=True, exist_ok=True)
+        state_url = subprocess.run([STATE_SERVER, "start", str(self.run_dir / "state")], check=True,
+                                   stdout=subprocess.PIPE, text=True).stdout.strip()
         env = {
             **os.environ,
             "PYTHONPATH": str(REPO_ROOT),
             "METADATA_DIR": str(self.metadata_dir),
+            "TINKERCLOUD_STATE_URL": state_url,
             "TINKERCLOUD_CHECKPOINT_BASE": str(self.checkpoint_base),
             "TINKERCLOUD_BACKEND": backend,
             "TINKER_API_KEY": API_KEY,
@@ -117,6 +121,7 @@ class Server:
         self.log.close()
         if self.engine_log is not None:
             self.engine_log.close()
+        subprocess.run([STATE_SERVER, "stop", str(self.run_dir / "state")], check=True)
         shutil.rmtree(self.run_dir, ignore_errors=True)
 
     def trace(self):

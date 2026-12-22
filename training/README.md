@@ -24,6 +24,7 @@ base model.
 | `engine/` | One engine: the routers below on a unix socket, its own Ray head when the backend needs Ray, registered with the gateway. |
 | `env_config.py` | `EnvConfig`: a typed config model whose fields take a CLI flag, else an environment variable, else a default. |
 | `config.py` | `TrainingConfig` (server, storage, Ray, auth, backend selection, engine, gateway), an `EnvConfig`; `load_config` builds it once per process. |
+| `state.py` | The state server: the check that stops an entry point when none answers at `TINKERCLOUD_STATE_URL`. |
 | `settings_doc.py` | Renders the settings tables of `docs/configuration.md` from the config models. |
 | `routers/` | The engine's HTTP handlers, one module per area: `training`, `models`, `sampling`, `checkpoints`, `futures`, `health`, `billing`; `body_encoding` decodes a zstd request body. |
 | `services/` | Backend-agnostic orchestration: `model_service`, `training_service`, `sampling_service`, `checkpoint_service`, `ordering` (per-model program order and barriers). |
@@ -68,6 +69,7 @@ requires the API key in the header `auth.api_key_header` names (default `X-API-K
 ## Running
 
 ```bash
+export TINKERCLOUD_STATE_URL=$(scripts/lib/state_server.sh start /tmp/tc-state)   # the state server (Valkey); no process starts without it
 python -m training --backend nemo_rl            # CLI (flag > TINKERCLOUD_BACKEND > miles)
 TINKERCLOUD_BACKEND=miles python -m training --host 0.0.0.0 --port 8000
 python -m training --backend fake --port 8001   # no Ray, no GPU: the protocol suite's server

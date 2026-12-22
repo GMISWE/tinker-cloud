@@ -9,6 +9,7 @@ import os
 import sys
 
 from ..config import load_config, set_config
+from ..state import require_state
 from .serve import preflight, serve, supervise
 from .sockets import SocketBusy, bind_tcp_socket, bind_unix_socket
 
@@ -19,6 +20,7 @@ def main(argv=None) -> None:
     # the listener is told apart by its path
     config = config.replace(("gateway", "control_socket"), os.path.abspath(config.gateway.control_socket))
     set_config(config)
+    require_state(config.storage, "gateway")
 
     try:
         control = bind_unix_socket(config.gateway.control_socket)

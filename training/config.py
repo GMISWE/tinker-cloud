@@ -87,8 +87,10 @@ class StorageConfig(EnvConfig):
                                   "(`<model>/{weights,sampler_weights,external_weights}/<name>/`) and native area (`<model>/native/`)")
     futures_db_name: str = Field(default="futures.db", description="SQLite database filename")
     max_future_age_hours: int = Field(default=24, description="Maximum age for futures before cleanup")
+    state_url: Optional[str] = Field(default=None, description="The state server (Valkey) the gateway and every engine connect to; neither "
+                                     "starts without it. `scripts/lib/state_server.sh start <dir>` starts one and prints this value")
 
-    ENV = {"metadata_dir": "METADATA_DIR", "checkpoint_base": "TINKERCLOUD_CHECKPOINT_BASE"}
+    ENV = {"metadata_dir": "METADATA_DIR", "checkpoint_base": "TINKERCLOUD_CHECKPOINT_BASE", "state_url": "TINKERCLOUD_STATE_URL"}
 
     @model_validator(mode="after")
     def _bytes_apart_from_records(self):
