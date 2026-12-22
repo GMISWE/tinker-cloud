@@ -51,6 +51,9 @@ class FakePolicy:
     def offload_after_refit(self):
         self.log.append("offload")
 
+    def sync_params_before_refit(self):
+        self.log.append("sync-params")
+
     def offload_before_refit(self):
         pass
 
@@ -58,6 +61,7 @@ class FakePolicy:
         return 1 << 30
 
     def stream_weights_via_ipc_zmq(self, buffer_size_bytes):
+        self.log.append("ipc-send")
         return []
 
     def broadcast_weights_for_collective(self):
@@ -236,6 +240,18 @@ def test_refit_resets_the_prefix_cache_or_fails(monkeypatch):
         nb._refit_policy_generation(policy, gen, colocated_inference=True)
 
 
+@pytest.mark.parametrize("colocated, send", [(True, "ipc-send"), (False, "nccl-send")])
+def test_a_refit_gathers_the_stepped_params_before_it_sends_them(monkeypatch, colocated, send):
+    """Regression guarded: the Megatron worker's all-gather after a step waits for the next forward; a refit
+    before it sent each rank's stale copy of the other ranks' shards, and the engine sampled from a mix."""
+    import ray
+    monkeypatch.setattr(ray, "get", lambda refs: refs)
+    log = []
+    nb._refit_policy_generation(FakePolicy(log), FakeGeneration(log), colocated_inference=colocated)
+    assert log.count("sync-params") == 1
+    assert log.index("sync-params") < log.index(send)
+
+
 @pytest.mark.parametrize("colocated", [True, False])
 def test_a_refit_an_engine_worker_reports_failed_raises(monkeypatch, colocated):
     """Regression guarded: a worker that could not load the weights returns False; the refit dropped the
@@ -325,7 +341,7 @@ def test_create_time_split_sync_tolerates_a_busy_prefix_cache(monkeypatch):
     policy, gen = FakePolicy(log), FakeGeneration(log)
     gen.invalidate_ok = False
     nb._refit_policy_generation(policy, gen, colocated_inference=False)   # no raise: the salt covers it
-    assert log == ["nccl-send", "nccl-recv", "invalidate"]
+    assert log == ["sync-params", "nccl-send", "nccl-recv", "invalidate"]
     with pytest.raises(RuntimeError, match="drain violated"):
         nb._refit_policy_generation(policy, gen, colocated_inference=True)
 

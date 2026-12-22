@@ -250,8 +250,14 @@ def test_split_refit_broadcasts_while_every_leader_receives_over_http(leaders, m
     got = {}
     monkeypatch.setattr(ray, "get", lambda refs: got.setdefault("waited", refs))
 
+    policy_calls = []
+
     class Policy:
+        def sync_params_before_refit(self):
+            policy_calls.append("sync-params")
+
         def broadcast_weights_for_collective(self):
+            policy_calls.append("send")
             return ["ref-0", "ref-1"]
 
     seen = []
@@ -259,6 +265,7 @@ def test_split_refit_broadcasts_while_every_leader_receives_over_http(leaders, m
                      colocated_inference=False, http_pool=HttpClientPool(transport=control_transport(seen)))
     asyncio.run(nb._refit(h))
     assert got["waited"] == ["ref-0", "ref-1"]
+    assert policy_calls == ["sync-params", "send"]   # the stepped params are gathered before they are sent
     assert sorted(seen) == [
         ("n1", "/tinkercloud/v1/reset_prefix_cache"), ("n1", "/tinkercloud/v1/update_weights_from_collective"),
         ("n2", "/tinkercloud/v1/reset_prefix_cache"), ("n2", "/tinkercloud/v1/update_weights_from_collective"),

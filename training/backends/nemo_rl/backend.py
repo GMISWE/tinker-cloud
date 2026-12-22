@@ -1155,6 +1155,7 @@ async def _refit(handle: NemoRLHandle) -> None:
     import ray
     from ..common.sampling.generation import reset_prefix_cache_over_http, update_weights_over_http
 
+    await asyncio.to_thread(handle.policy.sync_params_before_refit)
     # One collective: the trainer broadcasts while every leader receives.
     futures_train = handle.policy.broadcast_weights_for_collective()
     ok = await update_weights_over_http(handle, handle.http_pool)
@@ -1450,6 +1451,9 @@ def _refit_policy_generation(policy, policy_generation, colocated_inference: boo
     """
     import ray
 
+    # With overlap_param_gather the Megatron optimizer leaves its all-gather to the next training
+    # forward: until then a rank holds the new values of its own shard only, and the export reads them.
+    policy.sync_params_before_refit()
     if colocated_inference:
         policy.offload_before_refit()
         _wake(policy_generation, tags=["weights"])
