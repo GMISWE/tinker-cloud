@@ -620,7 +620,7 @@ fi
 if [ "$RUN_SERVER" = 1 ]; then
   # from the bundle: the setup has not put the script in place yet
   EX "set -o pipefail; tar xzOf /tmp/code.tar.gz tinker-cloud/scripts/lib/state_server.sh | bash -s start $STATE_DIR > /dev/null" || {
-    echo "ERROR: the state server did not start in the target (or the exec failed); a server that runs there still serves"; exit 1; }
+    echo "ERROR: the state server (Valkey) did not start in the target, or the exec failed; the API server was not stopped"; exit 1; }
   api_key_ready "$API_KEY_FILE"
   EX "$SERVER_STOP"
 fi
