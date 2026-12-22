@@ -8,7 +8,7 @@ import logging
 from typing import Any, Dict, Optional
 
 from ..base import ArgumentBuilder
-from ..common.lora import lora_modules
+from ..common.lora import lora_modules, text_config
 from .config import NemoRLConfig
 from ...utils.model_config import derive_max_seq_len, detect_num_gpus, is_vlm_config, read_raw_hf_config
 from .loss_config import NO_GRAD_CLIP, TINKER_PG_LOSS_DEFAULTS
@@ -334,7 +334,7 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
                     "enabled": True,
                     # Megatron module names: qkv and gate/up are fused — the
                     # lowering under test. Targets follow the SDK's LoRA flags.
-                    "target_modules": _megatron_lora_targets(lora_config),
+                    "target_modules": _megatron_lora_targets(lora_config, raw_config),
                     "exclude_modules": [],
                     # Tinker's shared-outer expert LoRA (cookbook hyperparam_utils
                     # get_lora_param_count): one hidden-side factor shared across
@@ -511,15 +511,33 @@ def _num_experts(raw_config: Dict[str, Any]) -> int:
     return 0
 
 
-def _megatron_lora_targets(lora_config: Dict[str, Any]) -> list:
-    """Megatron module names for the SDK's LoRA flags (train_attn, train_mlp, train_unembed)."""
+def _declares_untied_unembedding(raw_config: Dict[str, Any]) -> bool:
+    """Whether config.json says the output layer has a weight of its own. False for a config that omits the
+    top-level key: its model class then decides (SmolLM3's ties), and this server does not load the class.
+    Megatron-Bridge reads the key at the top level for some composite models and in text_config for others, so a
+    tie at either level counts."""
+    return raw_config.get("tie_word_embeddings") is False and not text_config(raw_config).get("tie_word_embeddings")
+
+
+def _megatron_lora_targets(lora_config: Dict[str, Any], raw_config: Dict[str, Any]) -> list:
+    """Megatron module names for the SDK's LoRA flags (train_attn, train_mlp, train_unembed). train_unembed is
+    applied only to an output layer with its own weight: Megatron-Bridge merges an adapter into the weight it
+    wraps, so on a tied one the trainer would use an adapter the engine never gets."""
     targets = []
     if lora_config["train_attn"]:
         targets += ["linear_qkv", "linear_proj"]
     if lora_config["train_mlp"]:
         targets += ["linear_fc1", "linear_fc2"]
     if lora_config["train_unembed"]:
-        targets += ["output_layer"]
+        if _declares_untied_unembedding(raw_config):
+            targets += ["output_layer"]
+        elif not targets:
+            raise ValueError("lora_config trains only the unembedding, and a LoRA on an output layer tied to the "
+                             "embedding does not reach the engine: this needs a model whose config.json sets "
+                             "tie_word_embeddings to false")
+        else:
+            logger.warning("train_unembed is not applied: config.json does not set tie_word_embeddings to false, "
+                           "and a LoRA on a tied output layer does not reach the engine")
     if not targets:
         raise ValueError("LoRA rank > 0 with train_attn, train_mlp and train_unembed all false")
     return targets

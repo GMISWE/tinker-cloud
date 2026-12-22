@@ -5,7 +5,8 @@ import pytest
 LORA16 = {"rank": 16, "alpha": None, "dropout": 0.0, "seed": None,
           "train_unembed": True, "train_mlp": True, "train_attn": True}
 # config.json as Llama-3.1-8B writes it, the fields the builder reads
-LLAMA = {"architectures": ["LlamaForCausalLM"], "model_type": "llama", "max_position_embeddings": 131072}
+LLAMA = {"architectures": ["LlamaForCausalLM"], "model_type": "llama", "max_position_embeddings": 131072,
+         "tie_word_embeddings": False}
 # Qwen3.5-9B-Base: Gated DeltaNet layers beside full attention, in text_config
 QWEN3_5 = {"architectures": ["Qwen3_5ForConditionalGeneration"], "model_type": "qwen3_5", "text_config": {
     "model_type": "qwen3_5_text", "max_position_embeddings": 262144,
@@ -143,6 +144,30 @@ class TestNemoRLArgumentBuilder:
         assert peft["experts_shared_outer_loras"] is True
         assert peft["experts_shared_outer_separate_gate_up"] is True
         assert peft["split_qkv_adapters"] is True
+
+    @pytest.mark.parametrize("raw, applied", [
+        ({"tie_word_embeddings": False}, True),
+        ({"tie_word_embeddings": True}, False),
+        ({}, False),   # the model class decides, and some tie
+        ({"tie_word_embeddings": False, "text_config": {}}, True),
+        # composite models: a bridge reads one level or the other
+        ({"text_config": {"tie_word_embeddings": False}}, False),
+        ({"tie_word_embeddings": False, "text_config": {"tie_word_embeddings": True}}, False),
+        ({"tie_word_embeddings": True, "text_config": {"tie_word_embeddings": False}}, False),
+    ])
+    def test_megatron_trains_the_unembedding_only_where_it_has_its_own_weight(self, raw, applied, caplog):
+        """Regression guarded: on a tied model the trainer used an output-layer LoRA that the export dropped,
+        so the engine sampled from another policy than the one trained."""
+        from tinkercloud.training.backends.nemo_rl.builder import _megatron_lora_targets
+        targets = _megatron_lora_targets(LORA16, raw)
+        assert ("output_layer" in targets) is applied
+        assert ("train_unembed is not applied" in caplog.text) is not applied
+        only_unembed = {**LORA16, "train_attn": False, "train_mlp": False}
+        if applied:
+            assert _megatron_lora_targets(only_unembed, raw) == ["output_layer"]
+        else:
+            with pytest.raises(ValueError, match="trains only the unembedding"):
+                _megatron_lora_targets(only_unembed, raw)
 
     def test_megatron_lora_refuses_no_target(self):
         from tinkercloud.training.backends.nemo_rl.builder import NemoRLArgumentBuilder
