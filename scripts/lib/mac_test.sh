@@ -134,6 +134,12 @@ CP() { :; }
 EX() { echo "$1" >> "$calls"; case "$1" in *setup_mac.sh*) PATH=$T/bin:$PATH bash -c "${1//\/tmp\/setup_mac.sh/$here/setup_mac.sh}" ;; esac; }
 out=$(mac_setup "$here/setup_mac.sh" 2>&1); rc=$?
 case_is "a host the setup refuses is not stopped" "1 0 1" "$rc $(grep -c server.pid "$calls") $(grep -c 'runs on an Apple Silicon Mac' <<< "$out")"
+# catches: a refused deploy that leaves a Valkey behind on a workstation and does not say so, or goes on to the setup
+: > "$calls"
+EX() { echo "$1" >> "$calls"; case "$1" in *setup_mac.sh*) ;; *) false ;; esac; }
+out=$(mac_setup "$here/setup_mac.sh" 2>&1); rc=$?
+case_is "a refused stop ends the deploy and names the state server it leaves" "1 1 1" \
+  "$rc $(grep -c setup_mac.sh "$calls") $(grep -c "state server (Valkey) of $MAC_DIR/data/state runs" <<< "$out")"
 
 # --- what the deploy script refuses before it reaches a target ---------------------------------------------------
 deploy=$here/../deploy_tinkercloud.sh
