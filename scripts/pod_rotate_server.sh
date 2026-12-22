@@ -43,7 +43,7 @@ ex_long_idle "$SETUP_RUN"   # a deploy's setup may still replace the packages th
 EX "[ ! -e /tmp/$SETUP_RUN.run ] || grep -qsx 0 /tmp/$SETUP_RUN.rc" || {
   echo "ERROR: the last setup on $POD did not end well (/tmp/$SETUP_RUN.log there), so its packages may be half installed; run the deploy again"; exit 1; }
 EX "bash $STATE_SERVER start $STATE_DIR > /dev/null" \
-  || { echo "ERROR: the state server of $POD did not start (or the exec failed). If $STATE_SERVER is missing there, redeploy it: scripts/deploy_tinkercloud.sh --profile <backend> --code-only"; exit 1; }
+  || { echo "ERROR: the state server of $POD did not start (or the exec failed). If $STATE_SERVER is missing there, redeploy it: POD=$POD scripts/deploy_tinkercloud.sh --profile <backend> --code-only"; exit 1; }
 api_key_ready "${API_KEY_FILE:-}"
 
 # 1. kill the server (own exec)

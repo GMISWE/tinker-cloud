@@ -24,7 +24,7 @@ chmod +x "$T/kubectl"
 # was stopped
 out=$(PATH=$T:$PATH KUBECONFIG=/k NS=ns DEFAULT_NODE=node POD=p BACKEND=fake FAKE_CALLS=$T/calls \
   FAKE_FAIL='state_server.sh start' "$here/../pod_rotate_server.sh" log 2>&1); rc=$?
-case_is "a pod whose state server does not start is refused, and says how to go on" "1 1" "$rc $(grep -c 'redeploy it: .*--code-only' <<< "$out")"
+case_is "a pod whose state server does not start is refused, and says how to go on" "1 1" "$rc $(grep -c 'redeploy it: POD=p .*--code-only' <<< "$out")"
 case_is "  before its server is stopped" 0 "$(grep -c pkill "$T/calls")"
 # catches: a state URL, which may hold a password, on a command line that every process list shows
 out=$(PATH=$T:$PATH KUBECONFIG=/k NS=ns DEFAULT_NODE=node POD=p BACKEND=fake FAKE_CALLS=$T/url_calls \

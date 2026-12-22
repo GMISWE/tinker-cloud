@@ -5,8 +5,8 @@ Every test directory is a package, so same-named files can live in two suites.
 
 | Suite | Needs | Runs where |
 |---|---|---|
-| `unit/` | nothing beyond the server's own imports (CPU torch for a few) | CI and the pod; bare `pytest` |
-| `conformance/` | the `tinker` SDK (from PyPI); spawns a real server on the `fake` backend | CI, on the lower bound and the newest release of the declared range (below), and the pod; bare `pytest` |
+| `unit/` | the server's own imports (CPU torch for a few); Valkey (below) for the tests that start a server process | CI and the pod; bare `pytest` |
+| `conformance/` | the `tinker` SDK (from PyPI) and Valkey (below); spawns a real server on the `fake` backend | CI, on the lower bound and the newest release of the declared range (below), and the pod; bare `pytest` |
 | `gpu/` | 3+ GPUs (2 for the `test_torchtitan_*` files), the backend's training env; starts its own Ray | the pod, by path; every test carries the `gpu` marker |
 
 `unit/` mirrors `training/`: `core/`, `models/`, `services/`, `storage/`,
@@ -24,6 +24,9 @@ saves tagged checkpoints through the SDK and searches them in both single and sp
 The checkpoint router's unit cases run with only the server's CPU dependencies.
 
 ## Running
+
+A server process does not start without Valkey, the database it shares. The fixtures start one and stop it again. On
+Linux x86_64 the first run downloads it; on a Mac run `brew install valkey` first. Linux arm64 has no build.
 
 The tests import the server as the `tinkercloud` package: the checkout must be
 reachable under that name (a symlink named `tinkercloud` pointing at this
