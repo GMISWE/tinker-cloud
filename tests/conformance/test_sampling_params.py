@@ -51,3 +51,20 @@ def test_stop_token_ends_generation(service_client, server):
     assert stopped.sequences[0].tokens == free.sequences[0].tokens[:3]
     assert stopped.sequences[0].tokens[-1] == stop_id
     assert stopped.sequences[0].stop_reason == "stop"
+
+
+def test_a_json_seed_outside_uint64_is_422_and_its_ends_sample(service_client, server):
+    """A JSON seed was unbounded while the proto wire's is a uint64, so -1 or 2**64 was queued; the fake backend
+    seeds Python's random with any int, so the sample succeeded here, while mlx's mx.random.seed raised TypeError."""
+    tc = service_client.create_lora_training_client(base_model="fake/tiny", rank=2)
+    path = tc.save_weights_for_sampler("seed").result().path
+    def post(seed):
+        return server.post("/api/v1/asample", {"model_path": path, "prompt": {"tokens": [3, 4]}, "num_samples": 2,
+                                               "sampling_params": {"max_tokens": 2, "seed": seed}})
+    for seed in (-1, 2**64):
+        r = post(seed)
+        assert r.status_code == 422, (seed, r.status_code, r.text)
+        assert [e["loc"][-1] for e in r.json()["detail"]] == ["seed"], r.text
+    for seed in (0, 2**64 - 1):
+        r = post(seed)
+        assert r.status_code == 200, (seed, r.status_code, r.text)
