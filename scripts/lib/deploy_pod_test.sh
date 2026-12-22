@@ -28,6 +28,9 @@ case "$*" in
   *"apply --dry-run=server"*)
     case "${FAKE_FORBIDDEN:-}" in
       rbac) echo 'Error from server (Forbidden): pods "p" is forbidden: User "u" cannot patch resource "pods"' >&2; exit 1 ;;
+      container) echo 'The Pod "p" is invalid: spec.containers: Forbidden: pod updates may not add or remove containers' >&2; exit 1 ;;
+      toleration) printf 'The Pod "p" is invalid: \n* spec.tolerations: Forbidden: existing toleration can not be modified except its tolerationSeconds\n' >&2; exit 1 ;;
+      invalid) echo 'The Pod "p" is invalid: spec.containers[0].image: Required value' >&2; exit 1 ;;
       ?*) echo 'The Pod "p" is invalid: spec: Forbidden: pod updates may not change fields other than `spec.containers[*].image`' >&2; exit 1 ;;
     esac ;;
   *"apply -f -"*) cat > "$FAKE_DIR/claim.yaml" ;;
@@ -98,6 +101,15 @@ line=$(sed -n 's/^  recreate it: //p' <<< "$out")
 case_is "a pod that names no backend gets the command with its profile left open" 1 "$(grep -c -- '--profile <its profile>$' <<< "$line")"
 bash -n <<< "$line" 2> /dev/null
 case_is "  which no shell runs as it stands" 2 $?
+# Kubernetes words the refusal by the field; a match on one wording printed the others raw
+for field in container toleration; do
+  out=$(deploy "$site" FAKE_CREATED=2026-12-20T01:02:03Z FAKE_FORBIDDEN=$field)
+  case_is "a refused $field change gets the same stop and recreate command" 2 \
+    "$(grep -c -e '^ERROR: pod p exists (created 2026-12-20T01:02:03Z)' -e 'recreate it:' <<< "$out")"
+  case_is "  without Kubernetes' text" 0 "$(grep -c 'is invalid' <<< "$out")"
+done
+out=$(deploy "$site" FAKE_CREATED=2026-12-20T01:02:03Z FAKE_FORBIDDEN=invalid)
+case_is "a spec that is wrong in itself prints as it came" 1 "$(grep -c 'Required value' <<< "$out")"
 # a refusal that is not about the spec (RBAC, a dropped tunnel) is not reported as one
 out=$(deploy "$site" FAKE_CREATED=2026-12-20T01:02:03Z FAKE_FORBIDDEN=rbac)
 case_is "another refusal prints as it came" 1 "$(grep -c 'cannot patch resource' <<< "$out")"

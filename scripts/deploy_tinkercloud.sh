@@ -394,13 +394,13 @@ $(for kv in "${TARGET_ENV[@]}"; do printf '    - {name: %s, value: "%s"}\n' "${k
 EOF
     CREATED=$(kx get pod "$POD" --ignore-not-found -o jsonpath='{.metadata.creationTimestamp}')
     if [ -n "$CREATED" ]; then
-      # the API server updates a pod's image in place and refuses a change to most other fields with a diff of
-      # the whole spec ("pod updates may not change fields", Kubernetes' ValidatePodUpdate); a dry run asks first (a
-      # missing capability is such a change too),
-      # so the deploy says what to do instead. Any other failure (RBAC, a dropped tunnel) prints as it came.
+      # the API server updates a pod's image in place and refuses a change to most other fields, a missing
+      # capability included. Its words differ by field; each is a "Forbidden: " of an invalid pod (Kubernetes'
+      # ValidatePodUpdate). A dry run asks first, so the deploy says what to do instead. Any other failure (RBAC,
+      # a dropped tunnel, a spec that is wrong in itself) prints as it came.
       dry=$(kubectl apply --dry-run=server -f "$TMP/pod.yaml" 2>&1) || {
         case "$dry" in
-          *"pod updates may not change fields"*)
+          *"The Pod \"$POD\" is invalid: "*"Forbidden: "*)
             echo "ERROR: pod $POD exists (created $CREATED), and this deploy's spec differs from it in more than the image:" \
                  "redeploy its code with --code-only, or delete the pod and run this deploy again"
             # the two pods --code-only does not help: it stops on the first, and gives the second another backend's server
