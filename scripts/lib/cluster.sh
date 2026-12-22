@@ -408,6 +408,8 @@ tree_verdict() {
 
 # the backend a pod was deployed with; empty for a pod whose env names none
 BACKEND_JSONPATH='{.spec.containers[0].env[?(@.name=="TINKERCLOUD_BACKEND")].value}'
+# a pod's GPU limit; empty for a pod without GPUs
+GPUS_JSONPATH='{.spec.containers[0].resources.limits.nvidia\.com/gpu}'
 # the host directory a pod mounts as its HF cache; empty for a pod without one
 HF_CACHE_JSONPATH='{.spec.volumes[?(@.name=="hfcache")].hostPath.path}'
 
@@ -419,7 +421,7 @@ recreate_hint() {
   # a failed read prints no command: an empty value would let the deploy's defaults fill it in unseen
   node=$(kx get pod "$POD" -o jsonpath='{.spec.nodeName}') && [ -n "$node" ] \
     && backend=$(kx get pod "$POD" -o jsonpath="$BACKEND_JSONPATH") \
-    && gpus=$(kx get pod "$POD" -o jsonpath='{.spec.containers[0].resources.limits.nvidia\.com/gpu}') \
+    && gpus=$(kx get pod "$POD" -o jsonpath="$GPUS_JSONPATH") \
     && image=$(kx get pod "$POD" -o jsonpath='{.spec.containers[0].image}') \
     && mem=$(kx get pod "$POD" -o jsonpath='{.spec.containers[0].resources.limits.memory}') \
     && hf=$(kx get pod "$POD" -o jsonpath="$HF_CACHE_JSONPATH") \
@@ -427,13 +429,14 @@ recreate_hint() {
     && { [ -z "$pvc" ] || pvc=$(kx get pvc "$pvc" -o jsonpath='{.spec.resources.requests.storage}'); } \
     || { echo "  (could not read pod $POD's spec; recreate it by hand with its node, profile, GPUs, image and memory limit)"; return; }
   # a pod records its backend, not its profile, and BACKEND= can set one the profile does not default to
-  if [ -n "$backend" ]; then
+  # a backend without a profile of its name (fake) leaves the profile open too: <deploy script> lists the profiles
+  if [ -n "$backend" ] && grep -q "^  $backend)\$" "$1" 2> /dev/null; then
     profile=$backend
     echo "  (--profile below is the pod's backend; if it was deployed with BACKEND=$backend, name its own profile and BACKEND)"
   else
     # as it stands the shell refuses the whole line, so a pasted command deletes nothing
     profile="<its profile>"
-    echo "  (the pod's env names no backend: put its profile in the command)"
+    echo "  (the pod's backend, '$backend', names no profile: put the pod's profile in the command)"
   fi
   echo "  recreate it: kubectl -n $NS delete pod $POD && POD=$POD NODE=$node GPUS=${gpus:-0} IMAGE=$image POD_MEMORY_LIMIT=$mem" \
        "${pvc:+DATA_PVC_SIZE=$pvc }HF_CACHE_HOSTPATH=$hf $1 --profile $profile"

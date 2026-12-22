@@ -99,7 +99,8 @@ fi
 # so the test runs this tree's copy
 mapfile -t NAMED_SCRIPTS < <(grep -rhoE --include='*.py' 'scripts/[A-Za-z0-9_./-]+[.](sh|py)' "$ROOT/tests" | sort -u)
 TEST_SCRIPTS=()
-for f in "${NAMED_SCRIPTS[@]}"; do [ ! -f "$ROOT/$f" ] || TEST_SCRIPTS+=("$f"); done
+# under BEFORE run_tree takes them from that commit, and leaves out one the commit lacks
+for f in "${NAMED_SCRIPTS[@]}"; do [ -z "${BEFORE:-}" ] && [ ! -f "$ROOT/$f" ] || TEST_SCRIPTS+=("$f"); done
 TREE_PATHS=$(run_tree "$ROOT" "$TMP/tree" "${BEFORE:-}" training tests gates lift docs pyproject.toml "${TEST_SCRIPTS[@]}")
 mapfile -t TREE_PATHS <<< "$TREE_PATHS"
 # every named script, not only the pushed ones: one deleted from the working tree is a difference from HEAD
