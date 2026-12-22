@@ -27,7 +27,9 @@ PIP=pip
 # The verl image sets VIRTUAL_ENV to its venv, first on PATH; uv installs into it
 [ "$PROFILE" = verl ] && PIP="uv pip"
 
-cd /tmp && tar xzf code.tar.gz
+cd /tmp
+rm -rf RL   # an earlier deploy's files would be copied over the RL commit's below
+tar xzf code.tar.gz
 mkdir -p /app /work /data/metadata /data/trajectories /data/.cache/huggingface
 # Download caches on /data: a recreated container keeps the wheels it fetched
 # (the default ~/.cache lives in the container's own filesystem). The verl image
@@ -46,7 +48,7 @@ mv /tmp/tinker-cloud/tests /app/tests
 [ -d /tmp/tinker-cloud/gates ] && mv /tmp/tinker-cloud/gates /app/gates
 # always in the bundle: a missing one is a broken bundle
 mkdir -p /app/scripts/lib && mv /tmp/tinker-cloud/scripts/gates /app/scripts/gates
-mv /tmp/tinker-cloud/scripts/lib/pinned_checkout.sh /app/scripts/lib/pinned_checkout.sh
+mv /tmp/tinker-cloud/scripts/lib/{pinned_checkout,nemo_rl_env}.sh /app/scripts/lib/
 
 if [ "$PROFILE" = automodel ]; then
   # The image's Automodel source checkout (an editable install) moves to the pinned fork commit;
@@ -90,6 +92,8 @@ fi
 # nemo_rl overlays its worker onto the image's install (picked up at next
 # create_model); miles + its stack are already baked into the miles image.
 if [ "$PROFILE" = nemo_rl ]; then
+  # shellcheck disable=SC2153  # the deploy passes both
+  bash /app/scripts/lib/nemo_rl_env.sh /opt/nemo-rl "$RL_REPO" "$RL_COMMIT"
   PKG=$(python3 -c 'import nemo_rl, os; print(os.path.dirname(nemo_rl.__file__))')
   cp -r /tmp/RL/nemo_rl/. "$PKG/"
   # the RL checkout's Megatron-Bridge package (PEFT carries) over the image's,
@@ -187,24 +191,6 @@ if missing:
     sys.exit("setup_container: add these to the install above:\n  " + "\n  ".join(missing))
 print("SDK and cookbook requirements present")
 PY
-
-# NeMo RL's non-colocated refit (NEMORL_COLOCATED=0) builds its NCCL group
-# through nccl4py inside the vLLM and policy worker venvs. Images before
-# v0.7.0 lack it; v0.7.0 ships nccl4py 0.2.0 in every /opt/ray_venvs venv
-# (importlib.metadata on nvcr.io/nvidia/nemo-rl:v0.7.0, 2026-11-07), which an
-# install here would downgrade. With TP > 1 vLLM's Ray executor spawns the TP ranks
-# from the sync worker's venv.
-if [ "$PROFILE" = nemo_rl ]; then
-  UV=$(command -v uv || echo /root/.local/bin/uv)
-  for w in nemo_rl.models.generation.vllm.vllm_worker_async.VllmAsyncGenerationWorker \
-           nemo_rl.models.generation.vllm.vllm_worker.VllmGenerationWorker \
-           nemo_rl.models.policy.workers.dtensor_policy_worker_v2.DTensorPolicyWorkerV2 \
-           nemo_rl.models.policy.workers.megatron_policy_worker.MegatronPolicyWorker; do
-    V=/opt/ray_venvs/$w/bin/python
-    [ -x "$V" ] || continue
-    "$V" -c 'import importlib.metadata as m; m.version("nccl4py")' 2>/dev/null || "$UV" pip install --python "$V" -q 'nccl4py==0.1.1'
-  done
-fi
 
 case "$PROFILE" in miles) RUNTIME=miles ;; automodel) RUNTIME=nemo_automodel ;; verl) RUNTIME=verl ;; torchtitan) RUNTIME=torchtitan ;; *) RUNTIME=nemo_rl ;; esac
 python3 -c "import tinker, tinker_cookbook, $RUNTIME; print('imports OK')"

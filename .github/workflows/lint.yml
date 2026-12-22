@@ -34,6 +34,8 @@ jobs:
       # that script's own cases, on seeded trees; they read the output of the ruff pinned above
       - run: scripts/check_tree_test.sh
       - run: scripts/lib/cluster_wait_test.sh
+      - run: scripts/lib/cluster_long_exec_test.sh
+      - run: scripts/lib/nemo_rl_env_test.sh
       - run: scripts/lib/slurm_test.sh
       - run: scripts/lib/run_tree_test.sh
       - run: scripts/lib/pod_tree_test.sh

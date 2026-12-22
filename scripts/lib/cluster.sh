@@ -104,6 +104,23 @@ wait_rc() {
   done
   echo "wait_rc: $file is absent after $3 s and the run still matches '$pattern'" >&2; return 2
 }
+# shellcheck disable=SC2034  # read by the deploy and pod_rotate_server.sh
+SETUP_RUN=tinkercloud_setup   # the deploy's in-container setup, as an EX_LONG name
+# EX_LONG <name> <seconds> <command>: EX for a command of minutes. It runs detached on $POD, so a dropped exec
+# does not end it; its output prints when it ends, and until then is in /tmp/<name>.log there. Returns the
+# command's status. ex_long_idle <name> fails while such a run is alive: call it before touching what the run reads.
+ex_long_idle() {
+  local alive; alive=$(EX "pgrep -f '/tmp/$1[.]run' > /dev/null && echo yes || echo no") || return 1
+  [ "$alive" = no ] || { echo "ERROR: a $1 run is still alive on $POD (its output: /tmp/$1.log there); wait for it" >&2; return 1; }
+}
+EX_LONG() {
+  local run=/tmp/$1 status
+  ex_long_idle "$1" && EX_STDIN "rm -f $run.rc && cat > $run.run" <<< "$3" || return 1
+  EX "setsid nohup bash -c 'bash $run.run; echo \$? > $run.rc.tmp; mv $run.rc.tmp $run.rc' > $run.log 2>&1 < /dev/null &" || true   # wait_rc tells
+  status=$(wait_rc "$run.rc" "${run}[.]run" "$2") || status=1
+  EX "cat $run.log" || echo "    (the exec that reads $run.log failed; the run's status is $status)" >&2
+  return "$status"
+}
 
 # Ray is members-only: every Ray process of a deployment runs in token mode with the one
 # token file below (owner-only, never on a command line). This block is the one place that
