@@ -6,6 +6,7 @@ on the workers (begin_train_step), each forward_backward() runs train_microbatch
 logprobs and loss, and apply_optimizer_step() closes it (finish_train_step), then syncs the inference engine.
 """
 import asyncio
+import enum
 import logging
 import math
 import weakref
@@ -13,7 +14,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Union
 
 import httpx
 
@@ -42,6 +43,14 @@ def _set_event() -> asyncio.Event:
     return event
 
 
+class GpuHolder(enum.Enum):
+    """Who has the trainer's GPUs. Colocated, the engine and the trainer take turns on them; on the split
+    layout the engine never holds them, and ENGINE says only that the trainer has not moved in yet."""
+
+    ENGINE = "engine"     # the engine is awake (colocated), the policy is offloaded
+    TRAINER = "trainer"   # the policy is resident in train mode, the colocated engine asleep
+
+
 @dataclass
 class NemoRLHandle(BackendHandle):
     """NeMo RL-specific runtime state."""
@@ -55,20 +64,17 @@ class NemoRLHandle(BackendHandle):
     config: Dict = field(default_factory=dict)   # Full config dict
     tokenizer: Any = None            # HuggingFace tokenizer
     loss_fn: Any = None              # TinkerSumPGLoss instance (RL)
-    # The step open on the workers: forward_backward opens it, optim_step closes it. Written only by operations
-    # on `scheduler`.
-    step: Optional["OpenStep"] = None
-    # Why a forward_backward of the step failed in the workers (DTensor). The step was aborted there; this
-    # refuses the rest of its forward_backward calls and its optim_step, which clears it.
-    step_refusal: Optional[str] = None
+    # The optimizer step in progress: open on the workers (forward_backward opens it, optim_step closes it), or
+    # refused because one of its calls failed. Written only by operations on `scheduler`.
+    step: Union[None, "OpenStep", "RefusedStep"] = None
     image_preprocessor: Any = None   # ImagePreprocessor (VLM only)
     colocated_inference: bool = True
     refit_memory_ratio: float = 0.3      # share of free GPU memory for the IPC refit buffer
     created_at: str = ""
     training_run_id: str = ""
     debug_train_only: bool = False   # NEMORL_DEBUG_TRAIN_ONLY at create
-    generation_state: str = "generation_ready"  # "generation_ready" | "training_ready"
-    _generation_state_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    gpus: GpuHolder = GpuHolder.ENGINE   # written only by _gpus_to_trainer and _gpus_to_engine
+    draining: bool = False               # no new sample is admitted while the admitted ones are waited for
     in_flight_samples: int = 0           # samples admitted to the engine and not yet returned
     next_leader: int = 0                 # round-robin cursor over the DP-leader HTTP servers
     _samples_drained: asyncio.Event = field(default_factory=lambda: _set_event())  # set while in_flight_samples == 0
@@ -77,10 +83,6 @@ class NemoRLHandle(BackendHandle):
     generation_synced_version: int = 0   # ver(S): weight version the inference engine holds
     dyn_mb_base: int = 0                 # Base dynamic-batching token budget (A5, specs/013)
     adam_mismatch_warned: bool = False   # the P4 AdamParams-mismatch warning fired once
-    training_resident: bool = False      # model+optimizer GPU-resident in train mode; when
-                                         # True the per-step prepare_for_training (BUG-005,
-                                         # ~0.35 s/call, Q3-R2 phase decomposition) is skipped.
-                                         # Invalidated by every offload path (refit, ckpt load).
     # Every operation on the model's workers, each alone, in arrival order: the training operations, and the
     # wake a sample asks for when it finds the engine asleep. Set by create_model, so a handle built
     # otherwise has none. It stays closed after the delete, for as long as the handle.
@@ -88,6 +90,13 @@ class NemoRLHandle(BackendHandle):
     torn_down: bool = False              # the model's workers and placement groups are released
     # One release of a failed model's workers at a time: its delete waits for the release the failure started.
     _release_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    @property
+    def admits_samples(self) -> bool:
+        """The engine is up and serves: a sample may go to it at once."""
+        if self.failure is not None or self.draining:
+            return False
+        return not self.colocated_inference or self.gpus is GpuHolder.ENGINE
 
 
 class NemoRLBackend(TrainingBackend[NemoRLHandle]):
@@ -290,7 +299,7 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
     ) -> Dict[str, Any]:
         """One train_microbatch of the model's open step: the gradients accumulate on the workers until
         apply_optimizer_step, and the result carries each datum's logprobs and the call's loss at once.
-        The first call of a step opens it (_open_step). The call runs on the model's scheduler, so calls
+        The first call of a step opens it (_train_pass). The call runs on the model's scheduler, so calls
         reach the step each alone, in arrival order."""
         try:
             if data:
@@ -329,76 +338,49 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
 
         A step a failed forward_backward aborted (DTensor) is refused with that failure, and the refusal
         clears it. A step whose datums hold no valid token is refused and aborted before the finish: the
-        worker's finish raises on it, and a raising finish fails the model. Workers that cannot be taken back
-        from a sample's wake end the step the same way on DTensor (nothing was closed) and fail a Megatron
-        model (the resume of its paused step is not known to be whole). A finish that raises fails the
+        worker's finish raises on it, and a raising finish fails the model. A finish that raises fails the
         model on both workers: the DTensor worker cannot tell the caller whether its optimizer stepped
         (its commit fence, raised before the step, stays up on any failure), and the Megatron worker
         stops mid-step. A norm that is not finite fails a Megatron model, which has no guard on its step;
         on DTensor it is refused by name: that worker took no step, so the weights and their version stay."""
-        if handle.step_refusal is not None:
-            refusal, handle.step_refusal = handle.step_refusal, None
-            raise BackendError(refusal, backend="nemo_rl", operation="apply_optimizer_step")
         step = handle.step
+        if isinstance(step, RefusedStep):
+            handle.step = None
+            raise BackendError(step.reason, backend="nemo_rl", operation="apply_optimizer_step")
         if step is None:
             logger.warning("apply_optimizer_step: no open step for %s — nothing trained", handle.model_id)
             return {"success": True, "grad_norm": 0.0, "learning_rates": [], "model_id": handle.model_id,
                     "metrics": {}, "loss_fn_outputs": []}
-        megatron = handle.config["policy"]["megatron_cfg"]["enabled"]
         try:
+            if step.valid_tokens <= 0:
+                await _drop_step(handle, "apply_optimizer_step")
+                raise BackendError(
+                    f"the optimizer step holds no valid token ({step.rows} rows, every weight 0): it was "
+                    f"not taken and its forward_backward calls are dropped",
+                    backend="nemo_rl", operation="apply_optimizer_step")
             try:
-                if step.valid_tokens <= 0:
-                    await _drop_step(handle, "apply_optimizer_step")
-                    raise BackendError(
-                        f"the optimizer step holds no valid token ({step.rows} rows, every weight 0): it was "
-                        f"not taken and its forward_backward calls are dropped",
-                        backend="nemo_rl", operation="apply_optimizer_step")
-                try:
-                    _set_learning_rate(handle.policy, optim_params.learning_rate)
-                except BackendError:
-                    await _drop_step(handle, "apply_optimizer_step")
-                    raise
-                # betas/eps are fixed at creation by the builder; the worker
-                # exposes no setter, so warn loudly if a client requests
-                # different values.
-                _warn_on_adam_mismatch(handle, optim_params.model_dump())
-                try:
-                    await _take_workers(handle)   # a sample may have woken the engine since the last pass
-                except Exception as e:
-                    if megatron:   # the resume of a paused step stopped part-way
-                        raise await _fail_model(handle, _last_line(e), "apply_optimizer_step") from e
-                    await _drop_step(handle, "apply_optimizer_step")
-                    raise BackendError(
-                        f"the optimizer step was not taken: the workers could not be taken for it "
-                        f"({_last_line(e)}); its forward_backward calls are dropped",
-                        backend="nemo_rl", operation="apply_optimizer_step") from e
-                try:
-                    grad_norm = await asyncio.to_thread(_finish_step, handle.policy)
-                except Exception as e:
-                    raise await _fail_model(handle, _last_line(e), "apply_optimizer_step") from e
-                if not math.isfinite(grad_norm):
-                    if megatron:
-                        raise await _fail_model(
-                            handle, f"finish_train_step returned grad norm {grad_norm}", "apply_optimizer_step")
-                    # The DTensor worker took no step on this norm: the weights and their version stay and
-                    # no refit is owed. The engine the step put to sleep wakes with the weights it holds.
-                    await _wake_with_current_weights(handle)
-                    raise NonFiniteGradNorm(grad_norm)
-                # BUG-015: weights advanced — the version bumps so pinned samplers stop matching the
-                # live engine; it bumps AFTER the swap.
-                await _advance_weights(handle)
-                async with handle._generation_state_lock:
-                    handle.generation_state = "generation_ready"
-            finally:
-                handle.step = None
-                async with handle._generation_state_lock:
-                    # The exits above wake the engine themselves; one that reaches here still training_ready
-                    # is a refit or a wake that raised. A failed model keeps "training_ready": no sample is
-                    # admitted to its killed engine.
-                    if handle.generation_state == "training_ready" and handle.failure is None:
-                        logger.warning("apply_optimizer_step's refit failed for %s — resetting "
-                                       "generation_state to generation_ready", handle.model_id)
-                        handle.generation_state = "generation_ready"
+                _set_learning_rate(handle.policy, optim_params.learning_rate)
+            except BackendError:
+                await _drop_step(handle, "apply_optimizer_step")
+                raise
+            # betas/eps are fixed at creation by the builder; the worker
+            # exposes no setter, so warn loudly if a client requests
+            # different values.
+            _warn_on_adam_mismatch(handle, optim_params.model_dump())
+            await _gpus_to_trainer(handle, "apply_optimizer_step")   # a sample may have woken the engine
+            try:
+                grad_norm = await asyncio.to_thread(_finish_step, handle.policy)
+            except Exception as e:
+                raise await _fail_model(handle, _last_line(e), "apply_optimizer_step") from e
+            handle.step = None
+            if not math.isfinite(grad_norm):
+                if handle.config["policy"]["megatron_cfg"]["enabled"]:
+                    raise await _fail_model(
+                        handle, f"finish_train_step returned grad norm {grad_norm}", "apply_optimizer_step")
+                # The DTensor worker took no step on this norm: the weights and their version stay.
+                await _gpus_to_engine(handle, "apply_optimizer_step")
+                raise NonFiniteGradNorm(grad_norm)
+            await _advance_weights(handle)
             return {
                 "success": True,
                 "grad_norm": grad_norm,
@@ -425,19 +407,9 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
     async def _update_inference_weights(self, handle: NemoRLHandle) -> None:
         """Sync weights between training policy and inference engine."""
         _refuse_with_step_open(handle, "update_inference_weights")
-        try:
-            if handle.policy_generation is not None:
-                await _take_engine_for_training(handle)
-                await _refit(handle)
-                if handle.colocated_inference:
-                    handle.training_resident = False  # refit offloaded the policy
-                async with handle._generation_state_lock:
-                    handle.generation_state = "generation_ready"
-        except Exception as e:
-            raise BackendError(
-                str(e), backend="nemo_rl", operation="update_inference_weights",
-                original_error=e,
-            ) from e
+        if handle.policy_generation is not None:
+            await _gpus_to_trainer(handle, "update_inference_weights")   # the refit streams from the GPUs
+            await _gpus_to_engine(handle, "update_inference_weights", refit_to=handle.weight_version)
 
     async def save_checkpoint(
         self,
@@ -463,7 +435,7 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
             # frees its parameter buffers (megatron.core ParamAndGradBuffer.offload_to_cpu
             # resizes their storage to 0), so make it resident first, as forward() does
             # and as NeMo RL's GRPO loop does (prepare_for_training before save_checkpoint).
-            await _take_workers(handle)
+            await _gpus_to_trainer(handle, "save_checkpoint")
             # Not a final checkpoint: only the client knows when training ends, and the flag matters
             # only to a format that consolidates at the end, which the builder does not ask for.
             await asyncio.to_thread(
@@ -484,6 +456,8 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
 
             logger.info("NeMo RL checkpoint saved to %s (step %s)", local_path, step)
 
+        except BackendError:
+            raise
         except Exception as e:
             raise BackendError(
                 str(e), backend="nemo_rl", operation="save_checkpoint", original_error=e,
@@ -519,27 +493,13 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
             await asyncio.to_thread(
                 _policy_load_checkpoint, handle.policy, weights_path, optimizer_path,
             )
-            handle.step_refusal = None   # the step it refused trained on the weights this load replaced
+            handle.step = None   # a refused step trained on the weights this load replaced
 
-            if handle.policy_generation is not None and not handle.debug_train_only:
-                # The policy was offloaded after the last refit, so the loaded
-                # parameters sit on CPU; the refit streams DTensors and needs
-                # them on GPU (all_gather has no CPU backend). Same sequence as
-                # after an optimizer step: drain, prepare_for_training, refit.
-                await _quiesce_generation(handle)
-                if not handle.training_resident:
-                    await asyncio.to_thread(handle.policy.prepare_for_training)
-                    handle.training_resident = True
-                logger.info("Refitting policy generation after checkpoint load for %s", handle.model_id)
-                await _refit(handle)
-                if handle.colocated_inference:
-                    handle.training_resident = False  # the refit offloaded the policy
-                async with handle._generation_state_lock:
-                    handle.generation_state = "generation_ready"
-            else:
-                handle.training_resident = False  # loaded state may not be GPU-resident
-                async with handle._generation_state_lock:
-                    handle.generation_state = "generation_ready"
+            # No sample may span the load, on the split layout either.
+            await _drain_samples(handle)
+            await _gpus_to_trainer(handle, "load_checkpoint", reloaded=True)
+            await _gpus_to_engine(handle, "load_checkpoint", refit_to=handle.weight_version)
+            handle.draining = False
 
             logger.info("NeMo RL checkpoint loaded from %s", root)
 
@@ -590,12 +550,12 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
     async def _tear_down(self, handle: NemoRLHandle) -> None:
         try:
             # The open step's gradients go with the workers.
-            if handle.step is not None:
+            if isinstance(handle.step, OpenStep):
                 logger.warning("Deleting model %s with a step open (%d rows untrained)",
                                handle.model_id, handle.step.rows)
-                handle.step = None
+            handle.step = None
 
-            # No sample may be mid-flight on an engine being torn down.
+            # No sample may be mid-flight on an engine being torn down, and none is admitted after.
             await _drain_samples(handle)
 
             try:
@@ -789,7 +749,7 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
         await self._http_pool.aclose()
 
     async def prepare_for_generation(self, handle: NemoRLHandle) -> None:
-        """Safety-net refit + wake if the engine was left in training state."""
+        """Wake the engine if a pass left it asleep."""
         if handle.policy_generation is None:
             raise BackendError(
                 "generation engine not initialized (debug_train_only mode?)",
@@ -803,9 +763,9 @@ async def _nothing() -> None:
 
 
 async def _logprob_pass(handle: NemoRLHandle, logprobs_of: Callable[[Any], Any], batch: Any) -> Any:
-    """A read-only pass on the workers: `logprobs_of(batch)`. It leaves the engine training_ready, so a
-    later sample wakes it first (weights still in sync: that wake needs no refit)."""
-    await _take_workers(handle)
+    """A read-only pass on the workers: `logprobs_of(batch)`. It leaves the GPUs with the trainer, so a
+    later sample wakes the engine first (weights still in sync: that wake needs no refit)."""
+    await _gpus_to_trainer(handle, "forward")
     _ensure_dyn_mb_budget(handle, batch)
     return await asyncio.to_thread(logprobs_of, batch)
 
@@ -820,6 +780,14 @@ class OpenStep:
     row_cap: int
     rows: int = 0               # rows sent, padding included: the workers count them against the cap
     valid_tokens: float = 0.0   # the count the workers' finish divides by (_valid_tokens)
+
+
+@dataclass(frozen=True)
+class RefusedStep:
+    """A step a failed forward_backward aborted on the workers (DTensor). `reason` refuses the rest of its
+    forward_backward calls and its optim_step, which clears it."""
+
+    reason: str
 
 
 @dataclass
@@ -857,9 +825,9 @@ async def _train_pass(handle: NemoRLHandle, key: PassKey, batched_data: Any, row
     anything trains, the step left as it was: a step a failed call aborted, another loss than the step's, a
     call past the row cap."""
     loss_fn, loss_fn_config = key.loss_fn, dict(key.loss_fn_config)
-    if handle.step_refusal is not None:
-        raise BackendError(handle.step_refusal, backend="nemo_rl", operation="forward_backward")
     step = handle.step
+    if isinstance(step, RefusedStep):
+        raise BackendError(step.reason, backend="nemo_rl", operation="forward_backward")
     # One loss per step: begin_train_step fixes it on the workers.
     if step is not None and (step.loss_fn_name, step.loss_fn_config) != (loss_fn, loss_fn_config):
         raise BackendError(
@@ -875,84 +843,46 @@ async def _train_pass(handle: NemoRLHandle, key: PassKey, batched_data: Any, row
             f"this forward_backward's {batch.size} rows (padded to DP x MBS) would take the open optimizer step "
             f"past its cap of {cap} rows (NEMORL_STEP_ROW_CAP); {used} rows are in it: send optim_step first",
             backend="nemo_rl", operation="forward_backward")
-    if step is None:
-        step = await _open_step(handle, loss_fn, loss_fn_config, cap)
-    _ensure_dyn_mb_budget(handle, batch)
+    loss = _step_loss_fn(handle, loss_fn, loss_fn_config) if step is None else None
+    await _gpus_to_trainer(handle, "forward_backward")   # a sample may have woken the engine since the last pass
     try:
-        await _take_workers(handle)   # a sample may have woken the engine since the step's last pass
+        if step is None:
+            await asyncio.to_thread(_begin_step, handle.policy, loss, cap, mbs)
+            step = handle.step = OpenStep(loss_fn, loss_fn_config, cap)
+        _ensure_dyn_mb_budget(handle, batch)
         rows = await asyncio.to_thread(_train_microbatch, handle.policy, batch)
     except Exception as e:
         if handle.config["policy"]["megatron_cfg"]["enabled"]:
             raise await _fail_model(handle, _last_line(e), "forward_backward") from e
-        raise await _abort_failed_step(handle, e) from e
+        # After a begin that raised too: a rank that recorded the step before another raised keeps it.
+        reason = (f"a forward_backward of this optimizer step failed in the workers ({_last_line(e)}); the step "
+                  f"was aborted and its gradients dropped: send optim_step to clear it")
+        await _drop_step(handle, "forward_backward", RefusedStep(reason))
+        raise BackendError(reason, backend="nemo_rl", operation="forward_backward") from e
     step.rows += batch.size
     step.valid_tokens += _valid_tokens(batch)
     return rows
 
 
-async def _open_step(handle: NemoRLHandle, loss_fn: str, loss_fn_config: Dict[str, float], cap: int) -> OpenStep:
-    """Take the workers and open the step on them. Workers that cannot be taken refuse the step on both
-    workers, the model kept: no step is open yet. A begin that raises on the Megatron worker fails the model:
-    it changes the model's hooks before it records the step."""
-    loss = _step_loss_fn(handle, loss_fn, loss_fn_config)
-    try:
-        await _take_workers(handle)
-    except Exception as e:
-        raise await _abort_failed_step(handle, e) from e
-    try:
-        await asyncio.to_thread(_begin_step, handle.policy, loss, cap,
-                                handle.config["policy"]["train_micro_batch_size"])
-    except Exception as e:
-        if handle.config["policy"]["megatron_cfg"]["enabled"]:
-            raise await _fail_model(handle, _last_line(e), "forward_backward") from e
-        raise await _abort_failed_step(handle, e) from e   # a rank that recorded the step before another raised keeps it
-    handle.step = OpenStep(loss_fn, loss_fn_config, cap)
-    return handle.step
-
-
-async def _abort_failed_step(handle: NemoRLHandle, error: Exception) -> BackendError:
-    """A forward_backward failed in the workers and the model survives it: abort the step and record why, so the client's later
-    calls of that step are refused until its optim_step clears the record. Returns the error to raise."""
-    reason = (f"a forward_backward of this optimizer step failed in the workers ({_last_line(error)}); the step "
-              f"was aborted and its gradients dropped: send optim_step to clear it")
-    handle.step_refusal = reason   # before the drop: its wake may raise, and the step is gone by then
-    await _drop_step(handle, "forward_backward")
-    return BackendError(reason, backend="nemo_rl", operation="forward_backward")
-
-
-async def _drop_step(handle: NemoRLHandle, operation: str) -> None:
-    """End the open step with no update: abort it on the workers, which drops its gradients, and wake a
-    colocated engine with the weights it holds. An abort that raises fails the model: the workers' step state
-    is then unknown."""
+async def _drop_step(handle: NemoRLHandle, operation: str, refused: Optional[RefusedStep] = None) -> None:
+    """End the open step with no update: abort it on the workers, which drops its gradients, leave `refused`
+    in its place, and give the GPUs back to the engine. An abort that raises fails the model: the workers'
+    step state is then unknown."""
     try:
         await asyncio.to_thread(_abort_step, handle.policy)
     except Exception as e:
         raise await _fail_model(handle, f"abort_train_step failed: {_last_line(e)}", operation) from e
-    handle.step = None
-    await _wake_with_current_weights(handle)
+    handle.step = refused
+    await _gpus_to_engine(handle, operation)
 
 
 def _refuse_with_step_open(handle: NemoRLHandle, operation: str) -> None:
     """Refuse an operation that replaces the weights or refits the engine while a step is open: the step's
     gradients were taken at the weights it holds, and a refit offloads the policy the step trains on."""
-    if handle.step is not None:
+    if isinstance(handle.step, OpenStep):
         raise BackendError(
             f"{operation} is refused while an optimizer step is open ({handle.step.rows} rows trained since the "
             f"last optim_step): send optim_step first", backend="nemo_rl", operation=operation)
-
-
-async def _wake_with_current_weights(handle: NemoRLHandle) -> None:
-    """Wake the engine a step put to sleep with the weights it holds (no update was applied). A sample may
-    have woken it already."""
-    if handle.generation_state == "generation_ready":
-        return
-    if handle.policy_generation is not None and not handle.debug_train_only:
-        if handle.colocated_inference:
-            handle.training_resident = False   # the wake offloads the policy; set first, it may raise after
-        await asyncio.to_thread(_wake_generation_stale, handle.policy,
-                                handle.policy_generation, handle.colocated_inference)
-    async with handle._generation_state_lock:
-        handle.generation_state = "generation_ready"
 
 
 def _begin_step(policy, loss_fn, gbs: int, mbs: int) -> None:
@@ -960,9 +890,15 @@ def _begin_step(policy, loss_fn, gbs: int, mbs: int) -> None:
     ray.get(policy.worker_group.run_all_workers_single_data("begin_train_step", loss_fn=loss_fn, gbs=gbs, mbs=mbs))
 
 
+# An abort only drops gradients, but a rank runs it after its train_microbatch: one that waits in a collective
+# for the rank that failed never gets there. Longer than the rest of a healthy rank's microbatch (hypothesis).
+ABORT_TIMEOUT_S = 120.0
+
+
 def _abort_step(policy) -> None:
+    """abort_train_step on every worker; raises when one has not run it within ABORT_TIMEOUT_S."""
     import ray
-    ray.get(policy.worker_group.run_all_workers_single_data("abort_train_step"))
+    ray.get(policy.worker_group.run_all_workers_single_data("abort_train_step"), timeout=ABORT_TIMEOUT_S)
 
 
 def _finish_step(policy) -> float:
@@ -1030,68 +966,43 @@ async def _ensure_generation_ready(handle: NemoRLHandle) -> None:
     """Return with the engine awake. One that sleeps (a pass took its GPUs) is woken by a barrier on the
     model's scheduler, in arrival order with the model's passes: a wake or refit beside a pass deadlocks,
     both calling the same Ray workers (BUG-010)."""
-    async with handle._generation_state_lock:
-        if handle.generation_state == "generation_ready":
-            return
-    await handle.scheduler.submit_barrier(lambda: _wake_engine(handle))
+    if not handle.admits_samples:
+        await handle.scheduler.submit_barrier(lambda: _wake_engine(handle))
 
 
 async def _wake_engine(handle: NemoRLHandle) -> None:
-    """Give the GPUs back to the engine. Runs on the model's scheduler. With no step open: a wake when
-    the engine holds the trainer's weights (a forward-only pass left it asleep; a refit here trips stale
-    DTensor sharding), a refit otherwise. Inside an open step the engine wakes with the weights it holds
-    and the step's gradients are kept (_pause_step); the next pass takes the workers back."""
-    if handle.generation_state == "generation_ready":   # an earlier sample's wake
+    """Give the GPUs back to the engine for a sample. Runs on the model's scheduler. With no step open the
+    engine wakes with the trainer's weights, refit only when it is behind them (a refit after a forward-only
+    pass trips stale DTensor sharding). Inside an open step it wakes with the weights it holds and the
+    step's gradients are kept; a sample that cannot have that is refused here, before anything moves."""
+    if handle.admits_samples:   # an earlier sample's wake
         return
     behind = handle.weight_version - handle.generation_synced_version
-    if handle.colocated_inference:
-        handle.training_resident = False   # every branch offloads the policy; set first, one may raise after
-    if handle.step is not None:
-        await _pause_step(handle, handle.step, behind)
-    elif behind == 0:
-        logger.info("Waking the engine of %s (weights in sync)", handle.model_id)
-        await asyncio.to_thread(_wake_generation_stale, handle.policy, handle.policy_generation,
-                                handle.colocated_inference)
-    else:
-        logger.warning("Refitting the engine of %s for a sample (engine v%d, trainer v%d)", handle.model_id,
-                       handle.generation_synced_version, handle.weight_version)
-        await _refit(handle)
-        handle.generation_synced_version = handle.weight_version
-    async with handle._generation_state_lock:
-        handle.generation_state = "generation_ready"
-
-
-async def _pause_step(handle: NemoRLHandle, step: "OpenStep", behind: int) -> None:
-    """Wake the engine inside the open step, keeping the step's gradients for its next pass.
-
-    The DTensor worker keeps them in `param.grad`, which its offload moves with the model. The Megatron
-    worker's offload frees its gradient buffers, so that worker pauses the step instead: parameters and
-    optimizer state to the CPU, gradients left on the GPU. Its buffers hold trainable parameters only, so
-    with LoRA they are adapter-sized; without LoRA they are the size of the model, and the sample is refused.
-    A refit is refused inside a step (it offloads what the step trains on), so an engine further behind
-    the trainer than `staleness_k` refuses the sample too."""
-    policy_cfg = handle.config["policy"]
+    step = handle.step
+    if not isinstance(step, OpenStep):
+        await _gpus_to_engine(handle, "sample", refit_to=handle.weight_version if behind else None)
+        return
     if behind > handle.staleness_k:
         raise BackendError(
             f"the engine is {behind} version(s) behind the trainer and cannot refit while an optimizer step is "
             f"open ({step.rows} rows trained since the last optim_step): send optim_step first",
             backend="nemo_rl", operation="sample")
-    if not policy_cfg["megatron_cfg"]["enabled"]:
-        await asyncio.to_thread(_wake_generation_stale, handle.policy, handle.policy_generation,
-                                handle.colocated_inference)
-        return
-    if not policy_cfg["megatron_cfg"]["peft"]["enabled"]:
+    megatron_cfg = handle.config["policy"]["megatron_cfg"]
+    if megatron_cfg["enabled"] and not megatron_cfg["peft"]["enabled"]:
         raise BackendError(
             "a sample inside an open optimizer step is not served by the Megatron worker without LoRA (the "
             "step's gradients, the size of the model, would stay on the GPU beside the engine): send "
             "optim_step first", backend="nemo_rl", operation="sample")
-    await asyncio.to_thread(_pause_megatron_step, handle.policy, handle.policy_generation)
+    await _gpus_to_engine(handle, "sample")
 
 
 def _pause_megatron_step(policy, policy_generation) -> None:
+    """Wake the engine inside a Megatron step. The worker's ordinary offload frees its gradient buffers, so
+    it pauses the step instead: parameters and optimizer state to the CPU, gradients left on the GPU (the
+    buffers hold trainable parameters only: adapter-sized with LoRA). prepare_for_training resumes it."""
     import ray
     ray.get(policy.worker_group.run_all_workers_single_data("pause_train_step_with_offloading"))
-    policy_generation.prepare_for_generation()
+    _wake(policy_generation)
 
 
 def _worker_server_roots(policy_generation: Any) -> tuple:
@@ -1118,8 +1029,7 @@ async def _sampling_slot(handle: NemoRLHandle):
     try:
         yield
     finally:
-        async with handle._generation_state_lock:
-            _uncount_sample(handle)
+        _uncount_sample(handle)
 
 
 async def _register_sample(handle: NemoRLHandle) -> None:
@@ -1128,10 +1038,9 @@ async def _register_sample(handle: NemoRLHandle) -> None:
     the next pass waits for it. A sample cancelled while it waits is skipped by the scheduler; one
     cancelled while its wake runs is not counted, or gives its count back: a count with no sample behind
     it would keep every later pass waiting."""
-    async with handle._generation_state_lock:
-        if handle.generation_state == "generation_ready":
-            _count_sample(handle)
-            return
+    if handle.admits_samples:   # no await between the check and the count: a drain sees the sample
+        _count_sample(handle)
+        return
     gave_up = counted = False
 
     async def wake() -> None:
@@ -1164,45 +1073,67 @@ def _uncount_sample(handle: NemoRLHandle) -> None:
 
 async def _drain_samples(handle: NemoRLHandle) -> None:
     """Stop admitting samples and wait for the admitted ones to return. The wait is bounded by the
-    in-flight samples' own max_tokens, or by their cancel."""
-    async with handle._generation_state_lock:
-        handle.generation_state = "training_ready"
-        in_flight = handle.in_flight_samples
-    if in_flight:
+    in-flight samples' own max_tokens, or by their cancel. The caller ends the drain (`draining`)."""
+    handle.draining = True
+    if handle.in_flight_samples:
         logger.info(
             "Waiting for %d in-flight sample(s) of %s before taking the engine",
-            in_flight, handle.model_id,
+            handle.in_flight_samples, handle.model_id,
         )
     await handle._samples_drained.wait()
 
 
-async def _quiesce_generation(handle: NemoRLHandle) -> None:
-    """Take the engine away from sampling: drain, then sleep the colocated
-    engine. vLLM neither queues nor rejects a request that arrives while it
-    sleeps: it schedules it against offloaded weights."""
-    await _drain_samples(handle)
-    if handle.policy_generation is not None and handle.colocated_inference:
-        await asyncio.to_thread(handle.policy_generation.finish_generation)
+async def _gpus_to_trainer(handle: NemoRLHandle, operation: str, reloaded: bool = False) -> None:
+    """Give the GPUs to the trainer for an operation on the workers. Colocated: drain the samples, sleep the
+    engine (vLLM neither queues nor rejects a request that arrives while it sleeps: it schedules it against
+    offloaded weights), then make the policy resident. Split layout: the engine keeps serving; the
+    policy moves in once. `reloaded`: a load may have put the policy's tensors on the CPU, so it moves in
+    again.
 
+    prepare_for_training() also resumes a step a sample's wake paused. It serves a forward too, not
+    prepare_for_lp_inference(): that one moves the Megatron worker's grad buffers to the CPU, a round trip
+    the next step pays back, and train and eval mode give the same logprobs (no dropout).
 
-async def _take_engine_for_training(handle: NemoRLHandle) -> None:
-    """Colocated: the trainer needs the engine's GPUs, so quiesce. Split
-    layout (D16): the engine keeps serving through the step and the refit;
-    only load_checkpoint and delete_model drain."""
-    # an open step already holds the engine asleep, unless a sample woke it since
-    if handle.colocated_inference and (handle.step is None or handle.generation_state == "generation_ready"):
-        await _quiesce_generation(handle)
-
-
-async def _take_workers(handle: NemoRLHandle) -> None:
-    """Give the GPUs to the trainer for one operation on the workers: take the engine, then make the policy
-    resident. prepare_for_training() also resumes a step a sample's wake paused. It serves a forward too,
-    not prepare_for_lp_inference(): that one moves the Megatron worker's grad buffers to the CPU, a round
-    trip the next step pays back, and train and eval mode give the same logprobs (no dropout)."""
-    await _take_engine_for_training(handle)
-    if not handle.training_resident:
+    A handover that raises, this one or _gpus_to_engine, fails the model: nothing then says what the GPUs
+    hold, so neither a sample nor a pass may use them."""
+    if handle.gpus is GpuHolder.TRAINER and not reloaded:
+        return
+    try:
+        take_engine = (handle.gpus is GpuHolder.ENGINE and handle.colocated_inference
+                       and handle.policy_generation is not None)
+        if take_engine:
+            await _drain_samples(handle)
+            await asyncio.to_thread(_sleep, handle.policy_generation)
         await asyncio.to_thread(handle.policy.prepare_for_training)
-        handle.training_resident = True
+    except Exception as e:
+        raise await _fail_model(handle, f"the trainer could not take the GPUs: {_last_line(e)}", operation) from e
+    handle.gpus = GpuHolder.TRAINER
+    if take_engine:   # a drain the caller started is the caller's to end
+        handle.draining = False
+
+
+async def _gpus_to_engine(handle: NemoRLHandle, operation: str, refit_to: Optional[int] = None) -> None:
+    """Give the GPUs back to a colocated engine, refit with the trainer's weights, which are version
+    `refit_to`, or without one with the weights it holds. On the split layout only the refit remains. An open step keeps its gradients: the DTensor worker holds
+    them in `param.grad`, which its offload moves with the model; the Megatron worker pauses the step. A
+    model with no engine leaves the GPUs with the trainer. A failure fails the model (_gpus_to_trainer)."""
+    if handle.policy_generation is None:
+        return
+    try:
+        if refit_to is not None:
+            logger.info("Refitting policy generation for %s (engine v%d -> v%d)",
+                        handle.model_id, handle.generation_synced_version, refit_to)
+            await _refit(handle)
+        elif handle.colocated_inference and handle.gpus is GpuHolder.TRAINER:
+            pause = isinstance(handle.step, OpenStep) and handle.config["policy"]["megatron_cfg"]["enabled"]
+            await asyncio.to_thread(_pause_megatron_step if pause else _wake_generation_stale,
+                                    handle.policy, handle.policy_generation)
+    except Exception as e:
+        raise await _fail_model(handle, f"the engine could not take the GPUs: {_last_line(e)}", operation) from e
+    if refit_to is not None:
+        handle.generation_synced_version = refit_to
+    if handle.colocated_inference:
+        handle.gpus = GpuHolder.ENGINE
 
 
 async def _refit(handle: NemoRLHandle) -> None:
@@ -1239,44 +1170,16 @@ async def _advance_weights(handle: NemoRLHandle) -> None:
     """After an optimizer step: refit the engine or defer under staleness_k,
     then bump weight_version. The bump comes AFTER the swap so a sample
     stamped during the swap claims the older version (a lower bound), never
-    weights its prefill did not see (D16). The bump happens even if the
-    swap fails: the trainer's weights did move."""
+    weights its prefill did not see."""
     new_version = handle.weight_version + 1
-    try:
-        if handle.policy_generation is not None and not handle.debug_train_only:
-            # A4 staleness-k: refit only when the engine would exceed the
-            # declared bound; otherwise (colocated) wake it with the stale
-            # weights its level-1 sleep backed up. k=0 == refit every step.
-            staleness = new_version - handle.generation_synced_version
-            if staleness > handle.staleness_k:
-                logger.info(
-                    "Refitting policy generation for %s (engine v%d -> v%d)",
-                    handle.model_id, handle.generation_synced_version, new_version,
-                )
-                await _refit(handle)
-                handle.generation_synced_version = new_version
-                if handle.colocated_inference:
-                    handle.training_resident = False  # refit offloaded the policy
-            else:
-                logger.info(
-                    "ver(S): refit deferred for %s — engine stays at v%d, "
-                    "latest v%d (staleness %d <= k=%d)",
-                    handle.model_id, handle.generation_synced_version,
-                    new_version, staleness, handle.staleness_k,
-                )
-                await asyncio.to_thread(
-                    _wake_generation_stale,
-                    handle.policy,
-                    handle.policy_generation,
-                    handle.colocated_inference,
-                )
-                if handle.colocated_inference:
-                    # the stale wake offloads the policy exactly like a refit does;
-                    # without this the next step skips prepare_for_training and
-                    # trains a CPU-resident model (G10 phase A, 2026-10-09)
-                    handle.training_resident = False
-    finally:
-        handle.weight_version = new_version
+    # A4 staleness-k: refit only when the engine would exceed the declared bound; otherwise it
+    # wakes with the stale weights its level-1 sleep backed up. k=0 == refit every step.
+    refit = new_version - handle.generation_synced_version > handle.staleness_k
+    if not refit:
+        logger.info("ver(S): refit deferred for %s — engine stays at v%d, latest v%d (k=%d)", handle.model_id,
+                    handle.generation_synced_version, new_version, handle.staleness_k)
+    await _gpus_to_engine(handle, "apply_optimizer_step", refit_to=new_version if refit else None)
+    handle.weight_version = new_version
 
 
 # ---------------------------------------------------------------------------
@@ -1371,13 +1274,12 @@ def _last_line(error: Exception) -> str:
 
 
 async def _fail_model(handle: NemoRLHandle, reason: str, operation: str) -> ModelFailed:
-    """Fail `handle`'s model for `reason`: record it on the handle, fail what waits in the model's
-    scheduler and what is submitted later with ModelFailed, and release the workers. The caller is
-    the model's training operation in progress and raises the error returned here. The open step goes with
-    the workers."""
+    """Fail `handle`'s model for `reason`: record it on the handle, which admits no sample from then on,
+    fail what waits in the model's scheduler and what is submitted later with ModelFailed, and release the
+    workers. The caller is the operation in progress on that scheduler and raises the error returned here.
+    The open step goes with the workers."""
     handle.failure = reason
     handle.step = None
-    handle.generation_state = "training_ready"   # no sample is admitted to the engine the release kills
     handle.scheduler.fail(lambda: ModelFailed(reason, backend="nemo_rl", operation="schedule"))
     logger.error("NeMo RL model %s failed: %s", handle.model_id, reason)
     try:
@@ -1480,7 +1382,7 @@ def _build_components(
                 name_prefix="tinker_vllm",
             )
             if colocated_inference:
-                policy_generation.finish_generation()
+                _sleep(policy_generation)
             logger.info("VllmGeneration initialized successfully")
 
     # Create Policy (after vLLM in colocated mode — uses remaining GPU memory)
@@ -1494,6 +1396,11 @@ def _build_components(
         weights_path=weights_path,
         init_reference_model=not debug_train_only,
     )
+
+    if policy_config["automodel_cfg"]["enabled"]:
+        # The worker's own check of a mixture-of-experts model: with a router auxiliary loss, or a router
+        # bias update under dynamic batching, every train step would be refused. Here the create is.
+        ray.get(policy.worker_group.run_all_workers_single_data("validate_sc_moe_gates"))
 
     # The one number sharding and padding agree on (specs/021).
     train_dp = policy.sharding_annotations.get_axis_size("data_parallel")
@@ -1545,7 +1452,7 @@ def _refit_policy_generation(policy, policy_generation, colocated_inference: boo
 
     if colocated_inference:
         policy.offload_before_refit()
-        policy_generation.prepare_for_generation(tags=["weights"])
+        _wake(policy_generation, tags=["weights"])
 
     try:
         if colocated_inference:
@@ -1556,21 +1463,22 @@ def _refit_policy_generation(policy, policy_generation, colocated_inference: boo
                 buffer_size_bytes=buffer_size_bytes,
             )
             futures_inference = policy_generation.update_weights_via_ipc_zmq()
-            ray.get(futures_train)
-            ray.get(futures_inference)
         else:
             # Collective (NCCL) path for non-colocated inference
             futures_train = policy.broadcast_weights_for_collective()
             futures_inference = policy_generation.update_weights_from_collective()
-            ray.get(futures_train)
-            ray.get(futures_inference)
+        ray.get(futures_train)
+        # an engine worker that did not load the weights returns False; ranks that own no engine, None
+        loaded = ray.get(futures_inference)
+        if not all(ok for ok in loaded if ok is not None):
+            raise RuntimeError(f"vLLM worker(s) failed to load the trainer's weights: ok={loaded}")
     except Exception as e:
         logger.error("Weight sync failed during refit: %s", e)
         raise
 
     if colocated_inference:
         policy.offload_after_refit()
-        policy_generation.prepare_for_generation(tags=["kv_cache"])
+        _wake(policy_generation, tags=["kv_cache"])
 
     # The prefix cache holds blocks computed by the previous weights. vLLM
     # drops the unreferenced ones and refuses while any block is in use.
@@ -1587,15 +1495,23 @@ def _refit_policy_generation(policy, policy_generation, colocated_inference: boo
         logger.info("prefix cache reset deferred: requests in flight; the version salt covers them")
 
 
-def _wake_generation_stale(policy, policy_generation, colocated_inference: bool):
-    """Restore generation WITHOUT streaming new weights: vLLM's level-1 sleep
+def _sleep(policy_generation) -> None:
+    """VllmGeneration reports a failed sleep or wake by returning False."""
+    if not policy_generation.finish_generation():
+        raise RuntimeError("the vLLM engine did not go to sleep (its workers' log has the cause)")
+
+
+def _wake(policy_generation, **tags) -> None:
+    if not policy_generation.prepare_for_generation(**tags):
+        raise RuntimeError("the vLLM engine did not wake (its workers' log has the cause)")
+
+
+def _wake_generation_stale(policy, policy_generation) -> None:
+    """Restore a colocated engine WITHOUT streaming new weights: vLLM's level-1 sleep
     backed its weights up to CPU, so a plain wake restores what the engine held
-    before it slept. Two callers: the A4 staleness-k skip after an optimizer
-    step (stale by a declared bound), and generation after a forward-only pass
-    (weights unchanged, so exactly current)."""
-    if colocated_inference:
-        policy.offload_after_refit()
-        policy_generation.prepare_for_generation()
+    before it slept."""
+    policy.offload_after_refit()
+    _wake(policy_generation)
 
 
 def _applied_grad_clip(max_grad_norm) -> float:

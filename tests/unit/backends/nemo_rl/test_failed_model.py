@@ -132,7 +132,7 @@ def test_a_sample_that_waited_for_the_step_is_not_admitted_to_the_killed_engine(
         with pytest.raises(ModelFailed, match="found Inf"):
             await sample
         assert "engine.wake" not in log and "refit" not in log
-        assert handle.generation_state == "training_ready"
+        assert not handle.admits_samples
 
     run(make_rig(monkeypatch, megatron=True), body)
 

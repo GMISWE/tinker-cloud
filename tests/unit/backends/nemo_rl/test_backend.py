@@ -19,19 +19,22 @@ class FakeGeneration:
     def __init__(self, log):
         self.log = log
         self.invalidate_ok = True
+        self.loaded = [True, None]   # what each worker's weight update returned; None: a rank with no engine
 
     def finish_generation(self):
         self.log.append("sleep")
+        return True
 
     def prepare_for_generation(self, *a, **k):
         self.log.append("wake")
+        return True
 
     def update_weights_via_ipc_zmq(self):
-        return []
+        return self.loaded
 
     def update_weights_from_collective(self):
         self.log.append("nccl-recv")
-        return []
+        return self.loaded
 
     def invalidate_kv_cache(self):
         self.log.append("invalidate")
@@ -41,6 +44,9 @@ class FakeGeneration:
 class FakePolicy:
     def __init__(self, log):
         self.log = log
+
+    def prepare_for_training(self):
+        self.log.append("prepare")
 
     def offload_after_refit(self):
         self.log.append("offload")
@@ -186,18 +192,16 @@ def test_training_waits_for_admitted_samples_before_sleeping():
         await asyncio.sleep(0.01)
 
         async def train():
-            await nb._quiesce_generation(h)
+            await nb._gpus_to_trainer(h, "forward")
             log.append("train")
-            async with h._generation_state_lock:
-                h.generation_state = "generation_ready"
 
         t = asyncio.create_task(train())
         await asyncio.sleep(0.05)
-        assert h.generation_state == "training_ready"
+        assert not h.admits_samples
         assert "sleep" not in log                      # still waiting on the in-flight sample
         release.set()
         await asyncio.gather(s, t)
-        assert log == ["sample-in", "sample-out", "sleep", "train"]
+        assert log == ["sample-in", "sample-out", "sleep", "prepare", "train"]
     asyncio.run(run())
 
 
@@ -232,6 +236,20 @@ def test_refit_resets_the_prefix_cache_or_fails(monkeypatch):
         nb._refit_policy_generation(policy, gen, colocated_inference=True)
 
 
+@pytest.mark.parametrize("colocated", [True, False])
+def test_a_refit_an_engine_worker_reports_failed_raises(monkeypatch, colocated):
+    """Regression guarded: a worker that could not load the weights returns False; the refit dropped the
+    answer and the engine served its old weights under the new version."""
+    import ray
+    monkeypatch.setattr(ray, "get", lambda refs: refs)
+    log = []
+    policy, gen = FakePolicy(log), FakeGeneration(log)
+    gen.loaded = [True, False, None]
+    with pytest.raises(RuntimeError, match="failed to load"):
+        nb._refit_policy_generation(policy, gen, colocated_inference=colocated)
+    assert "invalidate" not in log
+
+
 def test_split_training_leaves_the_engine_with_its_samples():
     async def run():
         log = []
@@ -246,36 +264,29 @@ def test_split_training_leaves_the_engine_with_its_samples():
 
         s = asyncio.create_task(sample())
         await asyncio.sleep(0.01)
-        await nb._take_engine_for_training(h)      # returns at once
+        await nb._gpus_to_trainer(h, "forward")      # returns at once
         log.append("train")
-        assert h.generation_state == "generation_ready" and h.in_flight_samples == 1
+        assert h.admits_samples and h.in_flight_samples == 1
         release.set()
         await s
-        assert log == ["sample-in", "train", "sample-out"]
+        assert log == ["sample-in", "prepare", "train", "sample-out"]
         # delete still drains (no sample may be mid-flight on a torn-down engine)
         await nb._drain_samples(h)
-        assert h.generation_state == "training_ready" and "sleep" not in log
+        assert not h.admits_samples and "sleep" not in log
     asyncio.run(run())
 
 
-def test_version_bumps_after_the_swap_even_when_the_swap_fails(monkeypatch):
+def test_version_bumps_after_the_swap(monkeypatch):
     seen = []
 
     async def fake_refit(handle):
         seen.append(("refit", h.weight_version, h.generation_synced_version))
-        if fail:
-            raise RuntimeError("nccl down")
 
     monkeypatch.setattr(nb, "_refit", fake_refit)
     h = make_handle([], colocated_inference=False, weight_version=3, generation_synced_version=3)
-    fail = False
     asyncio.run(nb._advance_weights(h))
     assert seen == [("refit", 3, 3)]                   # swap runs before the bump
     assert (h.weight_version, h.generation_synced_version) == (4, 4)
-    fail = True
-    with pytest.raises(RuntimeError, match="nccl down"):
-        asyncio.run(nb._advance_weights(h))
-    assert (h.weight_version, h.generation_synced_version) == (5, 4)   # trainer moved, engine did not
 
 
 def test_deferred_refit_under_staleness_k_bumps_only_the_trainer(monkeypatch):
@@ -298,10 +309,11 @@ def test_deferred_refit_colocated_offloads_the_policy_for_the_next_step(monkeypa
     monkeypatch.setattr(nb, "_refit", no_refit)
     log = []
     h = make_handle(log, colocated_inference=True, staleness_k=1, weight_version=2,
-                    generation_synced_version=2, training_resident=True)
+                    generation_synced_version=2, gpus=nb.GpuHolder.TRAINER,
+                    config={"policy": {"megatron_cfg": {"enabled": False}}})
     asyncio.run(nb._advance_weights(h))
     assert (h.weight_version, h.generation_synced_version) == (3, 2)
-    assert h.training_resident is False
+    assert h.gpus is nb.GpuHolder.ENGINE and "offload" in log
 
 
 def test_create_time_split_sync_tolerates_a_busy_prefix_cache(monkeypatch):
