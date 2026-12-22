@@ -28,15 +28,20 @@ case "$*" in
       rbac) echo 'Error from server (Forbidden): pods "p" is forbidden: User "u" cannot patch resource "pods"' >&2; exit 1 ;;
       ?*) echo 'The Pod "p" is invalid: spec: Forbidden: pod updates may not change fields other than `spec.containers[*].image`' >&2; exit 1 ;;
     esac ;;
-  *"apply -f "*) cp "${@: -1}" "$FAKE_DIR/pod.yaml"; exit 97 ;;
+  *"apply -f -"*) cat > "$FAKE_DIR/claim.yaml" ;;
+  *status.phase*) printf Pending ;;
+  *status.conditions*) printf False ;;
+  *status.containerStatuses*) ;;
+  *"apply -f "*) [ -z "${FAKE_NOT_READY:-}" ] || exit 0; cp "${@: -1}" "$FAKE_DIR/pod.yaml"; exit 97 ;;
   *) echo "stub kubectl: unexpected $*" >&2; exit 1 ;;
 esac
 STUB
-chmod +x "$T/bin/kubectl"
+printf '#!/bin/sh\n' > "$T/bin/sleep"   # the wait for Ready polls without its pauses
+chmod +x "$T/bin/kubectl" "$T/bin/sleep"
 echo token > "$T/token"
 deploy() {  # <site file> [VAR=value...]: run the deploy up to the stub's apply and print what it says
   printf '%s\n' "$1" > "$T/home/.config/tinkercloud/site.env"; shift
-  rm -f "$T/pod.yaml"
+  rm -f "$T/pod.yaml" "$T/claim.yaml"
   env -i USER=u PATH="$T/bin:$PATH" HOME="$T/home" FAKE_DIR="$T" HF_TOKEN_FILE="$T/token" POD=p "$@" \
     bash "$here/../deploy_tinkercloud.sh" --profile automodel 2>&1
 }
@@ -52,6 +57,9 @@ case_is "a site file's HF cache is mounted" 1 "$(grep -c 'hostPath: {path: /site
 deploy "$site
 HF_CACHE_HOSTPATH=/site/hf" HF_CACHE_HOSTPATH=/env/hf > /dev/null
 case_is "  the caller's own wins over it" 1 "$(grep -c 'hostPath: {path: /env/hf, type: Directory}' "$T/pod.yaml")"
+deploy "$site
+HF_CACHE_HOSTPATH=/site/hf" HF_CACHE_HOSTPATH= > /dev/null
+case_is "  an empty one of the caller's means no HF cache" 0 "$(grep -c hfcache "$T/pod.yaml")"
 deploy "$site" > /dev/null
 case_is "  and with neither the pod has no HF cache" 0 "$(grep -c hfcache "$T/pod.yaml")"
 
@@ -61,11 +69,25 @@ case_is "a pod whose spec differs is not applied" "not applied" "$(applied)"
 case_is "  the stop names the pod, its age and the two ways on" 1 \
   "$(grep -c '^ERROR: pod p exists (created 2026-12-20T01:02:03Z), .*--code-only, or delete the pod and run this deploy again$' <<< "$out")"
 case_is "  and prints the recreate command" 1 "$(grep -c 'recreate it: kubectl -n ns delete pod p && POD=p GPUS=4 IMAGE=img:1 ' <<< "$out")"
+# the stub's pod has no HF cache: without the empty value the site file's would give the new pod one
+case_is "  which keeps a pod without an HF cache without one" 1 "$(grep -c ' HF_CACHE_HOSTPATH= [^ ]*deploy_tinkercloud.sh ' <<< "$out")"
 case_is "  but not Kubernetes' refusal" 0 "$(grep -c 'may not change fields' <<< "$out")"
+out=$(deploy "$site
+HF_CACHE_HOSTPATH=/site/hf" FAKE_CREATED=2026-12-20T01:02:03Z FAKE_FORBIDDEN=1 DATA_PVC_SIZE=5Gi)
+case_is "  a cache only the site file names is said, with the setting that keeps the pod's" 1 \
+  "$(grep -c "the pod has '', this deploy '/site/hf'; HF_CACHE_HOSTPATH= keeps the pod's" <<< "$out")"
+case_is "  and no volume claim is left behind" "no claim" "$([ -e "$T/claim.yaml" ] && echo claim || echo "no claim")"
 # a refusal that is not about the spec (RBAC, a dropped tunnel) is not reported as one
 out=$(deploy "$site" FAKE_CREATED=2026-12-20T01:02:03Z FAKE_FORBIDDEN=rbac)
 case_is "another refusal prints as it came" 1 "$(grep -c 'cannot patch resource' <<< "$out")"
 case_is "  and is not called a spec that differs" 0 "$(grep -c 'differs from it' <<< "$out")"
 deploy "$site" FAKE_CREATED=2026-12-20T01:02:03Z > /dev/null
 case_is "an image change onto a pod that exists still applies" applied "$(applied)"
+deploy "$site" DATA_PVC_SIZE=5Gi > /dev/null
+case_is "a new pod with a volume claim gets the claim" 1 "$(grep -c 'storage: 5Gi' "$T/claim.yaml")"
+# the site's cache directory may be missing on another node; the mount then holds the pod in ContainerCreating
+out=$(deploy "$site
+HF_CACHE_HOSTPATH=/site/hf" NODE=other FAKE_NOT_READY=1)
+case_is "a pod that never gets Ready names the cache directory its node needs" 1 \
+  "$(grep -c 'HF cache /site/hf, which must exist on other; HF_CACHE_HOSTPATH= deploys without one' <<< "$out")"
 exit "$fails"

@@ -35,6 +35,20 @@ is "BEFORE names both commits, and changed code, pushed as at BEFORE, leaves the
 echo b > "$R/lift/l_test.py"
 is "  a changed test beside its code marks the tests dirty" "code $c1, tests $c2+dirty" "$(tree_commit "$R" "$c1" lift tests)"
 git -C "$R" checkout -q -- lift
+echo "*.log" > "$R/.git/info/exclude"; touch "$R/tests/run.log"
+is "a pushed file git ignores marks it dirty" "$c2+dirty" "$(tree_commit "$R" "" tests)"
+rm "$R/tests/run.log"; mkdir "$R/tests/__pycache__"; touch "$R/tests/__pycache__/x.pyc" "$R/tests/new.py"
+git -C "$R" config status.showUntrackedFiles no
+is "  so does an untracked one the user's git config hides" "$c2+dirty" "$(tree_commit "$R" "" tests)"
+rm "$R/tests/new.py"
+is "  a cache the push leaves out does not" "$c2" "$(tree_commit "$R" "" tests)"
+cp "$R/.git/index" "$T/index"; echo broken > "$R/.git/index"
+tree_commit "$R" "" tests > /dev/null 2>&1
+is "a status git cannot read is refused, not called clean" 1 $?
+cp "$T/index" "$R/.git/index"
+mkdir -p "$R/docs/copy/tests"
+tree_commit "$R/docs/copy" "" tests > /dev/null 2>&1
+is "a plain directory inside a checkout is refused" 1 $?
 tree_commit "$T" "" training > /dev/null 2>&1
 is "a directory that is no checkout is refused" 1 $?
 

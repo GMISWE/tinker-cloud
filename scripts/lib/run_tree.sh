@@ -44,12 +44,15 @@ run_tree() {
 # tree_commit <root> <before> <path>...: print the commit of the tree run_tree builds from the same arguments:
 # HEAD's short hash, with "+dirty" when a path the working tree gives differs from HEAD. <before> a commit:
 # "code <before>, tests <HEAD>", where only the tests (tests/, and the *_test.py files of the other paths) can
-# make HEAD dirty, because the code comes from <before>. Returns 1 for a <root> with no commit.
+# make HEAD dirty, because the code comes from <before>. An untracked or ignored file makes it dirty too, since
+# run_tree copies it; the caches run_tree leaves out do not. Returns 1 for a <root> that is not the top of a
+# checkout with a commit, or whose status cannot be read.
 tree_commit() {
-  local root=$1 before=$2 head p
+  local root=$1 before=$2 head p changed
   shift 2
   local now=()
-  head=$(git -C "$root" rev-parse -q --short --verify HEAD) \
+  # a prefix: <root> lies inside another repository, whose HEAD is not the commit of this tree
+  head=$(git -C "$root" rev-parse -q --short --verify HEAD) && [ -z "$(git -C "$root" rev-parse --show-prefix)" ] \
     || { echo "ERROR: $root is not a git checkout with a commit; a run names the commit it pushes" >&2; return 1; }
   if [ -z "$before" ]; then
     now=("$@")
@@ -61,6 +64,9 @@ tree_commit() {
       esac
     done
   fi
-  [ -z "$(git -C "$root" status --porcelain -- "${now[@]}")" ] || head+=+dirty
+  changed=$(git -C "$root" status --porcelain --untracked-files=all --ignored -- "${now[@]}" \
+    ':(exclude,glob)**/__pycache__/**' ':(exclude,glob)**/*.pyc' ':(exclude,glob)**/.pytest_cache/**') \
+    || { echo "ERROR: git status failed in $root; the commit of its tree is unknown" >&2; return 1; }
+  [ -z "$changed" ] || head+=+dirty
   if [ -z "$before" ]; then echo "$head"; else echo "code $(git -C "$root" rev-parse --short "$before^{commit}"), tests $head"; fi
 }

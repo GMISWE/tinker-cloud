@@ -207,7 +207,7 @@ fi
 # k8s: a host directory in HF_HOME layout (hub/models--...) mounted at
 # /data/.cache/huggingface, so weights outlive the pod and are shared by
 # every pod on the node: HF_CACHE_HOSTPATH, from the env or the site file
-# (lib/cluster.sh). Blank in both keeps the cache in the pod's emptyDir.
+# (lib/cluster.sh). Empty in the env, or in neither, keeps the cache in the pod's emptyDir.
 # k8s: size of a PersistentVolumeClaim "<pod>-data" for /data (the cluster's
 # default StorageClass), so checkpoints, metadata and logs outlive the pod.
 # Blank keeps /data an emptyDir. The claim is left in place when the pod goes.
@@ -344,20 +344,6 @@ elif [ "$CODE_ONLY" = 0 ]; then
     DATA_VOLUME_YAML="emptyDir: {}"
     if [ -n "$DATA_PVC_SIZE" ]; then
       DATA_VOLUME_YAML="persistentVolumeClaim: {claimName: $POD-data}"
-      # The pod sets nodeName, so the scheduler never picks a node for the
-      # claim; a WaitForFirstConsumer class (local-path) then never provisions
-      # it. The annotation is what the scheduler would have written.
-      cat <<EOF | kubectl apply -f -
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: $POD-data
-  namespace: $NS
-  annotations: {volume.kubernetes.io/selected-node: $NODE}
-spec:
-  accessModes: [ReadWriteOnce]
-  resources: {requests: {storage: $DATA_PVC_SIZE}}
-EOF
     fi
     cat > "$TMP/pod.yaml" <<EOF
 apiVersion: v1
@@ -411,12 +397,33 @@ EOF
           *"pod updates may not change fields"*)
             echo "ERROR: pod $POD exists (created $CREATED), and this deploy's spec differs from it in more than the image:" \
                  "redeploy its code with --code-only, or delete the pod and run this deploy again"
+            live_hf=$(kx get pod "$POD" -o jsonpath="$HF_CACHE_JSONPATH") || exit 1
+            [ "$live_hf" = "$HF_CACHE_HOSTPATH" ] \
+              || echo "  its HF cache differs: the pod has '$live_hf', this deploy '$HF_CACHE_HOSTPATH';" \
+                      "HF_CACHE_HOSTPATH=$live_hf keeps the pod's"
             echo "  To recreate it as it runs now instead:"
             recreate_hint "$0" "$PROFILE" ;;
           *) echo "$dry" ;;
         esac
         exit 1
       }
+    fi
+    # after the check above: a deploy that stops there leaves no claim behind
+    if [ -n "$DATA_PVC_SIZE" ]; then
+      # The pod sets nodeName, so the scheduler never picks a node for the
+      # claim; a WaitForFirstConsumer class (local-path) then never provisions
+      # it. The annotation is what the scheduler would have written.
+      cat <<EOF | kubectl apply -f -
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: $POD-data
+  namespace: $NS
+  annotations: {volume.kubernetes.io/selected-node: $NODE}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: $DATA_PVC_SIZE}}
+EOF
     fi
     kubectl apply -f "$TMP/pod.yaml"
     echo "==> waiting for Ready on $IMAGE (image pull can take ~5-10 min on a cold node)"
@@ -438,7 +445,10 @@ EOF
       fi
       sleep 5
     done
-    [ "$READY" = True ] || { echo "ERROR: pod not Ready on $IMAGE after 20 min (running: $RUNNING_IMAGE)"; exit 1; }
+    [ "$READY" = True ] || { echo "ERROR: pod not Ready on $IMAGE after 20 min (running: $RUNNING_IMAGE)"
+      [ -z "$HF_CACHE_HOSTPATH" ] || echo "  it mounts the HF cache $HF_CACHE_HOSTPATH, which must exist on $NODE;" \
+        "HF_CACHE_HOSTPATH= deploys without one"
+      exit 1; }
   else
     echo "==> [1/6] starting container $CONTAINER (data: $DATA_DIR)"
     # only the API port leaves the container: Ray's ports and the vLLM servers stay inside it
