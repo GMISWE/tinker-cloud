@@ -78,6 +78,10 @@ is "  and so does the log" 1 "$(log_line | grep -c " p $c2+dirty TREE=$R tests |
 # the pr-review recipe laid our scripts/ over a pull request's worktree by hand to run its tree under our script
 is "TREE pushes that checkout's code" c "$(cat "$T/pod/app/training/x.py")"
 is "  and the scripts its tests name from it" theirs "$(cat "$T/pod/app/scripts/tool.sh")"
+git -C "$R" checkout -q -- . && rm "$R/scripts/tool.sh"
+is "a script a test names, deleted and not committed, marks it dirty" 1 "$(run TREE="$R" | grep -c "(commit $c2+dirty, ")"
+git -C "$R" checkout -q -- .
+is "  and with it back the tree is clean" 1 "$(run TREE="$R" | grep -c "(commit $c2, ")"
 mkdir -p "$T/plain/tests"
 run TREE="$T/plain" > /dev/null
 is "a TREE that is no git checkout stops before the push" "no push" "$([ -e "$T/pod/code.tgz" ] && echo pushed || echo "no push")"

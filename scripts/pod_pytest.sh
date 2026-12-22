@@ -96,11 +96,13 @@ fi
 
 # every script a test names by its path from the root ("scripts/<path>", in its code or its docstring),
 # so the test runs this tree's copy
-mapfile -t TEST_SCRIPTS < <(grep -rhoE --include='*.py' 'scripts/[A-Za-z0-9_./-]+[.](sh|py)' "$ROOT/tests" | sort -u \
-  | while read -r f; do [ -f "$ROOT/$f" ] && echo "$f"; done)
+mapfile -t NAMED_SCRIPTS < <(grep -rhoE --include='*.py' 'scripts/[A-Za-z0-9_./-]+[.](sh|py)' "$ROOT/tests" | sort -u)
+TEST_SCRIPTS=()
+for f in "${NAMED_SCRIPTS[@]}"; do [ ! -f "$ROOT/$f" ] || TEST_SCRIPTS+=("$f"); done
 TREE_PATHS=$(run_tree "$ROOT" "$TMP/tree" "${BEFORE:-}" training tests gates lift docs pyproject.toml "${TEST_SCRIPTS[@]}")
 mapfile -t TREE_PATHS <<< "$TREE_PATHS"
-COMMIT=$(tree_commit "$ROOT" "${BEFORE:-}" "${TREE_PATHS[@]}")
+# every named script, not only the pushed ones: one deleted from the working tree is a difference from HEAD
+COMMIT=$(tree_commit "$ROOT" "${BEFORE:-}" "${TREE_PATHS[@]}" "${NAMED_SCRIPTS[@]}")
 tar -C "$TMP/tree" -czf "$TMP/code.tgz" "${TREE_PATHS[@]}"
 SHA="$(sha256sum "$TMP/code.tgz" | cut -d' ' -f1)"
 PUSHED=1

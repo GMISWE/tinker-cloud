@@ -255,7 +255,7 @@ if [ "$TARGET" = k8s ]; then
     for cap in $POD_CAPS; do
       case "$live" in *"\"$cap\""*) ;; *)
         echo "ERROR: pod $POD lacks $cap, which the pod spec adds (live: ${live:-none})"
-        recreate_hint "$0" "$PROFILE"
+        recreate_hint "$0"
         exit 1 ;;
       esac
     done
@@ -402,7 +402,7 @@ EOF
               || echo "  its HF cache differs: the pod has '$live_hf', this deploy '$HF_CACHE_HOSTPATH';" \
                       "HF_CACHE_HOSTPATH=$live_hf keeps the pod's"
             echo "  To recreate it as it runs now instead:"
-            recreate_hint "$0" "$PROFILE" ;;
+            recreate_hint "$0" ;;
           *) echo "$dry" ;;
         esac
         exit 1
