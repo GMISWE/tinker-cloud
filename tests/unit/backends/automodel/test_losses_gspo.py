@@ -7,6 +7,7 @@ import torch
 
 from tinkercloud.training.backends.automodel.converter import coalesce, convert_request
 from tinkercloud.training.backends.automodel.losses import compute_loss
+from tinkercloud.training.backends.common.importance_ratio import RATIO_LOG_CLAMP
 from tinkercloud.training.core.loss_registry import clip_thresholds
 from tests.datums import rl_datum
 
@@ -79,3 +80,52 @@ def test_gspo_needs_a_marked_token_and_its_mask():
         convert_request([rl_datum([1, 2], [2, 3], [-1.0, -1.0], [1.0, 1.0])], "gspo")
     with pytest.raises(ValueError, match="not read: sequence_ratio_mask"):
         convert_request([rl_datum([1, 2], [2, 3], [-1.0, -1.0], [1.0, 1.0], sequence_ratio_mask=[1.0, 1.0])], "ppo")
+
+
+def _one_row(q_at_2, advantages, mask=(0.0, 1.0, 1.0, 1.0)):
+    """One gspo datum whose sampling logprobs are the model's own except q[2] = `q_at_2`; the loss, the
+    gradient of the embedding, and Tinker's reference loss and gradient on the same row."""
+    m = Toy(seed=4)
+    tokens, targets = [1, 2, 3, 4], [2, 3, 4, 5]
+    with torch.no_grad():
+        lp = reference_lp(m(torch.tensor([tokens])), torch.tensor([targets]))[0].tolist()
+    q = list(lp)
+    q[2] = q_at_2
+    b = coalesce([convert_request([rl_datum(tokens, targets, q, list(advantages), sequence_ratio_mask=list(mask))], "gspo")], 1)
+    low, high = clip_thresholds("gspo", None)
+    out = compute_loss(m(b.input_ids), b, clip=(low, high))
+    out.loss.backward()
+    return out, m.E.grad
+
+
+@pytest.mark.parametrize("q_at_2", [-math.inf, -1e30])   # what a sampler returns for a non-finite logprob; a finite q far below
+@pytest.mark.parametrize("advantages", [(0.0, 1.0, 1.0, 1.0), (1.0, 1.0, 1.0, 1.0), (-1.0, -1.0, -1.0, -1.0)])
+def test_gspo_clamps_a_sequence_log_ratio_past_the_clamp(q_at_2, advantages):
+    """Unclamped, the mean was inf: every gradient was NaN, and the loss NaN with A = 0 at a position, inf
+    with A < 0, and finite with every A > 0. The API accepts -inf in logprobs because the RL losses clamp it."""
+    out, grad = _one_row(q_at_2, advantages)
+    assert math.isfinite(float(out.loss)) and bool(torch.isfinite(grad).all())
+    assert float(out.seq_log_ratio[0]) == RATIO_LOG_CLAMP
+    assert float(out.seq_clipped[0]) == 1.0
+    assert out.clamped.tolist() == [3.0]   # the row's three marked positions carry the clamped ratio
+
+
+def test_a_sequence_log_ratio_within_the_clamp_is_tinkers_value():
+    """One token's log-ratio is past the clamp (25) but the row's mean (25 / 3) is not: a clamp of each
+    token's log-ratio before the mean would change Tinker's value here."""
+    m = Toy(seed=4)
+    with torch.no_grad():
+        lp = reference_lp(m(torch.tensor([[1, 2, 3, 4]])), torch.tensor([[2, 3, 4, 5]]))[0]
+    out, grad = _one_row(float(lp[2]) - 25.0, (0.0, 1.0, 1.0, 1.0))
+    assert float(out.seq_log_ratio[0]) == pytest.approx(25.0 / 3, abs=1e-4)
+    assert out.clamped.tolist() == [0.0]
+    m.E.grad = None
+    q = lp.detach().clone().double()
+    q[2] -= 25.0
+    low, high = clip_thresholds("gspo", None)
+    lp_live = reference_lp(m(torch.tensor([[1, 2, 3, 4]])), torch.tensor([[2, 3, 4, 5]]))[0]
+    ref_loss, ref_log_ratio, _ = tinker_gspo(lp_live, q, torch.tensor([0.0, 1.0, 1.0, 1.0], dtype=torch.float64),
+                                             torch.tensor([0.0, 1.0, 1.0, 1.0]), low, high)
+    ref_loss.backward()
+    assert math.isclose(float(out.loss), float(ref_loss), rel_tol=1e-5, abs_tol=1e-6)
+    assert torch.allclose(grad, m.E.grad, rtol=1e-4, atol=1e-6)
