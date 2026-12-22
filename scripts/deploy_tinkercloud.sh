@@ -618,10 +618,10 @@ fi
 # before setup replaces its code and packages and step 5 its Ray head. A RUN_SERVER=0 profile runs
 # no server.
 if [ "$RUN_SERVER" = 1 ]; then
-  api_key_ready "$API_KEY_FILE"
   # from the bundle: the setup has not put the script in place yet
   EX "set -o pipefail; tar xzOf /tmp/code.tar.gz tinker-cloud/scripts/lib/state_server.sh | bash -s start $STATE_DIR > /dev/null" || {
     echo "ERROR: the state server did not start in the target (or the exec failed); a server that runs there still serves"; exit 1; }
+  api_key_ready "$API_KEY_FILE"
   EX "$SERVER_STOP"
 fi
 echo "==> [4/6] running in-container setup (profile=$PROFILE)"

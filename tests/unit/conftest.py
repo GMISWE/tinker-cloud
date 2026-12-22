@@ -7,7 +7,19 @@ from pathlib import Path
 import pytest
 
 
-@pytest.fixture(scope="session", autouse=True)
+# the directories and files of tests/unit whose tests start server processes
+START_SERVERS = {"engine", "gateway", "test_env_config.py", "test_rotate_readiness_marker.py",
+                 "test_single_process_stop.py", "test_state.py"}
+
+
+@pytest.fixture(autouse=True)
+def state_server_where_servers_start(request):
+    """The other tests also run where state_server.sh cannot: on Linux arm64, or without a network."""
+    if request.path.relative_to(Path(__file__).parent).parts[0] in START_SERVERS:
+        request.getfixturevalue("state_server")
+
+
+@pytest.fixture(scope="session")
 def state_server():
     """One state server for the suite, named in the environment every test's server process inherits."""
     script = str(Path(__file__).resolve().parents[2] / "scripts/lib/state_server.sh")
