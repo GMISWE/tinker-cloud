@@ -37,23 +37,28 @@ against this server, install one of the releases marked ✅.
 The row for 0.43.0, which came out on 2026-12-09, was added on 2026-12-16. It was run twice. One run is at `ae2918f`,
 so it compares with the other rows (359 tests). The other is on `main` at `97a1716`, which has 427 conformance tests.
 
-| `tinker` | Result |
-| --- | --- |
-| 0.43.0, newest on PyPI on 2026-12-16 | ✅ 359 passed at `ae2918f`; ✅ 427 passed on `main` at `97a1716` |
-| 0.42.0 | ✅ 359 passed |
-| 0.41.0 | ✅ 359 passed |
-| 0.40.1 | ✅ 359 passed |
-| 0.40.0 | ✅ 359 passed |
-| 0.39.2 | ✅ 359 passed |
-| 0.39.1 | ✅ 359 passed |
-| 0.39.0 | ✅ 359 passed |
-| 0.38.0, the oldest supported (`tests/conformance/SDK_MIN`) | ✅ 359 passed |
-| 0.37.0 | ⛔ 43 failed, 316 passed; the version test is one of the 43 |
+| `tinker` | Result | Fork branch |
+| --- | --- | --- |
+| 0.43.0, newest on PyPI on 2026-12-16 | ✅ 359 passed at `ae2918f`; ✅ 427 passed on `main` at `97a1716` | [`sdk/0.43.0`](https://github.com/GMISWE/tinker_gmi/tree/sdk/0.43.0) |
+| 0.42.0 | ✅ 359 passed | [`sdk/0.42.0`](https://github.com/GMISWE/tinker_gmi/tree/sdk/0.42.0) |
+| 0.41.0 | ✅ 359 passed | [`sdk/0.41.0`](https://github.com/GMISWE/tinker_gmi/tree/sdk/0.41.0) |
+| 0.40.1 | ✅ 359 passed | [`sdk/0.40.1`](https://github.com/GMISWE/tinker_gmi/tree/sdk/0.40.1) |
+| 0.40.0 | ✅ 359 passed | [`sdk/0.40.0`](https://github.com/GMISWE/tinker_gmi/tree/sdk/0.40.0) |
+| 0.39.2 | ✅ 359 passed | [`sdk/0.39.2`](https://github.com/GMISWE/tinker_gmi/tree/sdk/0.39.2) |
+| 0.39.1 | ✅ 359 passed | [`sdk/0.39.1`](https://github.com/GMISWE/tinker_gmi/tree/sdk/0.39.1) |
+| 0.39.0 | ✅ 359 passed | [`sdk/0.39.0`](https://github.com/GMISWE/tinker_gmi/tree/sdk/0.39.0) |
+| 0.38.0, the oldest supported (`tests/conformance/SDK_MIN`) | ✅ 359 passed | [`sdk/0.38.0`](https://github.com/GMISWE/tinker_gmi/tree/sdk/0.38.0) |
+| 0.37.0 | ⛔ 43 failed, 316 passed; the version test is one of the 43 | none |
 
 Releases older than 0.37.0 were not run for this reading.
 
 - **What the result covers.** The server's own code on the `fake` backend, which every backend shares. No GPU backend is
   read against a particular SDK release, so a backend column below does not say which release it was run with.
+- **Fork branches.** `GMISWE/tinker_gmi` keeps one branch for each release marked ✅: that release's source and one
+  commit, which adds an optional `loss_fn_outputs` to `OptimStepResponse` for a backend that returns the per-sample
+  outputs with the optimizer step. The results above were read with the PyPI packages, not with these branches.
+  From 0.39.1 the SDK holds a Rust extension, so installing a branch builds it and needs a Rust toolchain.
+  `scripts/deploy_tinkercloud.sh` bundles no Rust source: its `TINKER_GMI_REF` takes `sdk/0.38.0` or `sdk/0.39.0`.
 - **Protobuf runtime.** From 0.40.0 the SDK ships a `tinker_public.proto` that differs from the server's copy in
   `training/proto`. A process that imports both fails under the default C protobuf runtime: 0.41.0 on it gives 5
   collection errors, `duplicate file name tinker_public.proto`. The rows from 0.40.0 up were read with
@@ -61,7 +66,7 @@ Releases older than 0.37.0 were not run for this reading.
   the default runtime.
 - **Keeping it current.** CI reads the oldest supported release and the newest on PyPI on every pull request. Another
   release gets its row by hand: install it alone under those pins, run `python -m pytest tests/conformance` with
-  `NUM_GPUS=1`, and add the row with the commit and the date of the reading.
+  `NUM_GPUS=1`, add the row with the commit and the date of the reading, and push its `sdk/<version>` branch.
 
 ### Training
 
