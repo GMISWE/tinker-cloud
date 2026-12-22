@@ -33,7 +33,10 @@ def assert_refuses(process, url, tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize("url", [None, "redis://:hunter2@127.0.0.1:1", "hunter2"])
+@pytest.mark.parametrize("url", [
+    None, "redis://:hunter2@127.0.0.1:1", "hunter2",
+    "redis+unix:///nowhere?protocol=resp2?pass=hunter2",   # `?` where `&` belongs: the client's error quotes the rest
+])
 @pytest.mark.parametrize("process", ENTRY_POINTS)
 def test_an_entry_point_refuses_to_start_without_the_state_server(process, url, tmp_path):
     """Catches an entry point that starts anyway, and fails at the first request that needs the state; one that
