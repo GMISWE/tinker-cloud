@@ -13,6 +13,7 @@ from ..api import create_app
 from ..config import TrainingConfig, load_config, set_config
 from ..gateway.signal_free_server import on_stop_signals, signal_free_server
 from ..gateway.sockets import SocketBusy, bind_engine_socket
+from ..state import require_state
 from ..storage.engine_dir import EngineDir, EngineDirRefused
 from .register import RegisterClient
 
@@ -34,6 +35,7 @@ def main(argv=None) -> None:
     config = config.replace(("engine", "ray_local"), True)   # an engine is its own Ray head
     if config.engine.ray_temp_dir is None:
         config = config.replace(("engine", "ray_temp_dir"), f"/tmp/ray-{name}")
+    require_state(config.storage, f"engine {name}")
 
     try:
         own = EngineDir(config.storage, name, config.one_engine())   # before the socket: a refused start never registers

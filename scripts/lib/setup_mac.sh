@@ -3,13 +3,13 @@
 # /tmp/code.tar.gz. No container: the environment is a uv venv, and everything lives under one directory.
 #
 #   MAC_DIR=<dir> bash setup_mac.sh          build or update the environment
-#   MAC_DIR=<dir> bash setup_mac.sh check    only say whether this host can hold one; changes nothing
+#   MAC_DIR=<dir> bash setup_mac.sh check    only say whether this host can hold one, and start its state server
 #
 #   <dir>/tinker-cloud  the server tree (run as `PYTHONPATH=<dir>/tinker-cloud python -m training`)
 #   <dir>/tinker_gmi, <dir>/tinker-cookbook   the SDK and the cookbook, installed editable
 #   <dir>/.venv         Python 3.12: .github/server-requirements-macos.txt (the server's packages and MLX),
 #                       then the SDK's and the cookbook's requirements under that file's pins
-#   <dir>/data          metadata/ and checkpoints/, for METADATA_DIR and TINKERCLOUD_CHECKPOINT_BASE
+#   <dir>/data          metadata/ and checkpoints/, for METADATA_DIR and TINKERCLOUD_CHECKPOINT_BASE; state/, the state server's
 set -euo pipefail
 dir=${MAC_DIR:?setup_mac.sh needs MAC_DIR, the directory the environment lives in}
 [ "$(uname -sm)" = "Darwin arm64" ] || { echo "ERROR: setup_mac.sh runs on an Apple Silicon Mac; this host is $(uname -sm)"; exit 1; }
@@ -18,6 +18,8 @@ PATH=$HOME/.local/bin:/opt/homebrew/bin:$PATH
 command -v uv > /dev/null || { echo "ERROR: no uv on this Mac; install it (https://docs.astral.sh/uv/)"; exit 1; }
 # the deploy's health probe runs python3 on this Mac; without the command line tools /usr/bin/python3 is a stub that fails
 python3 -c '' 2> /dev/null || { echo "ERROR: no working python3 on this Mac (xcode-select --install)"; exit 1; }
+# the state server, started by the bundle's own script before the old API server stops; it names what is missing
+mkdir -p "$dir" && (cd "$dir" && tar xzOf /tmp/code.tar.gz tinker-cloud/scripts/lib/state_server.sh | bash -s start data/state > /dev/null)
 [ "${1:-}" != check ] || exit 0
 
 mkdir -p "$dir/data/metadata" "$dir/data/checkpoints"

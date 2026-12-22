@@ -48,7 +48,7 @@ mv /tmp/tinker-cloud/tests /app/tests
 [ -d /tmp/tinker-cloud/gates ] && mv /tmp/tinker-cloud/gates /app/gates
 # always in the bundle: a missing one is a broken bundle
 mkdir -p /app/scripts/lib && mv /tmp/tinker-cloud/scripts/gates /app/scripts/gates
-mv /tmp/tinker-cloud/scripts/lib/{pinned_checkout,nemo_rl_env}.sh /app/scripts/lib/
+mv /tmp/tinker-cloud/scripts/lib/{pinned_checkout,nemo_rl_env,state_server}.sh /app/scripts/lib/
 
 if [ "$PROFILE" = automodel ]; then
   # The image's Automodel source checkout (an editable install) moves to the pinned fork commit;
@@ -167,7 +167,7 @@ SETUPTOOLS_SCM_PRETEND_VERSION=${SETUPTOOLS_SCM_PRETEND_VERSION:-0.1.0} \
 $PIP install -q distro pyqwest orjson 'zstandard>=0.24' 'protobuf>=4.21' click \
   chz termcolor blobfile tiktoken cloudpickle rich anyio \
   'httpx[http2]' sympy pylatexenc math-verify pytest-timeout \
-  sniffio 'pyrage>=1.4.0' 'tml-renderers>=0.4.0' 'aiohttp==3.14.5'
+  sniffio 'pyrage>=1.4.0' 'tml-renderers>=0.4.0' 'aiohttp==3.14.5' 'tinkercloud-state-client==0.1.0'
 # every requirement the SDK and the cookbook declare is installed; names only,
 # the image pins its own versions. A new upstream dependency stops setup here,
 # named, instead of as an import traceback later.

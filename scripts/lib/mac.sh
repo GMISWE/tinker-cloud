@@ -14,7 +14,7 @@ EX_TIMEOUT() { timeout "$1" ssh -o BatchMode=yes "$MAC_HOST" "bash -c $(printf '
 
 # mac_setup <setup_mac.sh>: stops a running server, then replaces the code and brings the venv up to date.
 # The deploy copied the bundle to /tmp/code.tar.gz before this. A host the setup refuses (not an Apple
-# Silicon Mac, no uv, no python3) is refused before the stop: its server, if it runs one, keeps running.
+# Silicon Mac, no uv, no python3, no valkey) is refused before the stop: its server, if it runs one, keeps running.
 mac_setup() {
   CP "$1" /tmp/setup_mac.sh \
     && EX "MAC_DIR=$MAC_DIR bash /tmp/setup_mac.sh check" \
@@ -28,6 +28,7 @@ mac_setup() {
 mac_server_boot() {
   printf '%s\n' \
     "cd $MAC_DIR || exit 1" \
+    'TINKERCLOUD_STATE_URL=$(bash tinker-cloud/scripts/lib/state_server.sh start data/state) || exit 1; export TINKERCLOUD_STATE_URL' \
     "export TRAINING_HOST=127.0.0.1 TRAINING_PORT=$API_PORT TINKERCLOUD_BACKEND=$(printf '%q' "$1")" \
     "export TINKER_API_KEY=$DEV_API_KEY METADATA_DIR=\$PWD/data/metadata TINKERCLOUD_CHECKPOINT_BASE=\$PWD/data/checkpoints" \
     "export PYTHONPATH=\$PWD/tinker-cloud PYTHONUNBUFFERED=1" \

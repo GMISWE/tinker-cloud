@@ -24,7 +24,9 @@ MAC_HOST=my-mac ./scripts/deploy_tinkercloud.sh --source git --profile mlx --tar
 ```
 
 The server itself is `python -m training [--backend miles|nemo_rl|...]`; the deploy script runs it
-behind a Ray head. Its settings: [configuration.md](configuration.md).
+behind a Ray head. Its settings: [configuration.md](configuration.md). It needs the state server (Valkey), which the
+deploy starts beside it with `scripts/lib/state_server.sh`: data and unix socket in the target's `/data/state` (on a Mac
+`MAC_DIR/data/state`). A redeploy and `scripts/pod_rotate_server.sh` leave it running.
 
 Common knobs:
 
@@ -37,7 +39,7 @@ Common knobs:
 | `TINKER_CLOUD_REF`, `RL_REF`, `TINKER_GMI_REF`, `COOKBOOK_REF` | Pinned git refs, default `main`, for `RL_REF` `001-dual-backend-support` (`*_REPO` to override URLs) |
 | `KUBECONFIG`, `NS`, `POD`, `NODE` | k8s target placement: kubeconfig path, namespace, pod name, node name. `KUBECONFIG` and `NS` are required, and `DEFAULT_NODE` is the node when `NODE` is unset: each from the env, or from the site file `TINKERCLOUD_SITE` (default `~/.config/tinkercloud/site.env`, shell assignments, kept out of the repository), which may also set `TUNNEL_HINT`, the command the scripts name when the API server refuses the connection. Every pod script reads them the same way (`scripts/lib/cluster.sh`) |
 | `SLURM_CLUSTER` | slurm target: the cluster file (YAML). Required keys `login` (the command that hands a script to a POSIX shell on a login node, e.g. `ssh login1`), `data_dir` (must exist on the compute nodes), `squash_dir` (the image cache), `time_limit` (quoted); optional `partition`, `account`, `hf_cache_dir`, `registry_credentials` (an enroot netrc; absent, the user's own enroot config on the node). Reading it needs `python3` with PyYAML on this machine. The job takes its node whole and is named `POD`; `scripts/lib/slurm.sh` holds the details |
-| `MAC_HOST`, `MAC_DIR` | mac target: the Mac's ssh host, and the directory there that holds the code, the uv venv, the data and `server.log` (default `tinkercloud`, under the ssh user's home). The Mac needs `uv` and `python3`. The server listens on `127.0.0.1:8000` of the Mac with the public `tml-dev-key`; `API_KEY_FILE` is refused. Every deploy replaces the code and restarts the server it started (`server.pid` there names it); a deploy is refused while another process answers on the port; `scripts/lib/mac.sh` holds the details |
+| `MAC_HOST`, `MAC_DIR` | mac target: the Mac's ssh host, and the directory there that holds the code, the uv venv, the data and `server.log` (default `tinkercloud`, under the ssh user's home). The Mac needs `uv`, `python3` and `valkey` (`brew install valkey`). The server listens on `127.0.0.1:8000` of the Mac with the public `tml-dev-key`; `API_KEY_FILE` is refused. Every deploy replaces the code and restarts the server it started (`server.pid` there names it); a deploy is refused while another process answers on the port; `scripts/lib/mac.sh` holds the details |
 | `CONTAINER`, `DATA_DIR`, `DOCKER` | docker target: container name, host data dir mounted at `/data`, docker command (`DOCKER="sg docker -c"` if your shell lacks the docker group) |
 
 k8s note: `GPUS` must fit the node's *unallocated* `nvidia.com/gpu` (idle pods

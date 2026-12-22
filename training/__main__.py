@@ -17,12 +17,14 @@ from .engine.__main__ import serve as serve_engine
 from .gateway.app import build_faces
 from .gateway.serve import GatewayServers, preflight
 from .gateway.sockets import SocketBusy, bind_engine_socket, bind_tcp_socket, bind_unix_socket
+from .state import require_state
 from .storage.engine_dir import EngineDir, EngineDirRefused
 
 
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(prog="python -m training", description="TinkerCloud training API")
     config, _ = load_config(parser, ["backend", "server"], argv)
+    require_state(config.storage, "training")
     metadata_dir = config.storage.metadata_dir
     metadata_dir.mkdir(parents=True, exist_ok=True)
     name = config.engine.name or config.backend.backend_type   # the single process's engine: its backend's name

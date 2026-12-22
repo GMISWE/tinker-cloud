@@ -65,7 +65,7 @@
 #           until its job is cancelled (`scancel`).
 #   mac     An Apple Silicon Mac reached over ssh, profile mlx only. No container. Env: MAC_HOST (the ssh
 #           host), MAC_DIR (the directory on the Mac that holds the code, the venv and the data; default
-#           tinkercloud, under the ssh user's home). The Mac needs uv and python3. Every deploy replaces the code,
+#           tinkercloud, under the ssh user's home). The Mac needs uv, python3 and valkey. Every deploy replaces the code,
 #           brings the venv up to date and restarts the server, with or without --code-only. The server
 #           listens on 127.0.0.1 only: nothing on a Mac stands between its port and the network. Only the
 #           server MAC_DIR/server.pid names is stopped; a deploy is refused while another process answers
@@ -102,7 +102,7 @@ done
 # Sets per-profile DEFAULTS; every one is overridable by the same-named env var.
 # shellcheck source=scripts/lib/cluster.sh
 # shellcheck disable=SC1091  # sourced by path at run time: KUBECONFIG, NS, DEFAULT_NODE
-CLUSTER_SETTINGS_LATER=1 . "$SCRIPT_DIR/lib/cluster.sh"   # KUBECONFIG, NS, DEFAULT_NODE, require_cluster_settings, require_tunnel, kx, EX, EX_TIMEOUT, pod_cmd, ray_head, TRUST_DOMAIN_LABEL, SERVER_PATTERN, SERVER_STOP, API_PORT, HF_TOKEN_POD_FILE, HF_TOKEN_CHECK, secret_write, DEV_API_KEY, API_KEY_POD_FILE, api_key_file_check, api_key_ready, server_boot, SERVER_BOOT_TIMEOUT, SERVER_HEALTH, pod_memory_request, recreate_hint
+CLUSTER_SETTINGS_LATER=1 . "$SCRIPT_DIR/lib/cluster.sh"   # KUBECONFIG, NS, DEFAULT_NODE, require_cluster_settings, require_tunnel, kx, EX, EX_TIMEOUT, pod_cmd, ray_head, TRUST_DOMAIN_LABEL, SERVER_PATTERN, SERVER_STOP, API_PORT, HF_TOKEN_POD_FILE, HF_TOKEN_CHECK, secret_write, DEV_API_KEY, API_KEY_POD_FILE, api_key_file_check, api_key_ready, server_boot, SERVER_BOOT_TIMEOUT, SERVER_HEALTH, STATE_DIR, pod_memory_request, recreate_hint
 [ "$TARGET" != k8s ] || require_cluster_settings   # the other targets use no cluster
 BACKEND_ENV=()   # backend knobs as KEY=VAL, exported to the server process (step 6)
 CONTAINER_USER=  # uid the container runs as; blank keeps the image's default user
@@ -532,7 +532,7 @@ elif [ "$SOURCE" = git ]; then
   [ -n "$EXTRA_TAR_PATHS" ] && { echo "ERROR: --profile megatron_bridge needs --source dev (bionemo-recipes submodule)"; exit 1; }
   echo "    cloning: tinker-cloud@$TINKER_CLOUD_REF RL@$RL_REF tinker_gmi@$TINKER_GMI_REF tinker-cookbook@$COOKBOOK_REF"
   git clone -q --depth 1 --branch "$TINKER_CLOUD_REF" "$TINKER_CLOUD_REPO" "$TMP/src/tinker-cloud"
-  [ -f "$TMP/src/tinker-cloud/scripts/lib/nemo_rl_env.sh" ] || {
+  [ -f "$TMP/src/tinker-cloud/scripts/lib/state_server.sh" ] || {
     echo "ERROR: tinker-cloud@$TINKER_CLOUD_REF is older than this deploy script's bundle layout; deploy it with its own scripts/deploy_tinkercloud.sh"; exit 1; }
   git clone -q --depth 1 --branch "$RL_REF"           "$RL_REPO"           "$TMP/src/RL"
   git clone -q --depth 1 --branch "$TINKER_GMI_REF"   "$TINKER_GMI_REPO"   "$TMP/src/tinker_gmi"
@@ -546,6 +546,7 @@ tar -C "$SRC" -czf "$TMP/code.tar.gz" \
   --exclude='.venv' --exclude='tinker-cookbook/attic' \
   tinker-cloud/training tinker-cloud/tests tinker-cloud/gates tinker-cloud/pyproject.toml \
   tinker-cloud/scripts/gates tinker-cloud/scripts/lib/pinned_checkout.sh tinker-cloud/scripts/lib/nemo_rl_env.sh \
+  tinker-cloud/scripts/lib/state_server.sh \
   RL/nemo_rl \
   tinker_gmi/src tinker_gmi/pyproject.toml tinker_gmi/README.md \
   tinker-cookbook/tinker_cookbook tinker-cookbook/pyproject.toml tinker-cookbook/README.md \
@@ -618,6 +619,9 @@ fi
 # no server.
 if [ "$RUN_SERVER" = 1 ]; then
   api_key_ready "$API_KEY_FILE"
+  # from the bundle: the setup has not put the script in place yet
+  EX "set -o pipefail; tar xzOf /tmp/code.tar.gz tinker-cloud/scripts/lib/state_server.sh | bash -s start $STATE_DIR > /dev/null" || {
+    echo "ERROR: the state server did not start in the target (or the exec failed); a server that runs there still serves"; exit 1; }
   EX "$SERVER_STOP"
 fi
 echo "==> [4/6] running in-container setup (profile=$PROFILE)"

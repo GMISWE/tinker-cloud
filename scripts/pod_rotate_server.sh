@@ -25,7 +25,7 @@ fi
 EXTRA_ENV+=("$@")
 
 # shellcheck source=scripts/lib/cluster.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/cluster.sh"   # KUBECONFIG, NS, require_tunnel, EX, EX_TIMEOUT, ray_head, SERVER_STOP, API_PORT, HF_TOKEN_POD_FILE, HF_TOKEN_CHECK, api_key_ready, ex_long_idle, SETUP_RUN, server_boot, SERVER_BOOT_TIMEOUT, SERVER_HEALTH
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/cluster.sh"   # KUBECONFIG, NS, require_tunnel, EX, EX_TIMEOUT, ray_head, SERVER_STOP, API_PORT, HF_TOKEN_POD_FILE, HF_TOKEN_CHECK, api_key_ready, ex_long_idle, SETUP_RUN, server_boot, SERVER_BOOT_TIMEOUT, SERVER_HEALTH, STATE_SERVER, STATE_DIR
 require_tunnel
 # no defaults: a default pod or backend boots the wrong server on the right pod
 POD="${POD:?set POD (scripts/pod_state.sh lists the pods)}"
@@ -42,6 +42,8 @@ ex_long_idle "$SETUP_RUN"   # a deploy's setup may still replace the packages th
 # no .run file: this pod's setup was not detached. One without a status: it was killed
 EX "[ ! -e /tmp/$SETUP_RUN.run ] || grep -qsx 0 /tmp/$SETUP_RUN.rc" || {
   echo "ERROR: the last setup on $POD did not end well (/tmp/$SETUP_RUN.log there), so its packages may be half installed; run the deploy again"; exit 1; }
+EX "bash $STATE_SERVER start $STATE_DIR > /dev/null" \
+  || { echo "ERROR: the state server of $POD did not start (or the exec failed). If $STATE_SERVER is missing there, redeploy it: scripts/deploy_tinkercloud.sh --profile <backend> --code-only"; exit 1; }
 api_key_ready "${API_KEY_FILE:-}"
 
 # 1. kill the server (own exec)

@@ -60,6 +60,7 @@ The tables below are generated from the config models: change a field's descript
 |---|---|---|---|
 | `METADATA_DIR` |  | `/data/metadata` | The gateway's sessions and engines DBs; each engine's futures DB and its training-run and checkpoint records under engines/<name>/ (an engine of a one-engine deployment moves the ones an earlier release left at the root there) |
 | `TINKERCLOUD_CHECKPOINT_BASE` |  | `/data/checkpoints` | Root of every model's checkpoints (`<model>/{weights,sampler_weights,external_weights}/<name>/`) and native area (`<model>/native/`) |
+| `TINKERCLOUD_STATE_URL` |  | unset | The state server (Valkey) the gateway and every engine connect to; neither starts without it. `scripts/lib/state_server.sh start <dir>` starts one and prints this value |
 
 ### Ray cluster configuration (`ray`)
 

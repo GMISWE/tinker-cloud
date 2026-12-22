@@ -1,7 +1,23 @@
 import hmac
+import shutil
 import subprocess
+import tempfile
+from pathlib import Path
 
 import pytest
+
+
+@pytest.fixture(scope="session", autouse=True)
+def state_server():
+    """One state server for the suite, named in the environment every test's server process inherits."""
+    script = str(Path(__file__).resolve().parents[2] / "scripts/lib/state_server.sh")
+    directory = tempfile.mkdtemp(prefix="tcstate", dir="/tmp")   # a unix socket's path is short
+    url = subprocess.run([script, "start", directory], check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TINKERCLOUD_STATE_URL", url)
+        yield url
+    subprocess.run([script, "stop", directory], check=True)
+    shutil.rmtree(directory)
 
 
 @pytest.fixture

@@ -35,7 +35,9 @@ case_is "EX hands bash the script as one word" "$(bash -c "$script")" "$(EX "$sc
 
 # --- the boot command, run against a stand-in for the Mac's directory ------------------------------------------
 MAC_DIR="$T/mac-dir"
-mkdir -p "$MAC_DIR/.venv/bin" "$MAC_DIR/tinker-cloud/training"
+mkdir -p "$MAC_DIR/.venv/bin" "$MAC_DIR/tinker-cloud/training" "$MAC_DIR/tinker-cloud/scripts/lib"
+# the state server's script: `start <dir>` prints a URL, or fails when NO_STATE is set
+printf '%s\n' '[ -z "${NO_STATE:-}" ] || exit 1' 'echo "url-of-$1-$PWD/$2"' > "$MAC_DIR/tinker-cloud/scripts/lib/state_server.sh"
 ln -s "$(command -v python3)" "$MAC_DIR/.venv/bin/python"
 cat > "$MAC_DIR/tinker-cloud/training/__main__.py" <<'PY'
 import os, signal, time
@@ -62,6 +64,8 @@ case_is "  on the port the health probe asks" "$API_PORT" "$(env_of TRAINING_POR
 case_is "  with the backend the profile names" mlx "$(env_of TINKERCLOUD_BACKEND)"
 # catches: data paths left relative, which the server would resolve against whatever directory it runs in
 case_is "  with its metadata under the Mac's directory" "$MAC_DIR/data/metadata" "$(env_of METADATA_DIR)"
+# catches: a server left to refuse its start, since nothing named the state server
+case_is "  and the state server started under the same directory" "url-of-start-$MAC_DIR/data/state" "$(env_of TINKERCLOUD_STATE_URL)"
 case_is "  and its checkpoints" "$MAC_DIR/data/checkpoints" "$(env_of TINKERCLOUD_CHECKPOINT_BASE)"
 # catches: a boot that records no pid, or another process's. The next deploy's stop then leaves the server
 # running, and refuses the deploy on its port.
@@ -111,6 +115,9 @@ mkdir "$T/nopy"; printf '#!/bin/sh\nexit 1\n' > "$T/nopy/python3"; chmod +x "$T/
 out=$(PATH=$T/nopy:$PATH EX "$(mac_server_stop)" 2>&1); rc=$?
 case_is "a probe that cannot run fails the stop" "1 1" "$rc $(grep -c 'could not probe' <<< "$out")"
 
+# catches: a boot that goes on when the state server did not start
+out=$(NO_STATE=1 EX "$(mac_server_boot mlx)" 2>&1); rc=$?
+case_is "a state server that does not start stops the boot" "1 0" "$rc $(find "$MAC_DIR" -name server.pid | wc -l)"
 # catches: a boot that goes on after a failed cd and starts whatever .venv the home directory holds
 MAC_DIR="$T/absent"
 before=$(pgrep -f "$SERVER_PATTERN")
