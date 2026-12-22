@@ -388,9 +388,9 @@ $(for kv in "${TARGET_ENV[@]}"; do printf '    - {name: %s, value: "%s"}\n' "${k
 EOF
     CREATED=$(kx get pod "$POD" --ignore-not-found -o jsonpath='{.metadata.creationTimestamp}')
     if [ -n "$CREATED" ]; then
-      check_pod_caps
       # the API server updates a pod's image in place and refuses a change to most other fields with a diff of
-      # the whole spec ("pod updates may not change fields", Kubernetes' ValidatePodUpdate); a dry run asks first,
+      # the whole spec ("pod updates may not change fields", Kubernetes' ValidatePodUpdate); a dry run asks first (a
+      # missing capability is such a change too),
       # so the deploy says what to do instead. Any other failure (RBAC, a dropped tunnel) prints as it came.
       dry=$(kubectl apply --dry-run=server -f "$TMP/pod.yaml" 2>&1) || {
         case "$dry" in

@@ -39,7 +39,7 @@ set -euo pipefail
 # shellcheck source=scripts/lib/cluster.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/cluster.sh"   # KUBECONFIG, NS, kx, require_tunnel, refuse_if_gpus_busy, EX_TIMEOUT, ray_head, SERVER_STOP
 # shellcheck source=scripts/lib/run_tree.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/run_tree.sh"   # run_tree, tree_commit
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/run_tree.sh"   # run_tree, tree_commit, require_checkout
 POD="${1:-tinkercloud-nemorl}"; shift || true
 if [ $# -eq 0 ]; then
   set -- tests/unit tests/conformance -q -p no:cacheprovider
@@ -79,6 +79,7 @@ on_exit() {
 trap on_exit EXIT
 # after the trap: a TREE that is no directory is a run that stopped, and logs so
 ROOT="$(cd "${TREE:-$(dirname "$0")/..}" && pwd)"
+require_checkout "$ROOT"
 require_tunnel
 
 # GPU suites start their own head, so none may run; a state that cannot be read stops the run.
