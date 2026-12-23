@@ -84,7 +84,7 @@ _RECORD_DIRS = ("training_runs", "checkpoints")
 class StorageConfig(EnvConfig):
     """Storage configuration."""
 
-    metadata_dir: Path = Field(default=Path("/data/metadata"), description="The gateway's sessions and engines DBs; each engine's futures DB under engines/<name>/. An engine "
+    metadata_dir: Path = Field(default=Path("/data/metadata"), description="The gateway's engines DB; each engine's futures DB under engines/<name>/. An engine "
                                   "start copies the training-run and checkpoint records an earlier release kept as files there, "
                                   "or, in a one-engine deployment, at the root, into the state server")
     checkpoint_base: Path = Field(default=Path("/data/checkpoints"),
@@ -93,7 +93,7 @@ class StorageConfig(EnvConfig):
     futures_db_name: str = Field(default="futures.db", description="SQLite database filename")
     max_future_age_hours: int = Field(default=24, description="Maximum age for futures before cleanup")
     state_url: Optional[str] = Field(default=None, description="The state server (Valkey) the gateway and every engine connect to; it holds "
-                                     "the training runs and checkpoints, and neither starts without it. `scripts/lib/state_server.sh start <dir>` starts one and prints this value")
+                                     "the sessions, samplers, models, training runs and checkpoints, and neither starts without it. `scripts/lib/state_server.sh start <dir>` starts one and prints this value")
 
     ENV = {"metadata_dir": "METADATA_DIR", "checkpoint_base": "TINKERCLOUD_CHECKPOINT_BASE", "state_url": "TINKERCLOUD_STATE_URL"}
 
@@ -110,7 +110,7 @@ class StorageConfig(EnvConfig):
 
     def engine_dir(self, name: str) -> Path:
         """Engine `name`'s own state: its futures store, and the records an earlier release kept as files. The
-        gateway's files (`sessions.db`, `engines.db`) stay at `metadata_dir`."""
+        gateway's file (`engines.db`) stays at `metadata_dir`."""
         return self.metadata_dir / "engines" / valid_engine_name(name)   # a name is a path segment
 
     def legacy_engine_files(self) -> List[Path]:

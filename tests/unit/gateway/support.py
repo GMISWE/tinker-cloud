@@ -2,6 +2,7 @@
 import asyncio
 import contextlib
 import os
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -11,7 +12,7 @@ import uvicorn
 from training.config import EngineEntry, EnginesTable, TrainingConfig
 from training.gateway.app import build_faces
 from training.gateway.registry import Registry
-from training.gateway.sessions import SessionStore
+from .sync_store import SessionStore
 from training.gateway.sockets import bind_unix_socket
 
 API_KEY = "gw-test-key"
@@ -46,6 +47,7 @@ class RecordingEngine:
     def __init__(self) -> None:
         self.requests: List[Dict[str, Any]] = []
         self.model_ids: List[str] = []
+        self.now = lambda: datetime.now(timezone.utc)   # /health's timestamp
         self.created_at: Dict[str, str] = {}   # what /health reports as model_created_at
         self.target: Dict[str, Any] = {"model_id": MODEL, "pinned_version": 3, "base_model": "fake/tiny"}
         self.gone: set = set()
@@ -90,6 +92,7 @@ class RecordingEngine:
             await _json(send, 200, {"status": "healthy", "version": "t", "ray_initialized": False,
                                     "active_training_clients": len(self.model_ids),
                                     "model_ids": list(self.model_ids) if keyed else None,
+                                    "timestamp": self.now().isoformat(),
                                     "model_created_at": dict(self.created_at) if keyed else None, "futures_count": 0})
         elif path == "/api/v1/resolve_sampler_target":
             await _json(send, 200, self.target)
@@ -139,18 +142,19 @@ async def serve_uds(app, path: str):
 class Harness:
     """A gateway (one client variant) over an in-memory registry and store, an engine on a socket, and HTTP clients for both faces."""
 
-    def __init__(self, tmp: str, client: str = "aiohttp", store: Optional[SessionStore] = None,
+    def __init__(self, tmp: str, client: str = "aiohttp",
                  engines: Optional[EnginesTable] = ONE_ENGINE, registry: Optional[Registry] = None,
                  session_timeout_s: float = -1, session_reap_interval_s: float = 60.0, storage: Optional[dict] = None, **gateway: Any) -> None:
         """`registry`: one that already holds rows, as engines.db does when the gateway restarts."""
         self.tmp = tmp
         self.registry = registry if registry is not None else Registry()
-        self.store = store if store is not None else SessionStore(None)
+        self.store = SessionStore()
         self.cfg = config(client, engines, session_timeout_s, session_reap_interval_s,
                           {"metadata_dir": os.path.join(tmp, "meta"), **(storage or {})}, **gateway)
-        faces = build_faces(self.cfg, self.registry, self.store)
+        faces = build_faces(self.cfg, self.registry)
         self.app = faces.sdk
         self.gateway = self.app.state.gateway
+        self.store.claims = self.gateway._claims
         self.sdk = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://gateway", timeout=30)
         self.control = httpx.AsyncClient(transport=httpx.ASGITransport(app=faces.control), base_url="http://gateway",
                                          headers={"X-API-Key": API_KEY})   # engines hold the key too
@@ -181,6 +185,16 @@ class Harness:
         r = await self.post_json("/api/v1/create_session", {"tags": [], "user_metadata": {}, "sdk_version": "t"})
         assert r.status_code == 200, r.text
         return r.json()["session_id"]
+
+    def count_calls(self) -> List[int]:
+        """[how many calls this gateway sends to the state server from now on]"""
+        calls, send = [0], self.gateway.store._state._sent
+
+        async def counted(call):
+            calls[0] += 1
+            return await send(call)
+        self.gateway.store._state._sent = counted
+        return calls
 
     async def close(self) -> None:
         await self.sdk.aclose()

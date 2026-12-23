@@ -12,7 +12,6 @@ from tinkercloud.training.models.requests import LOCAL_OWNER
 from training.gateway import records as gateway_records
 from training.gateway.app import build_faces
 from training.gateway.registry import Registry
-from training.gateway.sessions import SessionStore
 
 from .support import API_KEY, config
 
@@ -23,7 +22,7 @@ W, S, E = CheckpointKind.WEIGHTS, CheckpointKind.SAMPLER_WEIGHTS, CheckpointKind
 
 @pytest.fixture
 def client(store):
-    faces = build_faces(config(storage={"checkpoint_base": str(store.base), "metadata_dir": str(store.base / "meta")}), Registry(), SessionStore(None))
+    faces = build_faces(config(storage={"checkpoint_base": str(store.base), "metadata_dir": str(store.base / "meta")}), Registry())
     return TestClient(faces.sdk, raise_server_exceptions=False)
 
 
@@ -256,7 +255,7 @@ def test_empty_search_has_no_next_cursor(client):
 
 def test_a_cursor_stays_valid_at_another_worker(client, store, seeded):
     first = _search(client, {"limit": 2})
-    faces = build_faces(config(storage={"checkpoint_base": str(store.base), "metadata_dir": str(store.base / "meta")}), Registry(), SessionStore(None))
+    faces = build_faces(config(storage={"checkpoint_base": str(store.base), "metadata_dir": str(store.base / "meta")}), Registry())
     other = TestClient(faces.sdk, raise_server_exceptions=False)
     second = _search(other, {"limit": 2, "cursor": first["next_cursor"]})
     assert [c["tinker_path"] for c in second["checkpoints"]] == list(reversed(seeded[:2]))

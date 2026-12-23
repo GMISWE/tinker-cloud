@@ -3,8 +3,12 @@ not seen the id yet, and its 404 to the reap's delete would read as "gone" while
 on its way. A dead worker's request holds nothing."""
 import logging
 
+import pytest
+
+from training.state.sessions import SessionGone
+
 from training.config import EngineEntry, EnginesTable
-from training.gateway.sessions import SessionStore
+from .sync_store import SessionStore, age, raw
 
 from .support import Harness, run, serve_uds
 from .test_model_requests import MODEL, _send, _worker
@@ -31,6 +35,7 @@ def test_a_dead_worker_s_unanswered_create_does_not_hold_the_reap(tmp_path):
     dead = _worker(path, sid)
     _send(dead, "exit")
     assert dead.wait(timeout=30) == 0
+    age(31, *(w.decode() for w in raw(b"ZRANGE", b"workers", b"0", b"-1")))
     assert store.claim_expired(-1) == [(f"session {sid} expired", [MODEL])]
     store.close()
 
@@ -106,18 +111,18 @@ def test_a_model_recorded_after_its_session_was_reaped_is_reaped(tmp_path):
     store = SessionStore(tmp_path / "sessions.db")
     sid = store.create_session([], {}, "t", None)
     assert store.claim_expired(-1) == []                   # the session goes, with no model yet
-    store.add_model(sid, MODEL, 0, "fake/tiny", "fake")   # the late write
-    store.settle_model(MODEL, True)
-    assert store.claim_expired(3600) == [(f"session {sid} expired", [MODEL])]   # no session is expired now; the row is still reaped
+    with pytest.raises(SessionGone):
+        store.add_model(sid, MODEL, 0, "fake/tiny", "fake")   # the late write
     store.close()
 
 
 def test_a_reap_that_waits_on_a_create_says_so(tmp_path, caplog):
     """A hung forward logs nothing else: no deadline ends it."""
-    store = SessionStore(tmp_path / "sessions.db")
+    h = Harness(str(tmp_path), session_timeout_s=-1)
+    store = h.store
     sid = store.create_session([], {}, "t", None)
     store.add_model(sid, MODEL, 0, "fake/tiny", "fake")
-    with caplog.at_level(logging.WARNING, logger="training.gateway.sessions"):
-        store.claim_expired(-1)
+    with caplog.at_level(logging.WARNING, logger="training.gateway.app"):
+        run(h.gateway.claim_expired())
     assert any(MODEL in r.getMessage() and "waits" in r.getMessage() for r in caplog.records)
     store.close()

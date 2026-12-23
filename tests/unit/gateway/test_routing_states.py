@@ -15,7 +15,7 @@ from training.gateway.app import build_faces
 from training.gateway.decide import Reject
 from training.gateway.records import Keeper
 from training.gateway.registry import Registry
-from training.gateway.sessions import SessionStore
+from .sync_store import SessionStore
 
 from .support import config
 from .test_decide import HEADERS
@@ -126,7 +126,7 @@ def test_where_a_request_about_a_run_of_b_goes(row):
         run_id = "model_b_0123456789abcdef" if run_is == "named" else f"{sid}:train:3"
         if run_is == "recorded":
             store.add_model(sid, run_id, 3, "fake/b", "b")
-        gateway = build_faces(config(engines=engines), _registry(engines, b_is, down), store).sdk.state.gateway
+        gateway = build_faces(config(engines=engines), _registry(engines, b_is, down)).sdk.state.gateway
         delete = f"/api/v1/training_runs/{run_id}/checkpoints/weights/w", None
         load = "/api/v1/load_weights", {"session_id": sid, "model_seq_id": 7, "path": f"tinker://{run_id}/weights/w", "optimizer": False}
         asked = [(keeper, *op) for keeper in (Keeper("b", "fake/b"), Keeper("a", "fake/b"), None) for op in (delete, load)]

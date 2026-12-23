@@ -1,8 +1,10 @@
 """LoRA info comes from the stored lora_config; a failed create leaves no session link."""
-import sqlite3
-
+import asyncio
 import json
+
 import requests
+
+from tinkercloud.training.state.connection import StateConnection
 
 from .conftest import API_KEY
 
@@ -52,6 +54,11 @@ def test_failed_create_leaves_no_session_link(server, tmp_path):
                            headers={"X-API-Key": API_KEY}, timeout=10)
     assert summary.status_code == 200, summary.text
     assert summary.json()["training_run_ids"] == []
-    with sqlite3.connect(server.metadata_dir / "sessions.db") as db:
-        rows = db.execute("SELECT model_id FROM session_models WHERE session_id = ?", (session_id,)).fetchall()
-    assert rows == []
+    left = asyncio.run(_model_keys(server.state_url, session_id, r.json()["model_id"]))
+    assert left == (0, 0)   # the session's link, and the model's own row
+
+
+async def _model_keys(state_url, session_id, model_id):
+    state = StateConnection(state_url)
+    return (await state.command(b"EXISTS", f"session_models:{{{session_id}}}".encode()),
+            await state.command(b"EXISTS", f"model:{{{model_id}}}".encode()))

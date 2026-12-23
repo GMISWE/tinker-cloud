@@ -6,7 +6,7 @@ No service layer needed - just queries system state.
 """
 import logging
 import ray
-from datetime import datetime
+from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, Request
 
 # from ..models.responses import ClientConfigResponse, HealthResponse, ServerCapabilities, ModelInfo
@@ -50,7 +50,7 @@ async def health(request: Request):
     return HealthResponse(
         status="healthy",
         version=HEALTH_VERSION,
-        timestamp=datetime.now().isoformat(),
+        timestamp=datetime.now(timezone.utc).isoformat(),
         ray_initialized=ray.is_initialized(),
         active_training_clients=len(training_clients),
         model_ids=list(training_clients.keys()) if keyed else None,

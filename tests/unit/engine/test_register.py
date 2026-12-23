@@ -3,12 +3,13 @@ import asyncio
 import os
 
 import httpx
+import pytest
 
 from training.config import AuthConfig, EngineConfig, EngineEntry, EnginesTable
+from training.engine import register
 from training.engine.register import RegisterClient
 from training.gateway.app import build_faces, control_face
 from training.gateway.registry import Registry
-from training.gateway.sessions import SessionStore
 
 from ..gateway.support import API_KEY, config, run, serve_uds
 
@@ -95,7 +96,7 @@ def test_registration_waits_for_a_gateway_that_is_not_up_yet(tmp_path):
 def test_registration_carries_the_api_key_the_engines_listener_takes(tmp_path):
     async def main():
         registry = Registry()
-        faces = build_faces(config(), registry, SessionStore(None))
+        faces = build_faces(config(), registry)
         gw_sock = str(tmp_path / "gw.sock")
         async with serve_uds(faces.control, gw_sock):
             wrong = _client(gw_sock, [], key="not-the-key")
@@ -109,4 +110,41 @@ def test_registration_carries_the_api_key_the_engines_listener_takes(tmp_path):
             await client.close()
             assert registry.rows() == []
         await faces.sdk.state.gateway.stop()
+    run(main())
+
+
+def test_a_report_the_gateway_cannot_record_now_is_sent_again(tmp_path, monkeypatch):
+    """Catches a save that fails for good, its weights written, because the state server restarted meanwhile, and a
+    failed create whose row then holds its model_seq_id."""
+    async def main():
+        client = _client(str(tmp_path / "gw.sock"), [])
+        answers, asked = [503, httpx.ConnectError("no gateway"), 200, 404], []
+
+        def answer(request):
+            asked.append(request.url.path)
+            next_one = answers.pop(0)
+            if isinstance(next_one, Exception):
+                raise next_one
+            return httpx.Response(next_one)
+        await client._client.aclose()
+        client._client = httpx.AsyncClient(transport=httpx.MockTransport(answer), base_url="http://gateway")
+        await client.sampler_created("s", "m", 1, "p", "b")
+        assert asked == ["/engines/fake/samplers"] * 3
+        with pytest.raises(httpx.HTTPStatusError):   # its session is gone: asking again changes nothing
+            await client.sampler_created("s", "m", 1, "p", "b")
+        assert len(asked) == 4
+        failed = "/engines/fake/models/m"
+        for reports in ([503, 503, 204], [404]):   # until it is taken; there is no such row
+            answers += reports
+            del asked[:]
+            await asyncio.wait_for(client.model_failed("m"), 0.5)   # the client waits for the create's error behind it
+            if client._owed:
+                await asyncio.wait(client._owed, timeout=5)
+            assert asked == [failed] * len(reports) and answers == []
+        monkeypatch.setattr(register, "GATEWAY_RETRY_S", 1.0)
+        answers += [503] * 10
+        await client.model_failed("m")
+        await asyncio.wait(client._owed, timeout=8)
+        assert not client._owed and answers   # it gave up: a report hours late could drop a newer model of the id
+        await client._client.aclose()
     run(main())

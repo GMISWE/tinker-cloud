@@ -4,10 +4,8 @@ import contextlib
 import os
 
 from training.gateway.registry import Registry
-from training.gateway.sessions import SessionStore
 
 from .support import Harness, run, serve_uds
-from .test_engine_table import _null_engine_store
 
 
 def _create(session_id: str) -> dict:
@@ -122,26 +120,6 @@ def test_without_a_table_an_id_that_names_no_engine_reaches_the_engine_up_from_a
                 "model_path": "tinker://model_0123456789abcdef/sampler_weights/x"})
             assert r.status_code == 200, r.text
             assert h.engine.requests[-1]["path"] == "/api/v1/resolve_sampler_target"
-    run(main())
-
-
-def test_without_a_table_a_gateway_started_beside_a_down_row_fills_from_the_engine_up(tmp_path):
-    """Catches the start-up fill naming every registered row: an earlier release's model rows with no engine
-    are recorded for the DOWN engine it reads first, and requests for them get its 404 while the UP engine
-    holds them."""
-    async def main():
-        loaded = _null_engine_store(tmp_path / "sessions.db")
-        registry = Registry()
-        registry.register("alpha", "fake", [], os.path.join(str(tmp_path), "alpha.1.sock"), 1, False, [],
-                          alone=True)   # nothing listens there
-        registry.mark_refusing_down()
-        registry.register("beta", "fake", [], os.path.join(str(tmp_path), "beta.1.sock"), 2, False, [], alone=True)
-        assert [r.name for r in registry.rows()] == ["alpha", "beta"]   # the DOWN row is read first
-        h = Harness(str(tmp_path), engines=None, store=SessionStore(tmp_path / "sessions.db"), registry=registry)
-        try:
-            assert h.store.engine_of_model(loaded) == "beta"
-        finally:
-            await h.close()
     run(main())
 
 

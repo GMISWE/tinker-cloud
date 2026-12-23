@@ -103,7 +103,7 @@ def test_run_forever_ticks_on_the_interval_and_survives_a_failing_tick():
         reaper = ModelReaper(frees)
         rounds = []
 
-        def expired_fn():
+        async def expired_fn():
             rounds.append(1)
             if len(rounds) == 1:
                 raise RuntimeError("storage hiccup")

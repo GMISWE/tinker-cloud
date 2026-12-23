@@ -75,7 +75,7 @@ class SyncStore:
         return asyncio.run(self.real.record_store.next_step(model_id))
 
     def key_count(self):
-        return asyncio.run(self.real.record_store._command(b"DBSIZE"))
+        return asyncio.run(self.real.record_store._state.command(b"DBSIZE"))
 
     def save_run(self, run_id, run):
         asyncio.run(self.real.record_store.save_run(run_id, {"created_at": "2026-01-01T00:00:00", **run}))

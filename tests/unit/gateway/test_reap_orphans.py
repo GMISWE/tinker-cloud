@@ -1,12 +1,12 @@
 """Each reaper pass reads the engine's models and queues those no gateway row names; a later pass
 deletes them as it deletes any reaped model. An engine model older than the store is left alone."""
 import asyncio
-import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 
 import orjson
 
-from training.gateway.sessions import SessionStore
+from .sync_store import SessionStore
 
 from .support import API_KEY, Harness, run, serve_uds
 
@@ -92,31 +92,15 @@ def test_a_create_recorded_after_the_engine_list_was_read_is_not_an_orphan(tmp_p
     run(main())
 
 
-def test_a_store_from_before_reasons_keeps_its_queued_reaps(tmp_path):
-    """The old queue lived in model_reaps(model_id, session_id, claimed_at); its rows must still be
-    claimed, under their session, after the table is rebuilt."""
-    path = tmp_path / "sessions.db"
-    conn = sqlite3.connect(str(path))
-    conn.execute("CREATE TABLE model_reaps (model_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, claimed_at TEXT)")
-    conn.execute("INSERT INTO model_reaps VALUES (?, ?, NULL)", (ORPHAN, "s1"))
-    conn.commit()
-    conn.close()
-    store = SessionStore(path)
-    assert store.claim_expired(3600) == [("session s1 expired", [ORPHAN])]
-    store.close()
-    tables = {r[0] for r in sqlite3.connect(str(path)).execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    assert "model_reaps" not in tables and "reaps" in tables
-
-
 def test_the_store_s_birth_survives_a_reopen(tmp_path):
     """Recorded again at each open, the birth would move past every engine model, and no orphan made
     before the gateway's last restart would ever be queued."""
     path = tmp_path / "sessions.db"
     first = SessionStore(path)
     first.close()
-    between = datetime.now(timezone.utc).isoformat()   # a model the engine made while no worker had the file open
+    between = time.monotonic()   # a model the engine made while no worker had the file open
     second = SessionStore(path)
-    assert second.queue_orphans("fake", {ORPHAN: between}) == [ORPHAN]
+    assert second.queue_orphans("fake", {ORPHAN: time.monotonic() - between}) == [ORPHAN]
     second.close()
 
 
@@ -135,4 +119,3 @@ def test_the_sdk_sees_no_creation_times_without_the_key(tmp_path):
         finally:
             await h.close()
     run(main())
-

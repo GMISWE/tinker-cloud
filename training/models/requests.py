@@ -98,9 +98,9 @@ class DeleteModelRequest(BaseModel):
     model_id: str = Field(..., description="Model ID to delete")
 
 
-# A sequence number a request carries into an SQLite INTEGER column: a per-model seq_id into the futures table,
-# load_weights' model_seq_id into session_models. Past SQLite's 64-bit range the insert raises OverflowError, a
-# 500, so the request refuses it. The proto wire carries seq_id as an int32; JSON takes any integer.
+# A sequence number a request carries. A per-model seq_id goes into an SQLite INTEGER column of the futures table: past
+# its 64-bit range the insert raises OverflowError, a 500, so the request refuses it, and load_weights' model_seq_id
+# alike. The proto wire carries seq_id as an int32; JSON takes any integer.
 SeqId = Annotated[Optional[int], Field(ge=-2**63, le=2**63 - 1)]
 
 

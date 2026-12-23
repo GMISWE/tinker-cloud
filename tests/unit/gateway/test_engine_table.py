@@ -6,7 +6,6 @@ import contextlib
 import os
 import re
 import socket
-import sqlite3
 import time
 from typing import List
 
@@ -19,7 +18,6 @@ from training.config import EngineEntry, EnginesTable, TrainingConfig
 from training.gateway import routing
 from training.gateway.app import GatewayRefused, control_face, open_shared
 from training.gateway.registry import Registry, RegistryConflict, RegistryUnavailable
-from training.gateway.sessions import SessionStore
 from training.models.responses import CAPABILITIES_VERSION, SERVER_FEATURES
 
 from .support import ONE_ENGINE, VARIANTS, Harness, RecordingEngine, run, serve_uds
@@ -312,55 +310,6 @@ def test_a_create_via_load_id_routes_by_the_gateways_record(tmp_path):
     run(main())
 
 
-def _null_engine_store(path) -> str:
-    """A store an earlier release wrote: a create-via-load model recorded with no engine. Returns its id."""
-    store = SessionStore(path)
-    sid = store.create_session([], {}, "t", None)
-    store.add_model(sid, f"{sid}:train:0", 0, "fake/tiny", "fake")
-    store.settle_model(f"{sid}:train:0", True)
-    store.close()
-    with contextlib.closing(sqlite3.connect(path)) as conn:
-        conn.execute("UPDATE session_models SET engine = NULL")
-        conn.commit()
-    return f"{sid}:train:0"
-
-
-def test_a_model_recorded_without_an_engine_goes_to_the_one_engine(tmp_path):
-    """Catches such a model answered 404 (no record) after the upgrade, though its engine still holds it."""
-    async def main():
-        loaded = _null_engine_store(tmp_path / "sessions.db")
-        h = Harness(str(tmp_path), store=SessionStore(tmp_path / "sessions.db"))
-        try:
-            async with serve_uds(h.engine, h.engine_socket):
-                assert (await h.register()).status_code == 200
-                assert h.store.engine_of_model(loaded) == "fake" and h.store.unassigned_models() == []
-                r = await h.post_json("/api/v1/forward_backward", {"model_id": loaded})
-                assert r.status_code == 200 and h.engine.requests[-1]["path"] == "/api/v1/forward_backward", r.text
-        finally:
-            await h.close()
-    run(main())
-
-
-def test_a_gateway_restarted_beside_a_registered_engine_fills_the_rows_without_an_engine(tmp_path):
-    """Catches the fill run only on a registration: a gateway upgraded while its engine stays registered (and
-    heartbeats, never registering again) answers 404 for that engine's live model."""
-    async def main():
-        loaded = _null_engine_store(tmp_path / "sessions.db")
-        registry = Registry()
-        h0 = Harness(str(tmp_path))   # only for its engine_socket path
-        await h0.close()
-        registry.register("fake", "fake", [], h0.engine_socket, 4242, False, [])
-        h = Harness(str(tmp_path), store=SessionStore(tmp_path / "sessions.db"), registry=registry)
-        try:
-            async with serve_uds(h.engine, h.engine_socket):
-                assert h.store.engine_of_model(loaded) == "fake"
-                r = await h.post_json("/api/v1/forward_backward", {"model_id": loaded})
-                assert r.status_code == 200 and h.engine.requests[-1]["path"] == "/api/v1/forward_backward", r.text
-        finally:
-            await h.close()
-    run(main())
-
-
 def test_a_reap_reads_the_registry_again_before_it_takes_a_down_row_as_the_model_gone(tmp_path):
     """Catches a worker whose cached row is DOWN confirming a reap without a delete, while another worker has
     taken the engine's new registration: the model would stay on the engine, holding its memory."""
@@ -377,25 +326,6 @@ def test_a_reap_reads_the_registry_again_before_it_takes_a_down_row_as_the_model
             await h.gateway.free_model(MB, "test")
             assert _paths(t.b) == ["/api/v1/delete_model"], _paths(t.b)
     run(main())
-
-
-def test_two_engines_refuse_to_start_over_an_earlier_releases_files(tmp_path):
-    """Catches a gateway of several engines serving while a model has no engine to route to, or while an
-    earlier release's records sit where no engine reads them (a checkpoint answers "not found")."""
-    cfg = TrainingConfig.from_env({"storage": {"metadata_dir": tmp_path}, "engines": TABLE}, environ={})
-    _null_engine_store(tmp_path / "sessions.db")
-    with pytest.raises(GatewayRefused, match=re.escape("1 model(s)")):
-        open_shared(cfg)
-    with contextlib.closing(sqlite3.connect(tmp_path / "sessions.db")) as conn:
-        conn.execute("UPDATE session_models SET engine = 'a'")
-        conn.commit()
-    (tmp_path / "training_runs").mkdir()
-    with pytest.raises(GatewayRefused, match=re.escape(str(tmp_path / "training_runs"))):
-        open_shared(cfg)
-    (tmp_path / "training_runs").rmdir()
-    registry, store = open_shared(cfg)
-    store.close()
-    registry.close()
 
 
 def test_down_only_on_a_refused_connect_or_a_gone_socket_and_only_that_registration(tmp_path):
@@ -575,10 +505,22 @@ def test_a_dropped_create_via_load_models_checkpoints_still_route_to_its_engine(
             loaded = f"{sid}:train:0"
             h.store.add_model(sid, loaded, 0, "fake/b", "b")
             h.store.remove_model(loaded)
+            await h.gateway.records._records.replace_entry(loaded, 'weights--w', None, '{}', engine='b')
             assert h.store.model_ids() == []
             r = await _delete_checkpoint(h, loaded)
             assert r.status_code == 200 and _paths(t.b) == [_checkpoint(loaded)] and t.a.requests == [], r.text
     run(main())
+
+
+def test_two_engines_refuse_to_start_over_an_earlier_releases_files(tmp_path):
+    """Catches a gateway of several engines serving while an earlier release's records sit where no engine reads them
+    (a checkpoint answers "not found")."""
+    cfg = TrainingConfig.from_env({"storage": {"metadata_dir": tmp_path}, "engines": TABLE}, environ={})
+    (tmp_path / "training_runs").mkdir()
+    with pytest.raises(GatewayRefused, match=re.escape(str(tmp_path / "training_runs"))):
+        open_shared(cfg)
+    (tmp_path / "training_runs").rmdir()
+    open_shared(cfg).close()
 
 
 def test_a_registration_marked_down_twice_is_logged_once(caplog):

@@ -320,7 +320,8 @@ def test_a_gateway_that_starts_while_the_state_server_is_down_serves_what_needs_
         h = Harness(str(tmp_path), engines=ONE_ENGINE, storage=storage(tmp_path, state_url=url))
         try:
             assert (await h.get(READS[0])).status_code == 503
-            assert await h.create_session()
+            refused = await h.post_json("/api/v1/create_session", {"tags": [], "user_metadata": {}, "sdk_version": "t"})
+            assert refused.status_code == 503, refused.text
             await asyncio.to_thread(start)
             assert (await h.get(READS[0])).status_code == 200
         finally:

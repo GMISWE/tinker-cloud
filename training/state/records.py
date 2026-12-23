@@ -19,7 +19,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, TypeVar
 
-from tinkercloud_state_client import StateClient, StateUnavailable
+from .connection import StateConnection
 
 Doc = Dict[str, Any]
 Found = TypeVar("Found")
@@ -150,75 +150,50 @@ class Records:
     """Raises the client's StateUnavailable and StateRefused; a write that raised StateUnavailable may have happened."""
 
     def __init__(self, state_url: Optional[str]) -> None:
-        if state_url is None:   # the entry points refuse this first, with how to start one (require_state)
-            raise ValueError("the records need a state server: TINKERCLOUD_STATE_URL is unset")
-        self._url = state_url
-        self._client: Optional[StateClient] = None
-
-    async def _connected(self) -> StateClient:
-        """Connects at the first call: a process that starts while the server is away serves what needs no record."""
-        if self._client is None:
-            self._client = await asyncio.to_thread(StateClient, self._url)   # it waits for an answer
-        return self._client
-
-    async def _script(self, source: str, keys: Sequence[bytes], args: Sequence[str]) -> Any:
-        encoded = [a.encode() for a in args]
-        return await self._sent(lambda client: client.execute_script(source, keys, encoded))
-
-    async def _command(self, *args: bytes) -> Any:
-        return await self._sent(lambda client: client.execute_command(*args))
-
-    async def _sent(self, send: Callable[[StateClient], Awaitable[Any]]) -> Any:
-        """Once more when the first got no answer: after a restart of the server, the first call on the old connection
-        fails. The first may have been carried out, so each call here leaves the same state when it is made twice."""
-        client = await self._connected()
-        try:
-            return await send(client)
-        except StateUnavailable:
-            return await send(client)
+        self._state = StateConnection(state_url)
 
     # training runs -------------------------------------------------------------
 
     async def run(self, run_id: str) -> Optional[Doc]:
-        return _run(await self._command(b"HGETALL", _key("run", run_id)))
+        return _run(await self._state.command(b"HGETALL", _key("run", run_id)))
 
     async def save_run(self, run_id: str, run: Doc) -> None:
         """Write a run whole; `created_at` places it in `page_of_runs`."""
-        await self._script(_SAVE_RUN, [_key("run", run_id), RUNS],
+        await self._state.script(_SAVE_RUN, [_key("run", run_id), RUNS],
                            [_score(run["created_at"]), run_id, *_fields({**run, "training_run_id": run_id})])
 
     async def delete_run(self, run: Doc) -> None:
         """Remove this run; a later one of the same id, told by `created_at`, stays."""
         run_id = run["training_run_id"]
-        await self._script(_DELETE_RUN, [_key("run", run_id), RUNS], [run_id, json.dumps(run["created_at"])])
+        await self._state.script(_DELETE_RUN, [_key("run", run_id), RUNS], [run_id, json.dumps(run["created_at"])])
 
     async def update_run(self, run_id: str, fields: Doc) -> bool:
         """Change these fields of a run; False when there is no such run."""
-        return bool(await self._script(_UPDATE_RUN, [_key("run", run_id)], _fields(fields)))
+        return bool(await self._state.script(_UPDATE_RUN, [_key("run", run_id)], _fields(fields)))
 
     async def page_of_runs(self, limit: int, offset: int) -> Tuple[List[Doc], int]:
         """Runs newest first, and how many there are."""
-        total, *runs = await self._script(_PAGE_OF_RUNS, [RUNS], [str(offset), str(offset + limit - 1)])
+        total, *runs = await self._state.script(_PAGE_OF_RUNS, [RUNS], [str(offset), str(offset + limit - 1)])
         return [run for run in map(_run, runs) if run is not None], total
 
     # checkpoints ---------------------------------------------------------------
 
     async def entry(self, model_id: str, name: str) -> Optional[str]:
-        text = await self._command(b"HGET", _key("checkpoints", model_id), name.encode())
+        text = await self._state.command(b"HGET", _key("checkpoints", model_id), name.encode())
         return None if text is None else text.decode()
 
     async def entries(self, model_id: str) -> Dict[str, str]:
-        reply = await self._command(b"HGETALL", _key("checkpoints", model_id))
+        reply = await self._state.command(b"HGETALL", _key("checkpoints", model_id))
         return {name: text.decode() for name, text in _pairs(reply).items()}
 
     async def models(self, engine: Optional[str] = None) -> List[str]:
         """The models with a checkpoint entry: every engine's, or one's."""
-        owners = _pairs(await self._command(b"HGETALL", MODELS))
+        owners = _pairs(await self._state.command(b"HGETALL", MODELS))
         return sorted(m for m, owner in owners.items() if engine is None or owner.decode() == engine)
 
     async def writer(self, model_id: str) -> Optional[str]:
         """The engine that writes the model's checkpoints; None when it has none."""
-        name = await self._command(b"HGET", MODELS, model_id.encode())
+        name = await self._state.command(b"HGET", MODELS, model_id.encode())
         return None if name is None else name.decode()
 
     async def all_entries(self, engine: Optional[str] = None) -> Dict[str, Dict[str, str]]:
@@ -229,37 +204,37 @@ class Records:
         """Write `new` (None removes the entry) and put the directories of `drop` in the engine's trash, both or
         neither. False when the entry is no longer the text `read`: another write changed it, or this very call did and
         its answer was lost."""
-        return bool(await self._script(
+        return bool(await self._state.script(
             _REPLACE_ENTRY, [_key("checkpoints", model_id), MODELS, _key("trash", engine)],
             [name, read or "", new or "", model_id, engine, str(time.time()), *drop]))
 
     async def next_step(self, model_id: str) -> int:
         """One more than any number handed out for this model before."""
-        return await self._script(_NEXT_STEP, [_key("counter", model_id), _key("steps", model_id)], [uuid.uuid4().hex])
+        return await self._state.script(_NEXT_STEP, [_key("counter", model_id), _key("steps", model_id)], [uuid.uuid4().hex])
 
     async def drop_counter(self, model_id: str) -> None:
-        await self._command(b"DEL", _key("counter", model_id), _key("steps", model_id))
+        await self._state.command(b"DEL", _key("counter", model_id), _key("steps", model_id))
 
     async def adopt(self, stopped: str, engine: str) -> int:
         """`engine` writes the checkpoints of engine `stopped` from now on, and removes the directories it dropped.
         Returns how many models that is."""
-        return await self._script(_ADOPT, [MODELS, _key("trash", stopped), _key("trash", engine)], [stopped, engine])
+        return await self._state.script(_ADOPT, [MODELS, _key("trash", stopped), _key("trash", engine)], [stopped, engine])
 
     # directories to remove -----------------------------------------------------
 
     async def trash(self, engine: str, older_than_s: float) -> List[str]:
-        reply = await self._command(b"ZRANGEBYSCORE", _key("trash", engine), b"-inf",
+        reply = await self._state.command(b"ZRANGEBYSCORE", _key("trash", engine), b"-inf",
                                                    str(time.time() - older_than_s).encode())
         return [path.decode() for path in reply]
 
     async def trash_removed(self, engine: str, path: str) -> None:
-        await self._command(b"ZREM", _key("trash", engine), path.encode())
+        await self._state.command(b"ZREM", _key("trash", engine), path.encode())
 
     # the records of a release that kept them as JSON files ---------------------
 
     async def taken_over(self, engine: str) -> Optional[float]:
         """When the engine's records were taken over; None when they were not."""
-        at = await self._command(b"HGET", IMPORTED, engine.encode())
+        at = await self._state.command(b"HGET", IMPORTED, engine.encode())
         return None if at is None else float(at)
 
     async def take_over(self, engine: str, runs: Dict[str, Doc], entries: Dict[str, Dict[str, str]],
@@ -268,4 +243,4 @@ class Records:
         docs = {"runs": [[run_id, _score(run["created_at"]), _fields(run)] for run_id, run in runs.items()],
                 "entries": [[m, name, text] for m, of_model in entries.items() for name, text in of_model.items()],
                 "counters": [[m, str(step)] for m, step in counters.items()]}
-        return bool(await self._script(_TAKE_OVER, [IMPORTED], [engine, str(time.time()), json.dumps(docs)]))
+        return bool(await self._state.script(_TAKE_OVER, [IMPORTED], [engine, str(time.time()), json.dumps(docs)]))

@@ -8,12 +8,11 @@ samplers an engine mints. Both faces share one `Gateway`; each is served on its 
 (`serve.py`), so the control face does not exist on TCP.
 """
 import asyncio
-import functools
 import logging
 import time
 import uuid
-from datetime import datetime
-from typing import Any, Awaitable, Callable, Dict, List, NamedTuple, Optional, Tuple, Union
+from datetime import datetime, timezone
+from typing import Any, Awaitable, Callable, Dict, List, NamedTuple, Optional, Set, Tuple, Union
 
 import orjson
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -60,9 +59,10 @@ from ..models.responses import (
 )
 from ..utils.helpers import BASE_MODEL_SAMPLING_UNSUPPORTED, CREATE_NOT_SUBMITTED_HEADER, valid_engine_name
 from ..checkpoints import CheckpointError
+from ..state.sessions import LISTEN_EVERY_S, CreateOutcome, Sampler, SessionGone, SessionStore
 from ..utils.refusals import state_refusal, validation_refusal
 from . import routing
-from .decide import MODEL_SEQUENCE_CONFLICT, Decider, Headers, Reject, Route
+from .decide import MODEL_SEQUENCE_CONFLICT, Decider, Headers, ModelRecord, Reject, Route
 from .sockets import refuses
 from .forward import Body, EngineNotConnected, EngineResponse, EngineUnreachable, Pool, forward
 from .reaper import ModelReaper
@@ -70,7 +70,7 @@ from .record_routes import add_record_routes
 from .records import DurableRecords, RecordsNotTakenOver, RunNotFound
 from .search import search, status_of
 from .registry import EngineRow, Registry, RegistryConflict, RegistryUnavailable
-from .sessions import CreateOutcome, SamplerCache, SessionStore
+from .sampler_cache import SamplerCache
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +91,7 @@ _EVERY_MODEL = _Everything()
 
 ReadBody = Callable[[], Awaitable[bytes]]
 StreamBody = Callable[[], Any]
+ClientLeft = Callable[[], Awaitable[bool]]
 
 
 class Reply:
@@ -119,52 +120,42 @@ def _create_in_progress(model_id: str, path: str) -> Reply:
     return _error(409, f"Model {model_id}: a create is in progress", path)
 
 
-async def _send_delete(store: SessionStore, model_id: str,
-                       send: Callable[[], Awaitable[EngineResponse]]) -> Tuple[EngineResponse, bool]:
-    """Send a delete of `model_id` and say whether the engine's answer means the model is gone: a 2xx, or a
-    404 when no running worker waited on a create for it when the delete was sent nor does now (a create
-    answered in between may have reached the engine after the delete did)."""
-    pending_at_send = store.create_pending(model_id)
-    resp = await send()
-    if 200 <= resp.status < 300:
-        return resp, True
-    return resp, resp.status == 404 and not pending_at_send and not store.create_pending(model_id)
-
-
 class Gateway:
     """Everything the two faces share: the registry, the session store, the sampler cache, the
     engine pool, the decision, the reaper, and the gateway's own calls to an engine."""
 
-    def __init__(self, config: TrainingConfig, registry: Registry, store: SessionStore) -> None:
+    def __init__(self, config: TrainingConfig, registry: Registry) -> None:
         self.config = config
         self.registry = registry
-        self.store = store
-        self.samplers = SamplerCache(store)
+        self.store = SessionStore(config.storage.state_url)
+        self.samplers = SamplerCache(self.store)
         self.records = DurableRecords(config.storage)
         self.pool = Pool(config.gateway, registry)
         keys, self._own_key = config.auth.parsed_keys()   # None, None: auth off, the engine takes bare calls
         if keys is not None and not keys:
             raise ValueError("auth is enabled and the API key setting names no key")
         self.engines = config.engines   # None: TINKERCLOUD_ENGINES unset
-        self.decider = Decider(keys, config.auth.api_key_header, registry, self.engines, self.samplers, store)
-        if config.one_engine():   # rows written before the store named engines belong to the one engine
-            up = registry.first_up()   # an engine that registered before this gateway started; never a DOWN row
-            if up is not None:
-                store.fill_engine(up.name)
-            registry.on_register(lambda row: store.fill_engine(row.name))
+        self.decider = Decider(keys, config.auth.api_key_header, registry, self.engines, self.samplers, self.store)
         self.reaper = ModelReaper(self.free_model)
+        self._claims: Dict[str, str] = {}   # model_id -> this worker's claim of its deletion
         self._tasks: List[asyncio.Task] = []
+        self._owed: Set[asyncio.Task] = set()
 
     # ------------------------------------------------------------ lifecycle
 
     async def start(self) -> None:
         self._tasks.append(asyncio.create_task(self._refresh_forever(), name="registry-refresh"))
+        self._tasks.append(asyncio.create_task(self._listen_forever(), name="state-listen"))
         cfg = self.config
+        try:
+            await self.store.begin()
+        except (StateUnavailable, StateRefused) as exc:   # the first reaper pass that reaches it records its birth
+            logger.warning("The state server took no record of the store's birth: %s", exc)
         if cfg.session_timeout_s >= 0:
             # every claimed model is freed: the claim already took its rows, so "live" is everything; after
             # each tick the engine's models no row names are queued, for a later tick to claim
             self._tasks.append(asyncio.create_task(self.reaper.run_forever(
-                cfg.session_reap_interval_s, lambda: self.store.claim_expired(cfg.session_timeout_s), lambda: _EVERY_MODEL,
+                cfg.session_reap_interval_s, self.claim_expired, lambda: _EVERY_MODEL,
                 self.queue_orphans), name="session-reaper"))
             logger.info("Session reaper enabled: timeout=%ss interval=%ss", cfg.session_timeout_s, cfg.session_reap_interval_s)
 
@@ -178,7 +169,54 @@ class Gateway:
                 pass
         self._tasks.clear()
         await self.reaper.shutdown([])   # live models keep training through a gateway restart; pending reaps stay queued
+        if self._owed:   # what still finds no state server is dropped: a request of a worker that is gone holds nothing
+            await asyncio.wait(self._owed, timeout=1.0)
+        for write in self._owed:
+            write.cancel()
         await self.pool.aclose()
+
+    async def _listen_forever(self) -> None:
+        while True:
+            try:
+                await self.store.listen()
+            except (StateUnavailable, StateRefused) as exc:   # three of these in a row are what `listen` finds
+                logger.warning("No heartbeat can be recorded: %s", exc)
+            await asyncio.sleep(LISTEN_EVERY_S)
+
+    async def _record(self, what: str, write: Callable[[], Awaitable[Any]]) -> None:
+        """Record what the engine has already done. The engine's answer stands whatever the state server says, so a write it
+        does not take is made again every second in the background; a caller that is cancelled leaves it running. Any other
+        error is the caller's."""
+        tried = asyncio.Event()
+
+        async def until_taken() -> None:
+            while True:
+                try:
+                    await write()
+                    return
+                except (StateUnavailable, StateRefused, RegistryUnavailable) as exc:
+                    logger.warning("%s is not recorded yet: %s", what, exc)
+                finally:
+                    tried.set()
+                await asyncio.sleep(1.0)
+        task = asyncio.create_task(until_taken())
+        self._owed.add(task)
+        task.add_done_callback(self._owed.discard)
+        await tried.wait()
+        await asyncio.sleep(0)   # a task that ended in its first try is done now
+        if task.done():
+            task.result()
+
+    async def claim_expired(self) -> List[Tuple[str, List[str]]]:
+        cfg = self.config
+        claims = await self.store.claim_expired(cfg.session_timeout_s)
+        for model_id, worker in claims.waiting.items():
+            logger.warning("Model %s is reaped, but its create from worker %s has no answer yet; its reap waits", model_id, worker)
+        for model_id in claims.stale:
+            logger.warning("Model %s was claimed for deletion and never settled (its worker died or its delete is stuck); "
+                           "claiming it again", model_id)
+        self._claims.update({m: claims.claim for _, models in claims.models for m in models})
+        return claims.models
 
     async def _refresh_forever(self) -> None:
         while True:
@@ -191,7 +229,7 @@ class Gateway:
     # ------------------------------------------------------------ the forwarded path
 
     async def handle(self, method: str, path: str, query: bytes, headers: Headers,
-                     read_body: ReadBody, stream_body: StreamBody) -> Reply:
+                     read_body: ReadBody, stream_body: StreamBody, client_left: ClientLeft) -> Reply:
         path = routing.canonical_path(path)
         if routing.reads_body(path):
             body = await read_body()
@@ -204,57 +242,43 @@ class Gateway:
             decision = await self._decide(path, query, headers, body)
         if isinstance(decision, Reject):
             return _error(decision.status, decision.message, path)
-        return await self._send(decision, method, path, query, headers, body)
+        return await self._send(decision, method, path, query, headers, body, client_left)
 
     async def _decide(self, path: str, query: bytes, headers: Headers, body: Body) -> Union[Route, Reject]:
         """`Decider.decide`, once more with who keeps a checkpoint where the engine its id names is not up."""
         read = body if isinstance(body, bytes) else None
-        decision = self.decider.decide(path, query, headers, read)
+        decision = await self.decider.decide(path, query, headers, read)
         if isinstance(decision, Reject) and decision.checkpoints_of is not None:
             keeper = await self.records.keeper(decision.checkpoints_of)
             if keeper is not None:
-                return self.decider.decide(path, query, headers, read, keeper)
+                return await self.decider.decide(path, query, headers, read, keeper)
         return decision
 
-    def _follow_model(self, model_id: str, engine: str) -> None:
+    async def _follow_model(self, model_id: str, engine: str) -> None:
         """Engine `engine` took the create of `model_id`. The one recorded for it is another where that one died and the
         checkpoint it loads was taken over; one that is up keeps the model it has."""
-        recorded = self.decider.model_engine_name(model_id)
+        recorded = await self.decider.model_engine_name(model_id)
         if recorded is None or recorded == engine:
             return
         row = self.decider.current_row(recorded)
         if row is None or not row.up:
-            self.store.move_model(model_id, engine)
+            await self.store.move_model(model_id, engine)
 
-    async def _send(self, decision: Route, method: str, path: str, query: bytes, headers: Headers, body: Body) -> Reply:
-        if decision.drop_model is not None and self.store.create_pending(decision.drop_model):
-            return _create_in_progress(decision.drop_model, path)
-        if decision.record is not None:
-            r = decision.record
-            reserved_id = self.store.add_model(r.session_id, r.model_id, r.model_seq_id, r.base_model,
-                                               decision.engine.name, r.create_hash)
-            if reserved_id is None:
-                return _error(409, MODEL_SEQUENCE_CONFLICT.format(r.model_seq_id), path)
-            if reserved_id != r.model_id:
-                return _error(503, f"route changed for model_seq_id {r.model_seq_id}; retry on its reserved engine", path)
-        outcome: CreateOutcome = None
-        gone = False                      # the engine's answer confirms the delete this request carried
-        send = functools.partial(forward, self.pool.client_for(decision.engine), method, routing.wire_path(path), query, headers,
-                                 decision.add_headers, body)
+    async def _send(self, decision: Route, method: str, path: str, query: bytes, headers: Headers, body: Body,
+                    client_left: ClientLeft) -> Reply:
+        def send() -> Awaitable[EngineResponse]:
+            return forward(self.pool.client_for(decision.engine), method, routing.wire_path(path), query, headers,
+                           decision.add_headers, body)
         try:
-            if decision.drop_model is None:
-                resp = await send()
+            if decision.record is not None:
+                resp = await self._create(decision.record, decision.engine, path, send, client_left)
+            elif decision.drop_model is not None:
+                if await self.store.create_pending(decision.drop_model):
+                    return _create_in_progress(decision.drop_model, path)
+                resp = await self._delete(decision.drop_model, path, send)
             else:
-                resp, gone = await _send_delete(self.store, decision.drop_model, send)
-            outcome = 200 <= resp.status < 300
-            if decision.record is not None and resp.status == 400 and any(
-                k.lower() == _CREATE_NOT_SUBMITTED_HEADER and v == b"1" for k, v in resp.headers
-            ):
-                outcome = "not_submitted"
-                resp.headers = [(k, v) for k, v in resp.headers if k.lower() != _CREATE_NOT_SUBMITTED_HEADER]
+                resp = await send()
         except EngineUnreachable as exc:
-            if isinstance(exc, EngineNotConnected):
-                outcome = "not_connected"
             if _caused_by(exc, ClientDisconnect):
                 raise                 # the SDK left mid-body: the engine is fine and nobody is left to answer
             logger.warning("Engine %s unreachable for %s %s: %s", decision.engine.name, method, path, exc)
@@ -263,23 +287,70 @@ class Gateway:
                 again = await self._decide(path, query, headers, body)
                 if isinstance(again, Reject) and again.status == 404:
                     return _error(again.status, again.message, path)
-                if outcome == "not_connected" and isinstance(again, Route) \
+                if isinstance(exc, EngineNotConnected) and isinstance(again, Route) \
                         and decision.record is None and decision.drop_model is None:
                     # nothing reached the dead engine, the body included: the next engine takes the request.
                     # Each pass marks one engine DOWN, so this ends.
-                    return await self._send(again, method, path, query, headers, body)
+                    return await self._send(again, method, path, query, headers, body, client_left)
             self.registry.refresh()   # a replaced or departed engine is seen now, not at the next period
             return _error(503, f"engine {decision.engine.name} unreachable: {exc}", path)
+        return resp if isinstance(resp, Reply) else Reply(resp.status, resp.headers, resp.body)
+
+    async def _create(self, r: ModelRecord, engine: EngineRow, path: str,
+                      send: Callable[[], Awaitable[EngineResponse]], client_left: ClientLeft) -> Union[EngineResponse, Reply]:
+        """Forward a create under a row written before it. Its request is settled on every path, also when the client
+        leaves while the row is written."""
+        request = self.store.new_create_request()
+        outcome: CreateOutcome = "not_sent"
+        try:
+            reserved_id = await self.store.add_model(r.session_id, r.model_id, r.model_seq_id, r.base_model, engine.name,
+                                                     r.create_hash, request)
+            if reserved_id is None:
+                return _error(409, MODEL_SEQUENCE_CONFLICT.format(r.model_seq_id), path)
+            if reserved_id != r.model_id:
+                return _error(503, f"route changed for model_seq_id {r.model_seq_id}; retry on its reserved engine", path)
+            if await client_left():   # the server tells a handler that asks; it does not cancel it
+                raise ClientDisconnect
+            outcome = "unanswered"
+            resp = await send()
+            if resp.status == 400 and any(k.lower() == _CREATE_NOT_SUBMITTED_HEADER and v == b"1" for k, v in resp.headers):
+                outcome = "not_submitted"
+                resp.headers = [(k, v) for k, v in resp.headers if k.lower() != _CREATE_NOT_SUBMITTED_HEADER]
+            else:
+                outcome = "accepted" if 200 <= resp.status < 300 else "refused"
+        except SessionGone as exc:
+            return _error(404, str(exc), path)
+        except EngineNotConnected:
+            outcome = "not_connected"
+            raise
         finally:
-            if decision.record is not None:
-                self.store.settle_model(decision.record.model_id, outcome)
-        if decision.record is not None and outcome is True:
-            self._follow_model(decision.record.model_id, decision.engine.name)
-        if decision.drop_model is not None and gone:
-            self.store.remove_model(decision.drop_model)
-        elif decision.drop_model is not None and resp.status == 404:   # a create for the id began after the send
-            return _create_in_progress(decision.drop_model, path)
-        return Reply(resp.status, resp.headers, resp.body)
+            settled = outcome
+            await self._record(f"the end of a create of {r.model_id}",
+                               lambda: self.store.settle_model(r.model_id, request, settled))
+        if outcome == "accepted":
+            await self._record(f"the engine of {r.model_id}", lambda: self._follow_model(r.model_id, engine.name))
+        return resp
+
+    async def _delete(self, model_id: str, path: str,
+                      send: Callable[[], Awaitable[EngineResponse]]) -> Union[EngineResponse, Reply]:
+        """Send a delete and drop the model's row once the engine's answer means it is gone: a 2xx, or a 404 when no
+        running worker waited on a create for it when the delete was sent and none was sent since (a create answered in
+        between may have reached the engine after the delete did)."""
+        before = await self.store.last_request(model_id)
+        pending_at_send = await self.store.create_pending(model_id)
+        resp = await send()
+        deleted = 200 <= resp.status < 300
+        if not deleted and resp.status != 404:
+            return resp
+        if not deleted and pending_at_send:
+            return _create_in_progress(model_id, path)
+        created_since = False   # also while the state server cannot say: the engine's answer stands
+
+        async def remove() -> None:
+            nonlocal created_since
+            created_since = not await self.store.remove_model(model_id, before, deleted)
+        await self._record(f"the delete of {model_id}", remove)
+        return _create_in_progress(model_id, path) if created_since and not deleted else resp
 
     # ------------------------------------------------------------ the gateway's own calls
 
@@ -296,42 +367,37 @@ class Gateway:
 
     async def free_model(self, model_id: str, reason: str) -> None:
         """Delete a model on its engine and acknowledge the reap; never raises (FreeFn's contract)."""
-        try:   # both reads may re-read engines.db
-            name = self.decider.model_engine_name(model_id)   # where every request carrying the id went (Decider.decide)
-            engine = self.decider.current_row(name) if name is not None else None
-        except RegistryUnavailable as exc:
-            logger.warning("Registry unreadable; model %s delete will be retried: %s", model_id, exc)
-            self.store.retry_reap(model_id)
-            return
-        logger.info("Freeing model %s (%s)", model_id, reason)
-        delete_confirmed = False
-        if engine is not None and not engine.up:
-            delete_confirmed = True   # its engine is DOWN: the model went with it
-        elif name is None:
+        gone = False
+        try:
+            gone = await self._deleted(model_id, reason)
+        except (RegistryUnavailable, StateUnavailable, StateRefused, EngineUnreachable) as exc:
+            logger.error("Model %s: its delete will be retried: %s", model_id, exc)
+        finally:   # a gateway that stops cancels this: the claim goes back for the next one
+            claim = self._claims.pop(model_id, None)
+            if not gone and claim is not None:
+                await self._record(f"the failed delete of {model_id}", lambda: self.store.release_claim(model_id, claim))
+
+    async def _deleted(self, model_id: str, reason: str) -> bool:
+        """Whether the model is gone from its engine; its row and its reap are, then."""
+        name = await self.decider.model_engine_name(model_id)   # where every request carrying the id went (Decider.decide)
+        if name is None:
             logger.warning("Model %s: its engine cannot be determined (the id names none and none is recorded); "
                            "its delete will be retried", model_id)
-        elif engine is None:
-            delete_confirmed = True   # its engine unregistered; one that lives on and registers again has the
+            return False
+        engine = self.decider.current_row(name)
+        logger.info("Freeing model %s (%s)", model_id, reason)
+        if engine is None or not engine.up:
+            # its engine is DOWN or unregistered: the model went with it. One that lives on and registers again has the
             # model queued again by the orphan sweep (queue_orphans), as a model no row names
-        else:
-            try:
-                resp, delete_confirmed = await _send_delete(self.store, model_id, functools.partial(
-                    self.engine_call, engine, "POST", "/api/v1/delete_model", {"model_id": model_id}))
-                if not delete_confirmed and resp.status == 404:
-                    logger.warning("Engine %s answered 404 to the delete of %s while a create for it was pending "
-                                   "when the delete was sent or is now; it will be retried", engine.name, model_id)
-                elif not delete_confirmed:
-                    logger.error("Engine %s answered %d to the delete of %s; it will be retried: %s",
-                                 engine.name, resp.status, model_id, resp.body[:500])
-            except asyncio.CancelledError:
-                self.store.retry_reap(model_id)
-                raise
-            except EngineUnreachable as exc:
-                logger.error("Engine %s unreachable; model %s delete will be retried: %s", engine.name, model_id, exc)
-        if delete_confirmed:
-            self.store.remove_model(model_id)
-        else:
-            self.store.retry_reap(model_id)
+            before = await self.store.last_request(model_id)
+            await self._record(f"the delete of {model_id}", lambda: self.store.remove_model(model_id, before, True))
+            return True
+        resp = await self._delete(model_id, "/api/v1/delete_model", lambda: self.engine_call(
+            engine, "POST", "/api/v1/delete_model", {"model_id": model_id}))
+        if 200 <= resp.status < 300 or resp.status == 404:
+            return True
+        logger.error("Engine %s: the delete of %s got %d; it will be retried: %s", engine.name, model_id, resp.status, resp.body[:500])
+        return False
 
     async def _engine_health(self, engine: EngineRow) -> HealthResponse:
         """The engine's /health with the gateway's key, its body checked once here; EngineUnhealthy when it
@@ -356,13 +422,19 @@ class Gateway:
     async def _queue_orphans_of(self, engine: EngineRow) -> None:
         """The engine's list is read before the store's rows: a model created after the read is not in it."""
         try:
-            created_at = (await self._engine_health(engine)).model_created_at
+            health = await self._engine_health(engine)
         except EngineUnhealthy as exc:
             logger.warning("%s; its models are checked for a row on the next pass", exc)
             return
-        if created_at is None:
-            raise RuntimeError(f"engine {engine.name} sent no model_created_at to the gateway's key")
-        orphans = self.store.queue_orphans(engine.name, created_at)
+        if health.model_created_at is None or health.timestamp is None:
+            raise RuntimeError(f"engine {engine.name} sent no model_created_at or no timestamp to the gateway's key")
+        engine_now = datetime.fromisoformat(health.timestamp)
+        if engine_now.tzinfo is None:   # an engine of an earlier release, until it restarts
+            logger.error("Engine %s reports a time with no offset (%s), as an earlier release does: its models are not checked "
+                         "for a row. Restart it with the gateway's release", engine.name, health.timestamp)
+            return
+        orphans = await self.store.queue_orphans(engine.name, {
+            m: (engine_now - datetime.fromisoformat(t)).total_seconds() for m, t in health.model_created_at.items()})
         if orphans:
             logger.warning("Engine %s holds %d model(s) no gateway row names; queued for deletion: %s",
                            engine.name, len(orphans), ", ".join(orphans))
@@ -394,7 +466,7 @@ class Gateway:
             engines.append(entry)
         model_ids = [m for r in answered.values() for m in (r.model_ids or [])]
         created_at = {m: c for r in answered.values() for m, c in (r.model_created_at or {}).items()}
-        health = HealthResponse(status="healthy", version=HEALTH_VERSION, timestamp=datetime.now().isoformat(),
+        health = HealthResponse(status="healthy", version=HEALTH_VERSION, timestamp=datetime.now(timezone.utc).isoformat(),
                                 active_training_clients=sum(r.active_training_clients or 0 for r in answered.values()),
                                 engines=engines, model_ids=model_ids if show_models else None,
                                 model_created_at=created_at if show_models else None)
@@ -463,6 +535,10 @@ def sdk_face(gateway: Gateway) -> FastAPI:
     async def records_wait(request: Request, exc: RecordsNotTakenOver):
         return _response(_error(503, str(exc), request.url.path))
 
+    @app.exception_handler(SessionGone)
+    async def session_gone(request: Request, exc: SessionGone):
+        return _response(_error(404, str(exc), request.url.path))
+
     @app.exception_handler(StateUnavailable)
     @app.exception_handler(StateRefused)
     async def state_error(request: Request, exc: Exception):
@@ -475,17 +551,17 @@ def sdk_face(gateway: Gateway) -> FastAPI:
         if request.project_id is not None:
             require_known_projects([request.project_id])
         # the SDK may send no metadata; the session reads back {} (its dict shape), as before the split
-        session_id = store.create_session(request.tags, request.user_metadata or {}, request.sdk_version,  # no metadata reads back {}
-                                          request.display_name)
+        session_id = await store.create_session(request.tags, request.user_metadata or {}, request.sdk_version,
+                                                request.display_name)
         return CreateSessionResponse(session_id=session_id, info_message=None, warning_message=None, error_message=None)
 
     @app.post("/api/v1/session_heartbeat", response_model=SessionHeartbeatResponse)
     async def session_heartbeat(request: SessionHeartbeatRequest):
-        touched = store.touch(request.session_id)
+        touched = await store.touch(request.session_id)
         if touched is None:
             raise HTTPException(status_code=404, detail=f"Session not found: {request.session_id}")
         if touched is False:   # the SDK stops its heartbeat loop on 410
-            session = store.get_session(request.session_id)
+            session = await store.get_session(request.session_id)
             if session is None:   # finished, then reaped between the two reads
                 raise HTTPException(status_code=404, detail=f"Session not found: {request.session_id}")
             raise HTTPException(status_code=410, detail=session.finished_message())
@@ -496,13 +572,13 @@ def sdk_face(gateway: Gateway) -> FastAPI:
         """A sampler names its owning model: a tinker:// model_path does, through the engine that
         holds the checkpoint. A bare base_model is a base-model sampler when the engine serves that
         base model; the engine's verdict (400 when it does not) is the answer."""
-        inactive = gateway.decider.inactive_session(request.session_id)
+        inactive = await gateway.decider.inactive_session(request.session_id)
         if inactive is not None:
             raise HTTPException(status_code=inactive.status, detail=inactive.message)
         if not request.model_path and not request.base_model:
             raise HTTPException(status_code=400, detail="Provide sampling_session_id or a tinker:// model_path")
         model_id = routing.model_of_path(request.model_path) if request.model_path else None
-        found = (gateway.decider.engine_of_model(model_id) if model_id is not None
+        found = (await gateway.decider.engine_of_model(model_id) if model_id is not None
                  else gateway.decider.base_model_engine(request.base_model) if not request.model_path
                  else Reject(404, f"model_path {request.model_path!r} names no model"))
         if isinstance(found, Reject):
@@ -521,8 +597,9 @@ def sdk_face(gateway: Gateway) -> FastAPI:
         if request.base_model and request.base_model != target.base_model:
             raise HTTPException(status_code=400, detail=f"base_model {request.base_model!r} is not the model's ({target.base_model!r})")
         sampling_session_id = f"{request.session_id}_{request.sampling_session_seq_id}_{uuid.uuid4().hex[:8]}"
-        sampler = store.add_sampler(sampling_session_id, request.session_id, target.model_id,
-                                    target.base_model, request.model_path, target.pinned_version)
+        sampler = Sampler(sampling_session_id, request.session_id, target.model_id, target.base_model, request.model_path,
+                          target.pinned_version, engine.start if target.model_id else None)
+        await store.add_sampler(sampler)
         gateway.samplers.put(sampler)
         logger.info("Created sampling session %s (parent=%s, model=%s, pinned=%s)",
                     sampling_session_id, request.session_id, target.model_id, target.pinned_version)
@@ -532,7 +609,7 @@ def sdk_face(gateway: Gateway) -> FastAPI:
     async def join_sampling_session(request: JoinSamplingSessionRequest):
         """A client id for a new client (unpickled SamplingClient) of an existing sampling session:
         the creator is 0; joiners get 1, 2, ... and put their seq_ids in the block 1e9 * client id."""
-        counter = store.join(request.sampling_session_id)
+        counter = await store.join(request.sampling_session_id)
         if counter is None:
             raise HTTPException(status_code=404, detail=f"Sampling session not found: {request.sampling_session_id}")
         return JoinSamplingSessionResponse(client_counter=counter)
@@ -540,7 +617,7 @@ def sdk_face(gateway: Gateway) -> FastAPI:
     @app.post("/api/v1/sessions/{session_id}/finish", response_model=FinishSessionResponse)
     async def finish_session(session_id: str, request: FinishSessionRequest):
         """First-wins; models and samplers are untouched: the reaper frees them once heartbeats stop."""
-        session = store.finish(session_id, request.reason.type, request.detail)
+        session = await store.finish(session_id, request.reason.type, request.detail)
         if session is None:
             raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
         assert session.finished_at is not None and session.finish_reason is not None
@@ -549,12 +626,12 @@ def sdk_face(gateway: Gateway) -> FastAPI:
 
     @app.get("/api/v1/sessions", response_model=ListSessionsResponse)
     async def list_sessions(limit: int = Query(20, ge=1, le=MAX_PAGE_LIMIT),
-                            offset: int = Query(0, ge=0, le=2**63 - 1)):   # SQLite's largest integer
-        return ListSessionsResponse(sessions=store.list_sessions(limit, offset))
+                            offset: int = Query(0, ge=0, le=2**63 - 1)):
+        return ListSessionsResponse(sessions=await store.list_sessions(limit, offset))
 
     @app.get("/api/v1/sessions/{session_id}", response_model=GetSessionResponse)
     async def get_session(session_id: str):
-        session = store.get_session(session_id)
+        session = await store.get_session(session_id)
         if session is None:
             raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
         return GetSessionResponse(training_run_ids=session.model_ids, sampler_ids=session.sampler_ids,
@@ -562,7 +639,7 @@ def sdk_face(gateway: Gateway) -> FastAPI:
 
     @app.post("/api/v1/sessions/search", response_model=SessionSearchResponse)
     async def search_sessions(request: SessionSearchRequest):
-        page, next_cursor = search(store.sessions_newest_first(), request)
+        page, next_cursor = search(await store.sessions_newest_first(), request)
         summaries = []
         for s in page:
             summaries.append(SessionSummary(
@@ -573,11 +650,9 @@ def sdk_face(gateway: Gateway) -> FastAPI:
 
     @app.get("/api/v1/samplers/{sampler_id}", response_model=GetSamplerResponse)
     async def get_sampler(sampler_id: str):
-        sampler = gateway.samplers.lookup(sampler_id)
+        sampler = await gateway.samplers.lookup(sampler_id)
         if sampler is None:
             raise HTTPException(status_code=404, detail=f"Sampler not found: {sampler_id}")
-        if sampler.base_model is None:
-            raise HTTPException(status_code=500, detail=f"Sampler {sampler_id} was recorded without a base model")
         return GetSamplerResponse(sampler_id=sampler.sampler_id, base_model=sampler.base_model, model_path=sampler.model_path)
 
     @app.get("/api/v1/get_server_capabilities", response_model=ServerCapabilities)
@@ -607,7 +682,7 @@ def sdk_face(gateway: Gateway) -> FastAPI:
         raw_path, query = request.scope["raw_path"].decode("latin-1"), request.scope["query_string"]
         try:
             reply = await gateway.handle(request.method, raw_path, query,
-                                         request.headers.raw, request.body, request.stream)
+                                         request.headers.raw, request.body, request.stream, request.is_disconnected)
         except ClientDisconnect:
             return Response(status_code=499)   # nobody is left to read it
         except EngineUnreachable as exc:
@@ -741,6 +816,15 @@ def gateway_control_face(registry: Registry, gateway: Gateway):
     `models/<id>` (a create that failed: the row goes)."""
     app = control_face(registry, gateway.engines)
 
+    @app.exception_handler(StateUnavailable)
+    @app.exception_handler(StateRefused)
+    async def state_error(request: Request, exc: Exception):
+        return state_refusal(exc, request.scope["path"])
+
+    @app.exception_handler(SessionGone)
+    async def session_gone(request: Request, exc: SessionGone):
+        return _engine_error(request, 404, str(exc))
+
     def registered(engine: str) -> bool:
         """Whether `engine` is registered, re-reading the shared file on a miss: the engine may have
         registered through another worker since this one's last refresh."""
@@ -751,23 +835,24 @@ def gateway_control_face(registry: Registry, gateway: Gateway):
     @app.post("/engines/{engine}/samplers")
     async def sampler_created(engine: str, sampler: SamplerCreated, request: Request):
         """The gateway records the sampler under its model's session so sampling requests can name it."""
-        if not registered(engine):
+        gateway.registry.refresh()   # this worker may still hold the row of the engine's last start
+        maker = gateway.registry.get(engine)
+        if maker is None:
             return _engine_error(request, 404, f"engine {engine!r} is not registered")
-        session_id = gateway.store.session_of_model(sampler.model_id)
+        session_id = await gateway.store.session_of_model(sampler.model_id)
         if session_id is None:
             return _engine_error(request, 404, f"model {sampler.model_id!r} is not recorded under any session")
-        row = gateway.store.add_sampler(sampler.sampler_id, session_id, sampler.model_id, sampler.base_model,
-                                        sampler.model_path, sampler.pinned_version)
+        row = Sampler(sampler.sampler_id, session_id, sampler.model_id, sampler.base_model, sampler.model_path,
+                      sampler.pinned_version, maker.start)
+        await gateway.store.add_sampler(row)
         gateway.samplers.put(row)
         return {"session_id": session_id}
 
     @app.delete("/engines/{engine}/models/{model_id}")
     async def model_failed(engine: str, model_id: str, request: Request):
         """A create the gateway recorded for this engine failed there: the row goes. Only the engine
-        the row names drops it; a row with no engine (written before the column existed) waits for the reaper."""
-        if not registered(engine):
-            return _engine_error(request, 404, f"engine {engine!r} is not registered")
-        if gateway.store.engine_of_model(model_id) != engine or not gateway.store.remove_model(model_id):
+        the row names drops it, also one this gateway holds no registration of. 404: no row names the model on that engine."""
+        if not await gateway.store.remove_failed(model_id, engine):
             return _engine_error(request, 404, f"model {model_id!r} is not recorded on engine {engine!r}")
         return Response(status_code=204)
 
@@ -795,41 +880,21 @@ class GatewayRefused(RuntimeError):
     """What an earlier release left under METADATA_DIR belongs to no one engine of several."""
 
 
-def open_shared(config: TrainingConfig) -> Tuple[Registry, SessionStore]:
-    """The registry and the session store every worker shares: `engines.db` and its sibling
-    `sessions.db` under METADATA_DIR, the directory made if missing. GatewayRefused with two or more engines
-    while an earlier release's engine files sit at METADATA_DIR or the store holds models with no engine: a
-    one-engine deployment gives them to its engine (EngineDir, `Gateway`), and this one cannot tell whose they are."""
+def open_shared(config: TrainingConfig) -> Registry:
+    """The registry every worker shares: `engines.db` under METADATA_DIR, the directory made if missing. GatewayRefused with
+    two or more engines while an earlier release's engine files sit at METADATA_DIR: a one-engine deployment gives them to
+    its engine (EngineDir), and this one cannot tell whose they are."""
     config.storage.metadata_dir.mkdir(parents=True, exist_ok=True)
-    registry = Registry(config.storage.metadata_dir / "engines.db")
-    try:
-        store = SessionStore(config.storage.metadata_dir / "sessions.db")
-    except BaseException:
-        registry.close()
-        raise
-    if not config.one_engine():
-        legacy = config.storage.legacy_engine_files()
-        unassigned = store.unassigned_models()
-        if legacy or unassigned:
-            store.close()
-            registry.close()
-            if legacy:
-                raise GatewayRefused(f"{ENGINES_ENV} lists several engines and an earlier release's engine files "
-                                     f"belong to no one of them: {', '.join(str(p) for p in legacy)}")
-            raise GatewayRefused(f"{ENGINES_ENV} lists several engines and {len(unassigned)} model(s) an earlier "
-                                 f"release recorded name no engine: {', '.join(unassigned[:5])}")
-    return registry, store
+    legacy = [] if config.one_engine() else config.storage.legacy_engine_files()
+    if legacy:
+        raise GatewayRefused(f"{ENGINES_ENV} lists several engines and an earlier release's engine files "
+                             f"belong to no one of them: {', '.join(str(p) for p in legacy)}")
+    return Registry(config.storage.metadata_dir / "engines.db")
 
 
-def build_faces(config: TrainingConfig, registry: Optional[Registry] = None, store: Optional[SessionStore] = None) -> Faces:
-    """The gateway over the given registry and store, or over the shared files (`open_shared`). A store
-    not given beside a given registry lives where it lives: in memory beside an in-memory registry,
-    else `sessions.db` beside the registry's file."""
+def build_faces(config: TrainingConfig, registry: Optional[Registry] = None) -> Faces:
+    """The gateway over the given registry, or over the shared one (`open_shared`)."""
     if registry is None:
-        if store is not None:
-            raise ValueError("a store without its registry: pass both, or neither for the shared files")
-        registry, store = open_shared(config)
-    elif store is None:
-        store = SessionStore(None if registry.path is None else registry.path.parent / "sessions.db")
-    gateway = Gateway(config, registry, store)
+        registry = open_shared(config)
+    gateway = Gateway(config, registry)
     return Faces(sdk_face(gateway), gateway_control_face(registry, gateway), gateway)

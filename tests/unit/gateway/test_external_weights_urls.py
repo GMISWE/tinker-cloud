@@ -15,7 +15,6 @@ import uvicorn
 from tinkercloud.training.checkpoints import CheckpointKind, CheckpointSaveOptions
 from training.gateway.app import build_faces
 from training.gateway.registry import Registry
-from training.gateway.sessions import SessionStore
 
 from .support import API_KEY, config
 
@@ -27,7 +26,7 @@ SAVE = CheckpointSaveOptions(ttl_seconds=None, overwrite=True, user_metadata=Non
 
 @pytest.fixture
 def server(store):
-    app = build_faces(config(storage={"checkpoint_base": str(store.base), "metadata_dir": str(store.base / "meta")}), Registry(), SessionStore(None)).sdk
+    app = build_faces(config(storage={"checkpoint_base": str(store.base), "metadata_dir": str(store.base / "meta")}), Registry()).sdk
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     srv = uvicorn.Server(uvicorn.Config(app, log_level="warning", lifespan="off"))

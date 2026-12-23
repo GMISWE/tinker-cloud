@@ -5,7 +5,6 @@ import orjson
 
 from training.gateway.app import build_faces
 from training.gateway.registry import Registry
-from training.gateway.sessions import SessionStore
 
 from .support import API_KEY, config, run
 
@@ -21,7 +20,7 @@ def _scripted(messages):
 def test_the_sdk_face_answers_nobody_and_the_engine_gets_a_cut_off_body(tmp_path):
     async def main():
         registry = Registry()
-        app = build_faces(config(), registry, SessionStore(None)).sdk
+        app = build_faces(config(), registry).sdk
         sock = str(tmp_path / "e.sock")
         seen = []
 

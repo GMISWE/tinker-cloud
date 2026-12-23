@@ -2,7 +2,7 @@
 import pytest
 
 from tinkercloud.training.gateway.search import search
-from tinkercloud.training.gateway.sessions import SessionStore
+from .sync_store import SessionStore, raw
 from tinkercloud.training.models.requests import SessionSearchRequest, UnknownProject
 
 
@@ -14,7 +14,9 @@ def _store_with(n):
 
 def test_ties_on_created_at_still_page_exactly_once():
     store, ids = _store_with(5)
-    store._conn.execute("UPDATE sessions SET created_at = '2026-11-06T00:00:00+00:00'")   # one timestamp for all
+    for sid in ids:
+        raw(b"HSET", f"session:{{{sid}}}".encode(), b"created_at", b"1794000000.000000")
+        raw(b"ZADD", b"sessions", b"1", sid.encode())   # one timestamp for all
     seen, cursor = [], None
     while True:
         page, cursor_doc = search(store.sessions_newest_first(), SessionSearchRequest(limit=2, cursor=cursor))

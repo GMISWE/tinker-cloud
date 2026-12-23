@@ -221,7 +221,7 @@ def test_the_aiohttp_client_reuses_an_idle_connection(tmp_path):
                 await h.register()
                 for _ in range(3):
                     assert (await h.post("/api/v1/echo", b"x")).status_code == 200
-                connector = h.gateway.pool._clients["fake"]._session.connector
+                connector = h.gateway.pool._clients[h.engine_socket]._session.connector
                 (key, idle), = connector._conns.items()
                 assert len(idle) == 1
                 proto, since = idle[0]
@@ -253,7 +253,7 @@ def test_the_engine_pool_leaves_a_slot_of_the_hosts_socket_queue_free(tmp_path, 
             async with serve_uds(h.engine, h.engine_socket):
                 await h.register()
                 assert (await h.post("/api/v1/echo", b"x")).status_code == 200
-                assert h.gateway.pool._clients["fake"]._session.connector.limit == pool
+                assert h.gateway.pool._clients[h.engine_socket]._session.connector.limit == pool
         finally:
             await h.close()
     run(main())

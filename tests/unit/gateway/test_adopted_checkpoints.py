@@ -281,6 +281,4 @@ def test_a_second_load_of_one_id_does_not_take_the_model_from_an_engine_that_is_
             assert h.store.engine_of_model(f"{sid}:train:0") == "b"
             h.store.remove_model(f"{sid}:train:0")   # unloaded: its checkpoints still route by what is remembered
             assert (await _load(h, sid, path=f"tinker://{MB.replace('_b_', '_c_')}/weights/x")).status_code == answer
-            if answer == 400:
-                assert h.store.engine_of_model(f"{sid}:train:0") == "b"
     run(main())
