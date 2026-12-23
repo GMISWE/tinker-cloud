@@ -202,6 +202,10 @@ class Gateway:
             # this worker knows no engine: another worker may have taken the registration since its last refresh
             self.registry.refresh()
             decision = self.decider.decide(path, query, headers, body if isinstance(body, bytes) else None)
+        if isinstance(decision, Reject) and decision.checkpoints_of is not None:
+            adopted = await self.records.adopted(*decision.checkpoints_of)
+            if adopted is not None:
+                decision = self.decider.decide(path, query, headers, body if isinstance(body, bytes) else None, adopted)
         if isinstance(decision, Reject):
             return _error(decision.status, decision.message, path)
         return await self._send(decision, method, path, query, headers, body)
