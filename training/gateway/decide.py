@@ -188,6 +188,13 @@ class Decider:
             return Reject(404, f"engine {name!r} is down: {id_!r} went with it")
         return engine
 
+    def _adopter(self, name: str, run_id: str) -> Union[EngineRow, Reject]:
+        """The UP engine that took over the checkpoints of `run_id`; 503 until it is: it does so before it registers."""
+        engine = self.current_row(name)
+        if engine is None or not engine.up:
+            return Reject(503, f"engine {name!r}, which took over the checkpoints of {run_id!r}, is not up")
+        return engine
+
     def base_model_engine(self, base_model: str) -> Union[EngineRow, Reject]:
         """The engine the engines table gives `base_model`, or with no table the one registered engine: 400 for a
         base model no engine serves, 503 while its engine is not registered or DOWN."""
@@ -215,9 +222,11 @@ class Decider:
             # a load into a model is decided by its model_id; one that creates its model, by the checkpoint's path
             for_checkpoint = routing.CHECKPOINT_OP.match(path) is not None or (
                 path == LOAD_WEIGHTS and doc is not None and not isinstance(doc.get("model_id"), str))
-            if for_checkpoint and adopted is not None:   # any engine reads the files; a new run needs its base model served
-                engine = (self.base_model_engine(adopted.base_model) if path == LOAD_WEIGHTS
-                          else self._model_engine(adopted.engine, id_, for_checkpoint))
+            if for_checkpoint and adopted is not None:
+                # any engine reads the files, and a new run needs one that serves its base model; with none recorded,
+                # the engine that has the checkpoint refuses the load
+                engine = (self.base_model_engine(adopted.base_model) if path == LOAD_WEIGHTS and adopted.base_model is not None
+                          else self._adopter(adopted.engine, id_))
             else:
                 engine = (self._model_engine(name, id_, for_checkpoint) if name is not None
                           else self.engine_of_model(id_, for_checkpoint))
