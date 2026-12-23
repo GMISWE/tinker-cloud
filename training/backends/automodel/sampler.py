@@ -5,23 +5,18 @@ subprocess from /opt/vllm-env (image: backends/automodel/docker). The training e
 imports vLLM; the backend talks to the server over HTTP and loads tenant
 adapters into it by name (backend.py).
 
-The subprocess is bound to the actor: it inherits Ray's CUDA_VISIBLE_DEVICES,
-asks the kernel for SIGKILL when the actor process dies (PR_SET_PDEATHSIG), and
-runs in its own session so stop() signals the API server and vLLM's engine
-process together. Killing the actor, by delete or by the leftover sweep (R5),
-therefore frees the GPU.
+The subprocess is bound to the actor (common/owned_process.py): it inherits
+Ray's CUDA_VISIBLE_DEVICES, and vLLM's API server and engine process both stop
+when the actor stops it or dies. Killing the actor, by delete or by the sweep of
+an earlier server's leftovers, therefore frees the GPU, up to 30 s later.
 
 Names: placement group `am-infer-<key>`, actor `am-infer-<key>-host`, key =
 hash of the base model name. Neither is detached.
 """
 import asyncio
-import ctypes
 import http.client
 import logging
-import os
-import signal
 import socket
-import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -33,6 +28,7 @@ from ray.util.placement_group import placement_group, remove_placement_group
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from ..base import BackendError
+from ..common.owned_process import OwnedProcess
 from .config import AutomodelConfig
 from .group import NAME_PREFIX, PG_READY_TIMEOUT_S
 
@@ -43,15 +39,6 @@ VLLM_SERVER = "/opt/vllm-env/bin/vllm-api-server"
 BOOT_TIMEOUT_S = 900.0
 # vLLM's --max-logprobs: the top-k it computes per position (handle.max_topk_logprobs).
 MAX_LOGPROBS = 20
-PR_SET_PDEATHSIG = 1
-
-
-def _die_with_parent() -> None:
-    """Runs in the child between fork and exec; survives the exec."""
-    libc = ctypes.CDLL("libc.so.6", use_errno=True)
-    if libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL) != 0:
-        errno = ctypes.get_errno()
-        raise OSError(errno, f"prctl(PR_SET_PDEATHSIG): {os.strerror(errno)}")
 
 
 def _healthy(url: str) -> bool:
@@ -68,7 +55,7 @@ class SamplerHost:
     """Wrap with ray.remote(num_gpus=1, num_cpus=1); one per base model."""
 
     def __init__(self):
-        self.proc: Optional[subprocess.Popen] = None
+        self.proc: Optional[OwnedProcess] = None
         self.url: Optional[str] = None
         self.log_path: Optional[str] = None
 
@@ -90,34 +77,25 @@ class SamplerHost:
             "--max-logprobs", str(MAX_LOGPROBS),
         ]
         with open(self.log_path, "ab") as log:
-            self.proc = subprocess.Popen(
-                args, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                start_new_session=True, preexec_fn=_die_with_parent)
+            self.proc = OwnedProcess(args, log)
         deadline = time.monotonic() + BOOT_TIMEOUT_S
         while time.monotonic() < deadline:
-            if self.proc.poll() is not None:
+            exit_code = self.proc.poll()
+            if exit_code is not None:
                 raise RuntimeError(
-                    f"vLLM for {base_model} exited with {self.proc.returncode} while starting "
+                    f"vLLM for {base_model} exited with {exit_code} while starting "
                     f"(log {self.log_path}):\n{self._tail()}")
             if _healthy(self.url):
                 return self.url
             time.sleep(2.0)
-        self.stop()
-        raise RuntimeError(
+        raise RuntimeError(   # the caller stops this host, and vLLM with it
             f"vLLM for {base_model} did not answer /health within {BOOT_TIMEOUT_S:.0f}s "
             f"(log {self.log_path}):\n{self._tail()}")
 
     def stop(self) -> None:
-        """SIGTERM the server's session (API server and engine process), SIGKILL
-        it if it has not exited in 30 s. Safe to call twice."""
-        if self.proc is None or self.proc.poll() is not None:
-            return
-        os.killpg(self.proc.pid, signal.SIGTERM)
-        try:
-            self.proc.wait(timeout=30.0)
-        except subprocess.TimeoutExpired:
-            os.killpg(self.proc.pid, signal.SIGKILL)
-            self.proc.wait()
+        """Stop vLLM, its engine process included. Safe to call twice."""
+        if self.proc is not None:
+            self.proc.stop()
 
     def _tail(self, lines: int = 30) -> str:
         assert self.log_path is not None
@@ -167,14 +145,19 @@ class SamplerGroup:
             raise
 
     async def stop(self) -> None:
-        """Stop vLLM, kill the host, free the bundle. Safe to call twice."""
-        if self.host is not None:
-            try:
-                await self.host.stop.remote()   # graceful: vLLM reaps its engine process
-            except RayActorError:
-                pass   # the host is already dead; its vLLM died with it (PDEATHSIG)
-            ray.kill(self.host, no_restart=True)
-            self.host = None
-        if self.pg is not None:
-            remove_placement_group(self.pg)
-            self.pg = None
+        """Stop vLLM, kill the host, free the bundle, the last two also when vLLM does not stop: nothing a
+        caller could do would end it. Safe to call twice."""
+        try:
+            if self.host is not None:
+                await self.host.stop.remote()
+        except RayActorError:
+            pass   # the host is already dead; its vLLM stops with it (OwnedProcess)
+        except RayTaskError as e:
+            logger.error("vLLM of sampler %s did not stop, and its GPU stays in use: %s", self.key, e.cause)
+        finally:
+            if self.host is not None:
+                ray.kill(self.host, no_restart=True)
+                self.host = None
+            if self.pg is not None:
+                remove_placement_group(self.pg)
+                self.pg = None
