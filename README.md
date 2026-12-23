@@ -22,6 +22,7 @@ so its per-step values are the backend's aggregate loss. Measured in August 2026
 
 ## News
 
+- **next** We are bringing tml's KL0 gate to tinkercloud.
 - **2026-12-16** The server passes the conformance suite on tinker SDK 0.43.0; [release/README.md](release/README.md)
   lists every SDK release it was run against ([#406](https://github.com/GMISWE/tinker-cloud/pull/406), [#338](https://github.com/GMISWE/tinker-cloud/pull/338)).
 - **2026-12-13** New `torchtitan` backend: full-weight supervised training on TorchTitan ([#373](https://github.com/GMISWE/tinker-cloud/pull/373)).
@@ -62,7 +63,8 @@ so its per-step values are the backend's aggregate loss. Measured in August 2026
 ## Backends
 
 One server process serves one backend. Each implements the same `TrainingBackend` interface
-(`training/backends/`).
+(`training/backends/`). 
+Megatron_bridge will be merged to MLM module and without further request we will not support new backends.
 
 | Backend | Engine | Serves | Notes |
 |---|---|---|---|
