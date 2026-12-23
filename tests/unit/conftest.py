@@ -11,7 +11,8 @@ import pytest
 
 # the directories and files of tests/unit whose tests start server processes
 START_SERVERS = {"engine", "gateway", "test_env_config.py", "test_rotate_readiness_marker.py",
-                 "test_single_process_stop.py", "test_state.py", "checkpoints", "routers", "services", "state"}
+                 "test_shutdown_limit.py", "test_single_process_stop.py", "test_state.py",
+                 "checkpoints", "routers", "services", "state"}
 
 
 @pytest.fixture(autouse=True)
