@@ -380,6 +380,7 @@ class CheckpointStore(CheckpointReader):
         """Record a save in flight and hand back where to write. An existing live name is refused unless overwrite is
         true. ``optimizer_config`` is the model's optimizer family record."""
         ref = CheckpointRef.make(model_id, kind, name)
+        await self.record_failures()   # a save whose failure waits to be recorded would refuse this one
         step = await self.record_store.next_step(model_id) if persist else None
         saving = {
             "model_id": ref.model_id, "kind": ref.kind.value, "name": ref.name,
@@ -459,10 +460,16 @@ class CheckpointStore(CheckpointReader):
             self._unrecorded.append(write)
 
     async def record_failures(self) -> None:
-        """Record the failures the state server did not take."""
-        while self._unrecorded:
-            await self._unrecorded[0]()
-            self._unrecorded.pop(0)
+        """Record the failures the state server did not take, each whatever becomes of the others: a full server refuses
+        some writes and takes others. What it does not take now stays for the next call."""
+        for write in list(self._unrecorded):
+            try:
+                await write()
+            except (StateUnavailable, StateRefused) as e:
+                logger.warning("A failure is still not recorded (%s); it is tried again", e)
+                continue
+            if write in self._unrecorded:   # the upkeep and a request may both be at it
+                self._unrecorded.remove(write)
 
     async def set_ttl(self, ref: CheckpointRef, ttl_seconds: Optional[int]) -> bool:
         """Expire a persistent checkpoint ``ttl_seconds`` from now, or never (None). A save in flight raises
@@ -474,6 +481,7 @@ class CheckpointStore(CheckpointReader):
             if entry.current is None or entry.current["ephemeral"] or is_expired(entry.current):
                 raise CheckpointNotFound(ref.uri)
             return Entry({**entry.current, "expires_at": _expires_at(ttl_seconds)}, None)
+        await self.record_failures()
         try:
             await self._change(ref, expire)
         except CheckpointNotFound:
@@ -487,6 +495,7 @@ class CheckpointStore(CheckpointReader):
             if entry.saving is not None:
                 raise CheckpointPending(f"Checkpoint is still being created, so it cannot be deleted yet: {ref.uri}")
             return Entry(None, None)
+        await self.record_failures()
         deleted = (await self._change(ref, remove)).current is not None
         if deleted:
             logger.info("Deleted checkpoint %s", ref.uri)

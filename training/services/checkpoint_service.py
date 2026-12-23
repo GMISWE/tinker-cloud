@@ -12,6 +12,8 @@ import uuid
 from datetime import datetime
 from typing import Dict, Any, Optional
 
+from tinkercloud_state_client import StateRefused, StateUnavailable
+
 from ..backends.base import TrainingBackend
 from ..core.model_state import ModelNotFound
 from ..checkpoints import CheckpointKind, CheckpointRef, CheckpointSaveOptions, CheckpointStore
@@ -132,9 +134,12 @@ class CheckpointService:
         logger.info("[%s] Loading %s for %s from %s", request_id,
                     "weights + optimizer state" if optimizer else "weights", model_id, ref.uri)
         await self.backend.load_checkpoint(handle, root, optimizer=optimizer)
-        await self.store.record_store.update_run(
-            model_id, {"loaded_from": ref.uri, "last_request_time": datetime.now().isoformat()},
-        )
+        try:
+            await self.store.record_store.update_run(
+                model_id, {"loaded_from": ref.uri, "last_request_time": datetime.now().isoformat()},
+            )
+        except (StateUnavailable, StateRefused):   # the model holds the weights whatever its record says: the load is done
+            logger.exception("[%s] Loaded %s into %s, but the run's record does not say so", request_id, ref.uri, model_id)
         return {"type": "load_weights", "path": ref.uri, "model_id": model_id}
 
     async def save_ephemeral_sampler(

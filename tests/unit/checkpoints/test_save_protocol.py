@@ -175,11 +175,10 @@ def test_a_save_that_ends_while_the_state_server_is_down_is_settled_once_it_is_b
         await store.try_fail(new, "state server down")
         await asyncio.to_thread(start)
         for _ in range(50):
-            try:
-                await store.record_failures()
+            await store.record_failures()
+            if (await store.get(old.ref))["status"] == "completed":
                 break
-            except StateUnavailable:
-                await asyncio.sleep(0.1)
+            await asyncio.sleep(0.1)
         assert (await store.require(old.ref))["step"] == 1 and (old.root / "f").read_bytes() == b"old"
     asyncio.run(main())
 
@@ -299,4 +298,45 @@ def test_the_files_of_a_save_whose_record_a_crash_lost_are_removed(saves, record
             await saves.complete(t)
         await saves.try_fail(t, "x")
         assert await saves.remove_dropped(older_than_s=-1) == 1 and not t.root.exists() and await saves.get(t.ref) is None
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("then", ["save", "ttl", "delete"])
+def test_a_failure_not_recorded_yet_refuses_no_later_request_for_the_name(saves, monkeypatch, then):
+    """The state server went away for a moment, and is back before the next pass of the upkeep."""
+    async def no_answer(ticket, error):
+        raise StateUnavailable("no answer")
+
+    async def main():
+        old = await saved(saves)
+        new = await begin(saves)
+        with monkeypatch.context() as m:
+            m.setattr(saves, "fail", no_answer)
+            await saves.try_fail(new, "x")
+            assert (await saves.get(old.ref))["status"] == "pending"
+        if then == "save":
+            await saves.complete(await begin(saves))
+        else:
+            assert await (saves.set_ttl(old.ref, 3600) if then == "ttl" else saves.delete(old.ref))
+    asyncio.run(main())
+
+
+def test_a_failure_the_state_server_refuses_holds_up_no_other(saves, records, monkeypatch):
+    """With its memory full it takes the removal of a run, and not the record of a failed save."""
+    async def refused(ticket, error):
+        raise StateRefused("OOM")
+
+    async def no_answer(run):
+        raise StateUnavailable("no answer")
+
+    async def main():
+        run = {"training_run_id": "r", "model_id": "r", "created_at": "2026-01-01T00:00:00"}
+        await records.save_run("r", run)
+        monkeypatch.setattr(saves, "fail", refused)
+        await saves.try_fail(await begin(saves), "x")
+        with monkeypatch.context() as m:
+            m.setattr(saves.record_store, "delete_run", no_answer)
+            await saves.drop_run(run)
+        await saves.record_failures()
+        assert await records.run("r") is None
     asyncio.run(main())

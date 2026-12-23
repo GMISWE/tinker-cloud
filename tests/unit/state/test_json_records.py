@@ -8,12 +8,13 @@ import sys
 
 import pytest
 
-from tinkercloud.training.checkpoints import CheckpointKind, CheckpointRef, CheckpointStore
+from tinkercloud.training.checkpoints import CheckpointKind, CheckpointRef, CheckpointSaveOptions, CheckpointStore
 from tinkercloud.training.config import StorageConfig
 from tinkercloud.training.config import EngineEntry, EnginesTable
 from tinkercloud.training.state import json_records
 
-RUN = {"training_run_id": "m", "base_model": "b", "created_at": "2026-01-01T00:00:00", "is_lora": True, "lora_rank": 2}
+RUN = {"training_run_id": "m", "base_model": "b", "created_at": "2026-01-01T00:00:00", "is_lora": True, "lora_rank": 2,
+       "last_request_time": "2026-01-01T00:00:00"}
 
 
 def record(name, status="completed", kind="weights", **more):
@@ -55,7 +56,7 @@ def test_everything_comes_over_once_and_the_files_stay(old, records):
 
     async def main():
         assert await json_records.waiting(records, storage) == [storage.engine_dir("e")]
-        assert sorted(await asyncio.gather(*(json_records.take_over(records, storage, "e", "e") for _ in range(5)))) == [False] * 4 + [True]
+        assert sorted(await asyncio.gather(*(json_records.take_over(records, storage, "e") for _ in range(5)))) == [False] * 4 + [True]
         assert await json_records.waiting(records, storage) == []
         store = CheckpointStore(storage.checkpoint_base, records, "e")
         ref = CheckpointRef.make("m", CheckpointKind.WEIGHTS, "a.b")
@@ -64,7 +65,7 @@ def test_everything_comes_over_once_and_the_files_stay(old, records):
         assert await records.next_step("m") == 8 and await records.next_step("n") == 5
         assert {r["name"]: r["status"] for r in await store.list("m")} == {"a.b": "completed", "f": "failed"}
         assert await store.delete(ref)                # a later start does not bring it back
-        assert not await json_records.take_over(records, storage, "e", "e") and await store.get(ref) is None
+        assert not await json_records.take_over(records, storage, "e") and await store.get(ref) is None
         assert await store.remove_dropped(older_than_s=-1) == 1 and not (storage.checkpoint_base / "m/weights/a.b").exists()
     asyncio.run(main())
     assert snapshot(storage.metadata_dir) == before
@@ -79,7 +80,7 @@ def test_an_interrupted_overwrite_comes_over_as_the_checkpoint_it_was_replacing(
         files("weights/c", b"part of the new")
 
     async def main():
-        await json_records.take_over(records, storage, "e", "e")
+        await json_records.take_over(records, storage, "e")
         store = CheckpointStore(storage.checkpoint_base, records, "e")
         assert await store.fail_unfinished() == 1
         await store.remove_dropped(older_than_s=-1)
@@ -90,8 +91,9 @@ def test_an_interrupted_overwrite_comes_over_as_the_checkpoint_it_was_replacing(
     asyncio.run(main())
 
 
-@pytest.mark.parametrize("text", ["{", "[]", "", "\x00", "[" * 100000, "{}", '{"created_at": 5}'],
-                         ids=["cut", "list", "empty", "nul", "deep", "no-fields", "bad-time"])
+@pytest.mark.parametrize("text", ["{", "[]", "", "\x00", "[" * 100000, "{}", '{"created_at": 5}',
+                                  '{"created_at": "2026-01-01T00:00:00"}'],
+                         ids=["cut", "list", "empty", "nul", "deep", "no-fields", "bad-time", "only-a-time"])
 def test_a_file_that_holds_no_record_is_named_and_nothing_comes_over(old, records, text):
     put, _, storage = old
     put("training_runs/m.json", RUN)
@@ -99,8 +101,23 @@ def test_a_file_that_holds_no_record_is_named_and_nothing_comes_over(old, record
 
     async def main():
         with pytest.raises(json_records.RecordsUnreadable, match="bad.json"):
-            await json_records.take_over(records, storage, "e", "e")
+            await json_records.take_over(records, storage, "e")
         assert await records.run("m") is None and not await records.taken_over("e")
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("change", [{"created_at": None}, {"created_at": "soon"}, {"model_id": None}, {"kind": "odd"},
+                                    {"status": "odd"}, {"expires_at": "2026-01-01"}], ids=str)
+def test_a_checkpoint_no_list_could_show_stops_the_import(old, records, change):
+    """It came over, and every list answered 500 from then on: the file is not read again."""
+    put, _, storage = old
+    doc = {**record("c"), **change}
+    put("checkpoints/m/weights--c.json", {name: value for name, value in doc.items() if value is not None or name == "expires_at"})
+
+    async def main():
+        with pytest.raises(json_records.RecordsUnreadable, match="weights--c.json"):
+            await json_records.take_over(records, storage, "e")
+        assert not await records.taken_over("e")
     asyncio.run(main())
 
 
@@ -111,7 +128,7 @@ def test_many_records_come_over_in_one_write(old, records):
         put(f"checkpoints/m{i}/weights--c.json", {**record("c"), "model_id": f"m{i}"})
 
     async def main():
-        assert await json_records.take_over(records, storage, "e", "e")
+        assert await json_records.take_over(records, storage, "e")
         assert (await records.page_of_runs(1, 0))[1] == 3000 and len(await records.models("e")) == 3000
     asyncio.run(main())
 
@@ -122,7 +139,7 @@ def test_a_save_over_a_checkpoint_that_had_no_files_does_not_come_over_as_comple
     files("weights/c", b"part of the new")
 
     async def main():
-        await json_records.take_over(records, storage, "e", "e")
+        await json_records.take_over(records, storage, "e")
         store = CheckpointStore(storage.checkpoint_base, records, "e")
         assert await store.fail_unfinished() == 1
         assert [r["status"] for r in await store.list("m")] == ["failed"]
@@ -186,4 +203,25 @@ def test_what_is_no_engines_directory_neither_stops_a_start_nor_holds_the_lists(
         await json_records.take_over_retired(records, storage, "new", None)
         assert await records.run("m") == RUN and await json_records.waiting(records, storage) == []
     asyncio.run(main())
-    assert list((engines / "empty").iterdir()) == []
+
+
+def test_what_a_retired_engine_left_in_the_state_server_is_kept_by_the_engine_that_starts(old, records):
+    """An engine renamed after the import, or made since: its records have no files to come over from."""
+    _, _, storage = old
+    storage.engine_dir("e").mkdir(parents=True)
+    options = CheckpointSaveOptions(ttl_seconds=None, overwrite=True, user_metadata=None)
+
+    async def main():
+        gone, store = (CheckpointStore(storage.checkpoint_base, records, name) for name in ("e", "new"))
+        first = await gone.begin_save("m", CheckpointKind.WEIGHTS, "c", options=options, optimizer_config={"type": "adamw"})
+        await gone.complete(first)
+        dropped = await gone.begin_save("m", CheckpointKind.WEIGHTS, "d", options=options, optimizer_config={"type": "adamw"})
+        await gone.complete(dropped)
+        assert await gone.delete(dropped.ref)
+        await gone.begin_save("m", CheckpointKind.WEIGHTS, "c", options=options, optimizer_config={"type": "adamw"})
+        await json_records.take_over_retired(records, storage, "new", EnginesTable(entries=[EngineEntry(name="e", backend="fake")]))
+        assert await store.fail_unfinished() == 0     # the table's engine starts again, and does it itself
+        await json_records.take_over_retired(records, storage, "new", None)
+        assert await store.fail_unfinished() == 1 and (await store.require(first.ref))["step"] == 1
+        assert await store.remove_dropped(older_than_s=-1) == 2 and not dropped.root.exists() and first.root.exists()
+    asyncio.run(main())

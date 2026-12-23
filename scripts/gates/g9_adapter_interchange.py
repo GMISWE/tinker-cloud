@@ -18,7 +18,8 @@ Two modes, both against a live TinkerCloud server plus a local fp32 HF oracle:
 PASS bar: E1 (corr > 0.999 and |mean logprob gap| < 0.03 nats) — the
 cross-engine envelope measured in 006 (G_lp 0.004, G8a 0.031).
 
-Usage:
+Usage (`export` reads the checkpoint's directory from its record: set TINKERCLOUD_STATE_URL to the server's, which
+`scripts/lib/state_server.sh start <the deployment's state directory>` prints for a running one too):
   python3 -B scripts/gates/g9_adapter_interchange.py export \
       --steps 3 --name g9-seam --out /data/g9_export_<backend>.json
   # kubectl cp /data/checkpoints/<run_id>/saves/<id>/<name> to the destination pod
@@ -255,6 +256,8 @@ def main():
 
     if args.mode == "import" and not (args.resume and args.reference):
         ap.error("import mode needs --resume and --reference")
+    if args.mode == "export" and "TINKERCLOUD_STATE_URL" not in os.environ:   # before the training, not after it
+        ap.error("export mode needs TINKERCLOUD_STATE_URL, the server's state server")
 
     result = run_export(args) if args.mode == "export" else run_import(args)
 

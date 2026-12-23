@@ -124,3 +124,14 @@ def test_an_unwritable_rollback_keeps_the_backend_error_and_is_made_up_for(store
             asyncio.run(save())
     store.record_failures()
     assert (store.require(ref) / "w.bin").read_bytes() == b"old" and store.delete(ref)
+
+
+def test_a_load_the_state_server_does_not_record_is_done(store, monkeypatch):
+    """The model held the weights, and the client was told that the load failed."""
+    saved = store.begin_save("m", W, "w", options=SAVE_OPTIONS, optimizer_config=ADAMW)
+    store.complete(saved)
+    backend = SimpleNamespace(load_checkpoint=AsyncMock())
+    monkeypatch.setattr(store.real.record_store, "update_run", AsyncMock(side_effect=StateRefused("OOM")))
+    done = asyncio.run(CheckpointService(backend, store.real).load_weights(
+        "n", "r", saved.ref, {"n": {"backend_handle": object()}}))
+    assert done["path"] == saved.ref.uri and backend.load_checkpoint.await_count == 1
