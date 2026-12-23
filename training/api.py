@@ -100,7 +100,7 @@ def create_app(config: TrainingConfig) -> FastAPI:
         futures_storage = FuturesStorage(futures_db)
         config_obj.storage.checkpoint_base.mkdir(parents=True, exist_ok=True)
         records = Records(config_obj.storage.state_url)
-        if await take_over(records, config_obj.storage, engine_name()):
+        if await take_over(records, config_obj.storage, engine_name(), writer=engine_name()):
             logger.info("Took over the training runs and checkpoints an earlier release recorded in %s", engine_dir)
         await take_over_retired(records, config_obj.storage, engine_name(), config_obj.engines)
         checkpoint_store = CheckpointStore(config_obj.storage.checkpoint_base, records, engine_name())

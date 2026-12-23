@@ -30,7 +30,7 @@ def validation_refusal(exc: RequestValidationError) -> JSONResponse:
 
 def state_refusal(exc: Exception, path: str) -> JSONResponse:
     """503 while the state server does not answer; 500 for an error it answers with (its memory is full). The SDK
-    retries both. The client gets no detail of the first: its text names the server's socket."""
+    retries both. The client gets a message of ours for the first: its own text is an errno's, such as "broken pipe"."""
     logger.error("State server: %s: %s", type(exc).__name__, exc)
     status, message = ((503, "the state server does not answer; retry") if isinstance(exc, StateUnavailable)
                        else (500, f"the state server refused: {exc}"))

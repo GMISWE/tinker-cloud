@@ -49,7 +49,7 @@ def test_no_list_holds_the_event_loop(records, tmp_path):
         return sorted(longest)[2]
 
     async def main():
-        await records.take_over("e", runs, entries, {m: PER_MODEL for m in ids})
+        await records.take_over("e", "e", runs, entries, {m: PER_MODEL for m in ids})
         page, total = await served.checkpoints(100, 0)
         assert (len(page), total) == (100, MODELS * PER_MODEL)
         ticker = asyncio.create_task(tick())
