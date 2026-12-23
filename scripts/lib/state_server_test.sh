@@ -33,7 +33,10 @@ case_is "a start through a symlink finds the same server" "redis+unix://$d/valke
 # catches: a server that evicts records when it is full, or listens beyond its socket
 ask SET old v > /dev/null; ask CONFIG SET maxmemory 1 > /dev/null
 case_is "a full server refuses a write and drops nothing" "OOM v" "$(ask SET new v | cut -c1-3) $(ask GET old)"
-ask CONFIG SET maxmemory 0 > /dev/null
+# catches: a server started without a limit (by an earlier script) left without one, which takes the target's memory
+ask CONFIG SET maxmemory 0 > /dev/null; "$script" start "$d" > /dev/null
+case_is "a start gives the server its memory limit, a running one too" "1073741824 noeviction" \
+  "$(ask CONFIG GET maxmemory | tail -1) $(ask CONFIG GET maxmemory-policy | tail -1)"
 case_is "it listens on no port" 0 "$(ask CONFIG GET port | tail -1)"
 case_is "only its user opens the socket" srwx------ "$(find "$d/valkey.sock" -printf '%M' 2> /dev/null || stat -f %Sp "$d/valkey.sock")"
 # catches: data another user of the host can read, where /data is a host or cluster directory

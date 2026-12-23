@@ -14,13 +14,12 @@ EX_TIMEOUT() { timeout "$1" ssh -o BatchMode=yes "$MAC_HOST" "bash -c $(printf '
 
 # mac_setup <setup_mac.sh>: stops a running server, then replaces the code and brings the venv up to date.
 # The deploy copied the bundle to /tmp/code.tar.gz before this. A host the setup refuses (not an Apple
-# Silicon Mac, no uv, no python3, a state server that does not start) is refused before the stop: its server, if it
-# runs one, keeps running. A stop that is refused leaves the state server up, for the API server may still use it.
+# Silicon Mac, no uv, no python3, no valkey) is refused before the stop. A deploy that fails after the stop leaves no
+# API server: the Mac is one developer's, who deploys again.
 mac_setup() {
   CP "$1" /tmp/setup_mac.sh \
     && EX "MAC_DIR=$MAC_DIR bash /tmp/setup_mac.sh check" \
-    && { EX "$(mac_server_stop)" || {
-      echo "ERROR: the deploy stopped here; the state server (Valkey) of $MAC_DIR/data/state still runs. If no API server of $MAC_DIR runs, end it on the Mac, from the home directory: tar xzOf /tmp/code.tar.gz tinker-cloud/scripts/lib/state_server.sh | bash -s stop $MAC_DIR/data/state"; false; }; } \
+    && EX "$(mac_server_stop)" \
     && EX "MAC_DIR=$MAC_DIR bash /tmp/setup_mac.sh"
 }
 

@@ -134,12 +134,30 @@ CP() { :; }
 EX() { echo "$1" >> "$calls"; case "$1" in *setup_mac.sh*) PATH=$T/bin:$PATH bash -c "${1//\/tmp\/setup_mac.sh/$here/setup_mac.sh}" ;; esac; }
 out=$(mac_setup "$here/setup_mac.sh" 2>&1); rc=$?
 case_is "a host the setup refuses is not stopped" "1 0 1" "$rc $(grep -c server.pid "$calls") $(grep -c 'runs on an Apple Silicon Mac' <<< "$out")"
-# catches: a refused deploy that leaves a Valkey behind on a workstation and does not say so, or goes on to the setup
+# catches: a deploy that goes on to replace the code under a server it could not stop
 : > "$calls"
 EX() { echo "$1" >> "$calls"; case "$1" in *setup_mac.sh*) ;; *) false ;; esac; }
 out=$(mac_setup "$here/setup_mac.sh" 2>&1); rc=$?
-case_is "a refused stop ends the deploy and names the state server it leaves" "1 1 1" \
-  "$rc $(grep -c setup_mac.sh "$calls") $(grep -c "state server (Valkey) of $MAC_DIR/data/state still runs.*stop $MAC_DIR/data/state$" <<< "$out")"
+case_is "a refused stop ends the deploy" "1 1" "$rc $(grep -c setup_mac.sh "$calls")"
+# catches: a state server started before the stop, which a refused deploy then leaves on a workstation; and a Mac
+# without valkey found out only after its server was stopped. The bundle's state_server.sh is a stand-in here.
+printf '#!/bin/sh\necho Darwin arm64\n' > "$T/bin/uname"; printf '#!/bin/sh\n' > "$T/bin/uv"; chmod +x "$T/bin/uv"
+mkdir -p "$T/bundle/tinker-cloud/scripts/lib"
+printf '%s\n' 'echo "state_server $*" >> "$CALLS"; exit "${NO_VALKEY:-0}"' > "$T/bundle/tinker-cloud/scripts/lib/state_server.sh"
+tar czf "$T/code.tar.gz" -C "$T/bundle" tinker-cloud
+sed "s#/tmp/code.tar.gz#$T/code.tar.gz#" "$here/setup_mac.sh" > "$T/setup_mac.sh"
+EX() {
+  case "$1" in
+    *"setup_mac.sh check") echo check >> "$calls"; HOME=$T CALLS=$calls PATH=$T/bin:$PATH bash -c "${1//\/tmp\/setup_mac.sh/$T/setup_mac.sh}" ;;
+    *setup_mac.sh*) echo setup >> "$calls" ;;
+    *) echo stop >> "$calls" ;;
+  esac
+}
+: > "$calls"; mac_setup "$here/setup_mac.sh" > /dev/null 2>&1; rc=$?
+case_is "a deploy checks the host, stops the server and replaces the code, and starts no state server" \
+  "0 check state_server install stop setup" "$rc $(paste -sd' ' "$calls")"
+: > "$calls"; NO_VALKEY=1 mac_setup "$here/setup_mac.sh" > /dev/null 2>&1; rc=$?
+case_is "a Mac without valkey is refused before the stop" "1 check state_server install" "$rc $(paste -sd' ' "$calls")"
 
 # --- what the deploy script refuses before it reaches a target ---------------------------------------------------
 deploy=$here/../deploy_tinkercloud.sh
