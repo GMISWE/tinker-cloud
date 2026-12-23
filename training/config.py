@@ -23,9 +23,14 @@ logger = logging.getLogger(__name__)
 # The key a server takes when TINKER_API_KEY is unset; production refuses to start with it.
 DEV_API_KEY = "tml-dev-key"
 
+def is_engine_name(name: str) -> bool:
+    """Whether `name` can live inside an id: lowercase ASCII letters, digits, underscores; not empty."""
+    return re.fullmatch(r"[a-z0-9_]+", name) is not None
+
+
 def valid_engine_name(name: str) -> str:
-    """`name` if it can live inside an id (lowercase ASCII letters, digits, underscores; not empty), else ValueError."""
-    if not re.fullmatch(r"[a-z0-9_]+", name):
+    """`name` if it is an engine name, else ValueError."""
+    if not is_engine_name(name):
         raise ValueError(f"engine name {name!r}: lowercase letters, digits and underscores only")
     return name
 

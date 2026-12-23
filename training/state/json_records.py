@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from ..checkpoints.store import REPLACED_DIRNAME, entry_text, size_of
-from ..config import EnginesTable, StorageConfig
+from ..config import EnginesTable, StorageConfig, is_engine_name
 from ..storage.engine_dir import EngineDirRefused, held_for_a_stopped_engine
 from .records import Records
 
@@ -84,24 +84,29 @@ def _has_records(directory: Path) -> bool:
     return any((directory / name).is_dir() for name in ("training_runs", "checkpoints"))
 
 
-async def take_over(records: Records, storage: StorageConfig, engine: str) -> bool:
-    """Take over engine `engine`'s files unless that was done before; True when this call did it."""
+def _engines_with_records(storage: StorageConfig) -> List[str]:
+    """What no engine can be named, such as an operator's copy `<name>.bak`, holds no engine's records."""
+    return sorted(d.name for d in (storage.metadata_dir / "engines").glob("*") if is_engine_name(d.name) and _has_records(d))
+
+
+async def take_over(records: Records, storage: StorageConfig, engine: str, writer: str) -> bool:
+    """Take over engine `engine`'s files unless that was done before; True when this call did it. Engine `writer`
+    settles, expires and removes the checkpoints from then on."""
     directory = storage.engine_dir(engine)
     if not _has_records(directory) or await records.taken_over(engine):
         return False
-    return await records.take_over(engine, *await asyncio.to_thread(_load, directory, storage.checkpoint_base))
+    return await records.take_over(engine, writer, *await asyncio.to_thread(_load, directory, storage.checkpoint_base))
 
 
 async def take_over_retired(records: Records, storage: StorageConfig, own: str, engines: Optional[EnginesTable]) -> None:
-    """Take over the files of engines that start no more: not `own`, and in no engines table. One that still runs, or
-    whose files cannot be read, stays `waiting`; it is no reason for this engine not to start."""
-    for directory in sorted((storage.metadata_dir / "engines").glob("*")):
-        name = directory.name
+    """Take over, for `own` to write, the files of engines that start no more: not `own`, and in no engines table. One
+    that still runs, or whose files cannot be read, stays `waiting`; it is no reason for this engine not to start."""
+    for name in _engines_with_records(storage):
         if name == own or (engines is not None and engines.entry(name) is not None):
             continue
         try:
             with held_for_a_stopped_engine(storage, name):
-                await take_over(records, storage, name)
+                await take_over(records, storage, name, writer=own)
         except (EngineDirRefused, RecordsUnreadable) as exc:
             logger.error("The records of engine %s are not taken over, and lists answer 503 until they are: %s", name, exc)
 
@@ -109,7 +114,7 @@ async def take_over_retired(records: Records, storage: StorageConfig, own: str, 
 async def waiting(records: Records, storage: StorageConfig) -> List[Path]:
     """The directories whose records are not taken over yet; at METADATA_DIR itself, an engine's start moves them first."""
     found = [storage.metadata_dir] if _has_records(storage.metadata_dir) else []
-    for directory in sorted((storage.metadata_dir / "engines").glob("*")):
-        if _has_records(directory) and not await records.taken_over(directory.name):
-            found.append(directory)
+    for name in _engines_with_records(storage):
+        if not await records.taken_over(name):
+            found.append(storage.engine_dir(name))
     return found

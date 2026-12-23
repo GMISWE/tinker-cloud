@@ -36,7 +36,8 @@ def add_record_routes(app: FastAPI, records: DurableRecords, external: ExternalW
         raise ValueError("no URL signing key; build the configuration with load_config")
 
     @app.get("/api/v1/training_runs", response_model=TrainingRunsResponse)
-    async def list_training_runs(limit: int = Query(20, ge=1, le=MAX_PAGE_LIMIT), offset: int = Query(0, ge=0),
+    async def list_training_runs(limit: int = Query(20, ge=1, le=MAX_PAGE_LIMIT),
+                           offset: int = Query(0, ge=0, le=2**63 - MAX_PAGE_LIMIT),   # the state server's integers end there
                            access_scope: Literal["owned", "accessible"] = "owned",   # the SDK's own default
                            project_id: Optional[str] = None):
         """Every training run this server has recorded, live or deleted (a deleted run's checkpoints still

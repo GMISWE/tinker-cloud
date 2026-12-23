@@ -137,7 +137,9 @@ def test_errors_keep_the_engines_shape(tmp_path):
     async def main():
         async with _two(tmp_path) as (t, h, a, b):
             for path, status in [("/api/v1/training_runs/nope", 404), ("/api/v1/training_runs/nope/checkpoints", 404),
-                                 ("/api/v1/training_runs?project_id=other", 404), ("/api/v1/training_runs?limit=0", 422)]:
+                                 ("/api/v1/training_runs?project_id=other", 404), ("/api/v1/training_runs?limit=0", 422),
+                                 (f"/api/v1/training_runs?offset={2 ** 63}", 422),
+                                 (f"/api/v1/training_runs?limit=1000&offset={2 ** 63 - 1}", 422)]:
                 assert (await h.get(path)).status_code == status, path
             for uri, status in [("/tmp/x", 400), ("tinker://nope/weights/w", 404), (f"tinker://{MA}/weights/nope", 404)]:
                 r = await h.post_json("/api/v1/weights_info", {"tinker_path": uri})

@@ -64,18 +64,18 @@ for i = 7, #ARGV do redis.call('ZADD', KEYS[3], ARGV[6], ARGV[i]) end
 return 1
 """
 
-# ARGV: engine, now, then a JSON document {runs: [[id, score, [field, value, ...]]], entries: [[model, field, text]],
+# ARGV: engine, now, the engine that writes the checkpoints from now on, then a JSON document {runs: [[id, score, [field, value, ...]]], entries: [[model, field, text]],
 # counters: [[model, step]]}; every value in it is a string, so cjson changes none
 _TAKE_OVER = """
 if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1 then return 0 end
-local docs = cjson.decode(ARGV[3])
+local docs = cjson.decode(ARGV[4])
 for _, run in ipairs(docs.runs) do
   redis.call('HSET', 'run:{' .. run[1] .. '}', unpack(run[3]))
   redis.call('ZADD', 'runs', run[2], run[1])
 end
 for _, entry in ipairs(docs.entries) do
   redis.call('HSET', 'checkpoints:{' .. entry[1] .. '}', entry[2], entry[3])
-  redis.call('HSET', 'checkpoint_models', entry[1], ARGV[1])
+  redis.call('HSET', 'checkpoint_models', entry[1], ARGV[3])
 end
 for _, counter in ipairs(docs.counters) do
   redis.call('SET', 'counter:{' .. counter[1] .. '}', counter[2])
@@ -222,10 +222,11 @@ class Records:
     async def taken_over(self, engine: str) -> bool:
         return bool(await self._command(b"HEXISTS", IMPORTED, engine.encode()))
 
-    async def take_over(self, engine: str, runs: Dict[str, Doc], entries: Dict[str, Dict[str, str]],
+    async def take_over(self, engine: str, writer: str, runs: Dict[str, Doc], entries: Dict[str, Dict[str, str]],
                         counters: Dict[str, int]) -> bool:
-        """Write an engine's earlier records and that they are here, all or nothing; False when they were already."""
+        """Write an engine's earlier records and that they are here, all or nothing; False when they were already.
+        `writer` is the engine that writes the checkpoints from now on."""
         docs = {"runs": [[run_id, _score(run["created_at"]), _fields(run)] for run_id, run in runs.items()],
                 "entries": [[m, name, text] for m, of_model in entries.items() for name, text in of_model.items()],
                 "counters": [[m, str(step)] for m, step in counters.items()]}
-        return bool(await self._script(_TAKE_OVER, [IMPORTED], [engine, str(time.time()), json.dumps(docs)]))
+        return bool(await self._script(_TAKE_OVER, [IMPORTED], [engine, str(time.time()), writer, json.dumps(docs)]))
