@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from ..checkpoints import CheckpointKind, CheckpointReader, CheckpointRef, CheckpointStatus
+from ..checkpoints import CheckpointKind, CheckpointNotFound, CheckpointReader, CheckpointRef, CheckpointStatus
 from ..config import StorageConfig
 from ..models.requests import CheckpointSearchCursor, CheckpointSearchRequest, owner_is_local, require_known_projects
 from ..models.responses import (
@@ -56,7 +56,7 @@ def _checkpoint(rec: Dict[str, Any], run: Optional[Dict[str, Any]]) -> Checkpoin
 class Adopted:
     """A run's checkpoints that another engine than the one its id names writes now."""
     engine: str
-    base_model: str
+    base_model: Optional[str]   # None: checkpoints older than the run records
 
 
 class DurableRecords:
@@ -84,9 +84,13 @@ class DurableRecords:
         return run
 
     async def adopted(self, run_id: str, engine: str) -> Optional[Adopted]:
-        """Who took over the run's checkpoints from `engine`; None when nobody did."""
+        """Who took over the run's checkpoints from `engine`; None when `engine` still has them. CheckpointNotFound when
+        the run has none (left): an answer that waits for `engine` would be retried for nothing."""
         writer, run = await asyncio.gather(self._records.writer(run_id), self._records.run(run_id))
-        return None if writer in (None, engine) or run is None else Adopted(writer, run["base_model"])
+        if writer is None:
+            await self._ready()   # one that waits in an earlier release's files is there
+            raise CheckpointNotFound(f"{run_id} has no checkpoints, and its engine {engine!r} is not up")
+        return None if writer == engine else Adopted(writer, None if run is None else run["base_model"])
 
     async def _runs_of(self, recs: Sequence[Dict[str, Any]]) -> Dict[str, Optional[Dict[str, Any]]]:
         return await in_batches(sorted({rec["model_id"] for rec in recs}), self._records.run)

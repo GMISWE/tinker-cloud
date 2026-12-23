@@ -393,7 +393,8 @@ class SessionStore:
                   engine: str, create_hash: Optional[str] = None) -> Optional[str]:
         """Reserve the sequence and count a pending request. Return None on conflict. When another
         worker reserved the same body on a different engine, return its ID without counting a request
-        for the proposed ID. Resends leave the model row as it is.
+        for the proposed ID. Resends leave the model row as it is, but for the engine of an unconfirmed one: a
+        create-via-load whose first engine died goes to the one that has the checkpoint's work now.
 
         settle_model ends each request. A create the engine fails later is dropped when the
         engine reports it (a report that itself fails leaves the row to its delete or the reaper); a
@@ -406,11 +407,13 @@ class SessionStore:
                     return rows[0][0]
                 return None
             self._write("INSERT INTO session_models (session_id, model_id, model_seq_id, base_model, created_at, engine, confirmed, create_hash) "
-                        "VALUES (?, ?, ?, ?, ?, ?, 0, ?) ON CONFLICT (session_id, model_id) DO NOTHING",
+                        "VALUES (?, ?, ?, ?, ?, ?, 0, ?) ON CONFLICT (session_id, model_id) DO UPDATE SET engine = excluded.engine "
+                        "WHERE confirmed != 1",
                         (session_id, model_id, model_seq_id, base_model, _now(), engine, create_hash))
             if engine_name_of(model_id) is None:
-                self._write("INSERT INTO model_engines (model_id, engine) VALUES (?, ?) "
-                            "ON CONFLICT (model_id) DO NOTHING", (model_id, engine))
+                self._write("INSERT INTO model_engines (model_id, engine) SELECT model_id, engine FROM session_models "
+                            "WHERE model_id = ? AND engine IS NOT NULL ON CONFLICT (model_id) DO UPDATE SET engine = excluded.engine",
+                            (model_id,))
             self._write("INSERT INTO model_requests (model_id, worker, pending) VALUES (?, ?, 1) "
                         "ON CONFLICT (model_id, worker) DO UPDATE SET pending = pending + 1", (model_id, _worker()))
         return model_id

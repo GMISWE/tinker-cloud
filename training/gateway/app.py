@@ -13,7 +13,7 @@ import logging
 import time
 import uuid
 from datetime import datetime
-from typing import Any, Awaitable, Callable, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, NamedTuple, Optional, Tuple, Union
 
 import orjson
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -197,18 +197,24 @@ class Gateway:
             body = await read_body()
         else:
             body = b"" if method in ("GET", "HEAD") else stream_body()
-        decision = self.decider.decide(path, query, headers, body if isinstance(body, bytes) else None)
+        decision = await self._decide(path, query, headers, body)
         if isinstance(decision, Reject) and decision.status == 503:
             # this worker knows no engine: another worker may have taken the registration since its last refresh
             self.registry.refresh()
-            decision = self.decider.decide(path, query, headers, body if isinstance(body, bytes) else None)
-        if isinstance(decision, Reject) and decision.checkpoints_of is not None:
-            adopted = await self.records.adopted(*decision.checkpoints_of)
-            if adopted is not None:
-                decision = self.decider.decide(path, query, headers, body if isinstance(body, bytes) else None, adopted)
+            decision = await self._decide(path, query, headers, body)
         if isinstance(decision, Reject):
             return _error(decision.status, decision.message, path)
         return await self._send(decision, method, path, query, headers, body)
+
+    async def _decide(self, path: str, query: bytes, headers: Headers, body: Body) -> Union[Route, Reject]:
+        """`Decider.decide`, once more where another engine may have the checkpoints of the one an id names."""
+        read = body if isinstance(body, bytes) else None
+        decision = self.decider.decide(path, query, headers, read)
+        if isinstance(decision, Reject) and decision.checkpoints_of is not None:
+            adopted = await self.records.adopted(*decision.checkpoints_of)
+            if adopted is not None:
+                return self.decider.decide(path, query, headers, read, adopted)
+        return decision
 
     async def _send(self, decision: Route, method: str, path: str, query: bytes, headers: Headers, body: Body) -> Reply:
         if decision.drop_model is not None and self.store.create_pending(decision.drop_model):
@@ -244,7 +250,7 @@ class Gateway:
             logger.warning("Engine %s unreachable for %s %s: %s", decision.engine.name, method, path, exc)
             if refuses(decision.engine.socket):   # the process is gone: its models are too
                 self.registry.mark_down(decision.engine)
-                again = self.decider.decide(path, query, headers, body if isinstance(body, bytes) else None)
+                again = await self._decide(path, query, headers, body)
                 if isinstance(again, Reject) and again.status == 404:
                     return _error(again.status, again.message, path)
                 if outcome == "not_connected" and isinstance(again, Route) \

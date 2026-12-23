@@ -4,6 +4,7 @@ import os
 
 import pytest
 
+from training.checkpoints import CheckpointRef
 from training.config import EngineEntry, EnginesTable
 from training.state.records import Records
 
@@ -45,8 +46,12 @@ async def _change(h):
             (await h.sdk.put(f"{BASE}/weights/wb/ttl", headers=key, json={"ttl_seconds": 3600})).status_code]
 
 
-async def _load(h, **more):
-    return await h.post_json("/api/v1/load_weights", {"session_id": await h.create_session(), "model_seq_id": 0,
+async def _delete(h):
+    return await h.sdk.delete(f"{BASE}/weights/wb", headers={"X-API-Key": API_KEY})
+
+
+async def _load(h, sid=None, **more):
+    return await h.post_json("/api/v1/load_weights", {"session_id": sid or await h.create_session(), "model_seq_id": 0,
                                                       "path": f"tinker://{MB}/weights/wb", "optimizer": False, **more})
 
 
@@ -101,6 +106,69 @@ def test_while_the_engine_that_keeps_them_is_down_the_answer_is_503_naming_it(tm
         async with _after(tmp_path, _table(a=["fake/a"], c=["fake/b"]), ["a", "c"]) as (h, served):
             await Records(os.environ["TINKERCLOUD_STATE_URL"]).adopt("b", "a")
             h.registry.mark_down(h.registry.get("a"))
-            r = await h.sdk.delete(f"{BASE}/weights/wb", headers={"X-API-Key": API_KEY})
+            r = await _delete(h)
             assert r.status_code == 503 and "'a'" in r.json()["error"] and MB in r.json()["error"], r.text
+    run(main())
+
+
+@pytest.mark.parametrize("engines", [None, _table(a=["fake/a"], c=["fake/b"])], ids=["no-table", "two"])
+def test_an_engine_that_keeps_them_and_just_died_is_503_not_404(tmp_path, engines):
+    """Its row still says UP. Catches the second decision, after the refused connect, made by the old engine's name."""
+    async def main():
+        async with _after(tmp_path, engines, []) as (h, _):
+            await Records(os.environ["TINKERCLOUD_STATE_URL"]).adopt("b", "a")
+            for name in ["a"] if engines is None else ["a", "c"]:
+                assert (await h.register(name, os.path.join(str(tmp_path), f"{name}.gone.sock"))).status_code == 200
+            assert (await _delete(h)).status_code == 503 and (await _load(h)).status_code == 503
+            assert (await _delete(h)).status_code == 503
+    run(main())
+
+
+def test_an_engine_that_keeps_them_and_is_not_registered_is_503_with_no_table_too(tmp_path):
+    """It takes them over in its start, before it registers. Catches a final 404 for a checkpoint that is listed."""
+    async def main():
+        async with _after(tmp_path, None, []) as (h, _):
+            await Records(os.environ["TINKERCLOUD_STATE_URL"]).adopt("b", "a")
+            r = await _delete(h)
+            assert r.status_code == 503 and "'a'" in r.json()["error"], r.text
+    run(main())
+
+
+def test_one_whose_run_has_no_record_is_deleted_too(tmp_path):
+    """Checkpoints older than the run records are listed with no base model."""
+    async def main():
+        async with _after(tmp_path, None, ["a"]) as (h, served):
+            records = Records(os.environ["TINKERCLOUD_STATE_URL"])
+            await records.delete_run(await records.run(MB))
+            await records.adopt("b", "a")
+            assert await _change(h) == [200] * 3 and len(served["a"].requests) == 3
+    run(main())
+
+
+def test_a_delete_sent_again_after_it_was_done_is_404(tmp_path):
+    """The answer was lost. Catches a 503 that the SDK sends again until it gives up."""
+    async def main():
+        async with _after(tmp_path, None, ["a"]) as (h, served):
+            a = Written(tmp_path, "a")
+            await a.records.adopt("b", "a")
+            assert await a.store.delete(CheckpointRef.parse(f"tinker://{MB}/weights/wb"))
+            r = await _delete(h)
+            assert r.status_code == 404 and served["a"].requests == [], r.text
+    run(main())
+
+
+def test_a_run_first_sent_to_the_engine_that_died_belongs_to_the_one_that_makes_it(tmp_path):
+    """Catches a model that trains on one engine while the gateway sends its requests to the other."""
+    async def main():
+        async with _after(tmp_path, None, []) as (h, _):
+            sid = await h.create_session()
+            assert (await h.register("b", os.path.join(str(tmp_path), "b.gone.sock"))).status_code == 200   # UP, and gone
+            assert (await _load(h, sid)).status_code == 503
+            await Records(os.environ["TINKERCLOUD_STATE_URL"]).adopt("b", "a")
+            a = RecordingEngine()
+            async with serve_uds(a, os.path.join(str(tmp_path), "a.1.sock")):
+                assert (await h.register("a", os.path.join(str(tmp_path), "a.1.sock"))).status_code == 200
+                assert (await _load(h, sid)).status_code == 200
+                r = await h.post_json("/api/v1/optim_step", {"model_id": f"{sid}:train:0"})
+                assert r.status_code == 200 and len(a.requests) == 2, r.text
     run(main())
