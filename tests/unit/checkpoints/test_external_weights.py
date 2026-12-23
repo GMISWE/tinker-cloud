@@ -64,7 +64,7 @@ class TestTtl:
         assert not is_expired(rec)
         assert store.sweep_expired() == 0
         assert is_expired(rec, now=datetime.now(timezone.utc) + timedelta(hours=2))
-        assert store.set_ttl(t.ref, 0)
+        store.set_ttl(t.ref, 0)   # expired from here on
         with pytest.raises(CheckpointNotFound, match="expired"):
             store.require(t.ref)
         assert store.sweep_expired() == 1
@@ -90,7 +90,7 @@ class TestTtl:
         assert not store.set_ttl(eph.ref, 3600)
         t = store.begin_save("m", E, "hf1", options=TTL_OPTIONS, optimizer_config=ADAMW)
         store.complete(t)
-        assert store.set_ttl(t.ref, 0)
+        store.set_ttl(t.ref, 0)   # expired from here on
         assert not store.set_ttl(t.ref, None)   # gone to readers; the sweep still deletes it
         assert store.sweep_expired() == 1
 

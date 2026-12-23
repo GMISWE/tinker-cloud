@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -12,6 +13,9 @@ from tinkercloud.training.checkpoints import CheckpointKind, CheckpointRef, Chec
 from tinkercloud.training.config import StorageConfig
 from tinkercloud.training.config import EngineEntry, EnginesTable
 from tinkercloud.training.state import json_records
+from tinkercloud.training.state.records import Records
+
+from ..conftest import raw_command
 
 RUN = {"training_run_id": "m", "base_model": "b", "created_at": "2026-01-01T00:00:00", "is_lora": True, "lora_rank": 2,
        "last_request_time": "2026-01-01T00:00:00"}
@@ -224,4 +228,44 @@ def test_what_a_retired_engine_left_in_the_state_server_is_kept_by_the_engine_th
         await json_records.take_over_retired(records, storage, "new", None)
         assert await store.fail_unfinished() == 1 and (await store.require(first.ref))["step"] == 1
         assert await store.remove_dropped(older_than_s=-1) == 2 and not dropped.root.exists() and first.root.exists()
+    asyncio.run(main())
+
+
+def test_an_engine_starts_while_the_state_servers_memory_is_full(tmp_path, own_state_server):
+    """Its start is what frees memory again: only it deletes its checkpoints."""
+    url, _, _ = own_state_server
+    storage = StorageConfig(metadata_dir=tmp_path / "meta", checkpoint_base=tmp_path / "ckpt", state_url=url)
+    for name in ("e", "empty"):
+        storage.engine_dir(name).mkdir(parents=True)
+    options = CheckpointSaveOptions(ttl_seconds=None, overwrite=True, user_metadata=None)
+
+    async def main():
+        records = Records(url)
+        died = {name: await CheckpointStore(storage.checkpoint_base, records, name).begin_save(
+            f"m_{name}", CheckpointKind.WEIGHTS, "c", options=options, optimizer_config={"type": "adamw"}) for name in ("e", "new")}
+        await raw_command(url, b"CONFIG", b"SET", b"maxmemory", b"1")
+        await json_records.take_over_retired(records, storage, "new", None)
+        store = CheckpointStore(storage.checkpoint_base, records, "new")
+        await store.fail_unfinished()
+        await raw_command(url, b"CONFIG", b"SET", b"maxmemory", b"0")
+        await store.record_failures()
+        assert (await store.get(died["new"].ref))["status"] == "failed"
+        await json_records.take_over_retired(records, storage, "new", None)   # the next start
+        assert await store.fail_unfinished() == 1 and (await store.get(died["e"].ref))["status"] == "failed"
+    asyncio.run(main())
+
+
+def test_files_an_earlier_release_wrote_after_the_import_are_named(old, records, caplog):
+    """A deployment went back to that release for a while: its runs of that time are in no list."""
+    put, _, storage = old
+    put("training_runs/m.json", RUN)
+
+    async def main():
+        assert await json_records.take_over(records, storage, "e")
+        await json_records.take_over(records, storage, "e")
+        assert caplog.records == []
+        put("training_runs/later.json", RUN)
+        os.utime(storage.engine_dir("e") / "training_runs/later.json", (time.time() + 60,) * 2)
+        assert not await json_records.take_over(records, storage, "e")
+        assert "later.json" in caplog.text and "m.json" not in caplog.text
     asyncio.run(main())

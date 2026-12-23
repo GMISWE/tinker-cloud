@@ -29,6 +29,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
@@ -522,8 +523,10 @@ class CheckpointStore(CheckpointReader):
             for text in entries.values():
                 saving = _entry(text).saving
                 if saving is not None:
-                    await self._fail(CheckpointRef.make(model_id, saving["kind"], saving["name"]), saving,
-                                     "server restarted while the save was in flight")
+                    ref = CheckpointRef.make(model_id, saving["kind"], saving["name"])
+                    # a full state server refuses this, and only a started engine frees it
+                    await self._or_later(f"the save of {ref.uri} did not end", partial(
+                        self._fail, ref, saving, "server restarted while the save was in flight"))
                     n += 1
         return n
 

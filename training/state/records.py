@@ -93,8 +93,10 @@ for i = 1, #owners, 2 do
     n = n + 1
   end
 end
-redis.call('ZUNIONSTORE', KEYS[3], 2, KEYS[3], KEYS[2], 'AGGREGATE', 'MAX')
-redis.call('DEL', KEYS[2])
+if redis.call('EXISTS', KEYS[2]) == 1 then
+  redis.call('ZUNIONSTORE', KEYS[3], 2, KEYS[3], KEYS[2], 'AGGREGATE', 'MAX')
+  redis.call('DEL', KEYS[2])
+end
 return n
 """
 
@@ -238,8 +240,10 @@ class Records:
 
     # the records of a release that kept them as JSON files ---------------------
 
-    async def taken_over(self, engine: str) -> bool:
-        return bool(await self._command(b"HEXISTS", IMPORTED, engine.encode()))
+    async def taken_over(self, engine: str) -> Optional[float]:
+        """When the engine's records were taken over; None when they were not."""
+        at = await self._command(b"HGET", IMPORTED, engine.encode())
+        return None if at is None else float(at)
 
     async def take_over(self, engine: str, runs: Dict[str, Doc], entries: Dict[str, Dict[str, str]],
                         counters: Dict[str, int]) -> bool:
