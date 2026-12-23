@@ -32,7 +32,10 @@ def _each(paths: Iterable[Path], bad: List[str], take: Callable[[Path, Dict[str,
     """`take` each file's record; a file that holds none, or one that lacks what a record has, goes to `bad`."""
     for path in sorted(paths):
         try:
-            take(path, json.loads(path.read_text()))
+            doc = json.loads(path.read_text())
+            if not isinstance(doc, dict):
+                raise TypeError(f"a JSON {type(doc).__name__}, not an object")
+            take(path, doc)
         except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
             bad.append(f"{path} ({type(exc).__name__}: {exc})")
 
