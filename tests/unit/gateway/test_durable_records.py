@@ -32,12 +32,13 @@ class Written:
     """What engine `name` records, and the bytes it leaves under `tmp`."""
 
     def __init__(self, tmp: Path, name: str) -> None:
+        self.base_model = f"fake/{name}"
         self.records = Records(os.environ["TINKERCLOUD_STATE_URL"])
         self.store = CheckpointStore(tmp / "bytes", self.records, name)
 
     async def run(self, run_id: str, created_at: str, rank: int = 2) -> None:
         await self.records.save_run(run_id, {
-            "model_id": run_id, "base_model": f"fake/{run_id[6]}", "lora_config": {"rank": rank}, "is_lora": rank > 0,
+            "model_id": run_id, "base_model": self.base_model, "lora_config": {"rank": rank}, "is_lora": rank > 0,
             "lora_rank": rank, "created_at": created_at, "last_request_time": created_at, "model_owner": "o", "corrupted": False})
 
     async def save(self, run_id: str, name: str, kind=CheckpointKind.WEIGHTS, size: int = 10):
