@@ -259,7 +259,7 @@ async def load_weights(
     assert request.model_id is not None  # creates() is False only with model_id set
     serving_model(training_clients, request.model_id)
     ref = CheckpointRef.parse(request.path)           # 400 on a malformed path
-    saved = await store.resolve_resume(ref, request.optimizer)   # 404 / 425 / 500 / not loadable, before the future exists
+    saved = await store.resolve_resume(ref, request.optimizer)   # 404 / 425 / failed or not loadable, before the future exists
     # from here to the submit nothing awaits: a pass filed in between would run before the load
     client_info = serving_model(training_clients, request.model_id)
     if client_info["has_training_requests"]:
@@ -345,7 +345,7 @@ async def _create_via_load(
                                                     f"after it was created: load into a new model_seq_id")
     ref = CheckpointRef.parse(request.path)           # 400 on a malformed path
     # a resend that arrives during these reads finds no future either; the submit answers it with this one's
-    saved = await store.resolve_resume(ref, request.optimizer)   # 404 / 425 / 500 / not loadable, before the future exists
+    saved = await store.resolve_resume(ref, request.optimizer)   # 404 / 425 / failed or not loadable, before the future exists
     source = await store.training_run(ref)   # 404 when the run's record is gone
     base_model = source["base_model"]
     if request.base_model is not None and request.base_model != base_model:

@@ -222,8 +222,8 @@ def create_app(config: TrainingConfig) -> FastAPI:
 
     @application.exception_handler(CheckpointError)
     async def checkpoint_error_handler(request: Request, exc: CheckpointError):
-        """Store verdicts on a checkpoint identity: 400 malformed / wrong kind,
-        404 unknown, 425 still being written, 500 the save failed."""
+        """Store verdicts on a checkpoint identity: 400 malformed / wrong kind /
+        the save failed, 404 unknown, 425 still being written, 500 its files are missing."""
         return JSONResponse(status_code=exc.status_code, content={"error": str(exc), "status_code": exc.status_code,
                                                                   "path": str(request.url.path)})
 

@@ -381,6 +381,8 @@ class FakeBackend(TrainingBackend[FakeHandle]):
             # can observe the store's pending state (overrides: save_delay_s)
             if root.name.startswith("slow-"):
                 await asyncio.sleep(float(self.overrides.get("save_delay_s", 1.0)))
+            if root.name.startswith("fail-"):
+                raise BackendError("save failed by its name", backend="fake", operation="save_checkpoint")
             with open(os.path.join(root, STATE_FILE), "w") as f:
                 json.dump({"w": h.w, "weight_version": h.weight_version, "base_model": h.base_model,
                            "lora_config": h.lora_config, "step": step,

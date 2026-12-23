@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 import requests
+import tinker
 from tinker import types
 
 from training.config import TrainingConfig
@@ -69,6 +70,18 @@ def test_save_options(service_client):
     saved = next(c for c in rest.list_checkpoints(tc.model_id).result().checkpoints if c.tinker_path == sampler)
     assert saved.user_metadata == {"split": "test"}
     assert 3500 < saved.expires_at.timestamp() - time.time() <= 3600
+
+
+def test_a_failed_checkpoint_is_refused_at_once(service_client):
+    """Catches a status the SDK sends again: the caller waits for minutes and the answer stays the same."""
+    tc = service_client.create_lora_training_client(base_model="fake/tiny", rank=2)
+    with pytest.raises(ValueError, match="save failed by its name"):
+        tc.save_state("fail-c1").result()
+    [saved] = service_client.create_rest_client().list_checkpoints(tc.model_id).result().checkpoints
+    started = time.monotonic()
+    with pytest.raises(tinker.BadRequestError, match="Checkpoint creation failed.*save failed by its name"):
+        service_client.create_training_client_from_state(saved.tinker_path).result()
+    assert time.monotonic() - started < 10
 
 
 def test_save_ttl_bounds(service_client, server):
