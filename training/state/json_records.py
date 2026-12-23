@@ -12,6 +12,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from tinkercloud_state_client import StateRefused
+
 from ..checkpoints.store import REPLACED_DIRNAME, CheckpointRef, CheckpointStatus, entry_text, is_expired, size_of
 from ..config import EnginesTable, StorageConfig, is_engine_name
 from ..models.responses import TrainingRunResponse
@@ -102,10 +104,23 @@ def _engines(storage: StorageConfig) -> List[str]:
     return sorted(d.name for d in (storage.metadata_dir / "engines").glob("*") if is_engine_name(d.name) and d.is_dir())
 
 
+def _written_after(directory: Path, at: float) -> List[Path]:
+    paths = [*(directory / "training_runs").glob("*.json"), *(directory / "checkpoints").glob("*/*.json")]
+    return sorted(path for path in paths if path.name != "counter.json" and path.stat().st_mtime > at)
+
+
 async def take_over(records: Records, storage: StorageConfig, engine: str) -> bool:
     """Take over engine `engine`'s files unless that was done before; True when this call did it."""
     directory = storage.engine_dir(engine)
-    if not _has_records(directory) or await records.taken_over(engine):
+    if not _has_records(directory):
+        return False
+    at = await records.taken_over(engine)
+    if at is not None:
+        later = await asyncio.to_thread(_written_after, directory, at)
+        if later:
+            logger.error("An earlier release wrote %d record file(s) after this engine's were taken over; what it added or changed "
+                         "in them is not served: %s",
+                         len(later), ", ".join(map(str, later[:20])))
         return False
     return await records.take_over(engine, *await asyncio.to_thread(_load, directory, storage.checkpoint_base))
 
@@ -113,7 +128,8 @@ async def take_over(records: Records, storage: StorageConfig, engine: str) -> bo
 async def take_over_retired(records: Records, storage: StorageConfig, own: str, engines: Optional[EnginesTable]) -> None:
     """Take over, for engine `own` to write, what engines that start no more left, in files or in the state server: not
     `own`, and in no engines table. Without it nobody settles their unfinished saves or removes what expired. One that
-    still runs, or whose files cannot be read, is left as it is; it is no reason for this engine not to start."""
+    still runs, whose files cannot be read, or that a full state server has no room for, is left to the next start; it is
+    no reason for this engine not to start."""
     for name in _engines(storage):
         if name == own or (engines is not None and engines.entry(name) is not None):
             continue
@@ -123,14 +139,15 @@ async def take_over_retired(records: Records, storage: StorageConfig, own: str, 
                 adopted = await records.adopt(name, own)
             if adopted:
                 logger.info("This engine keeps the checkpoints of %d model(s) of engine %s from now on", adopted, name)
-        except (EngineDirRefused, RecordsUnreadable) as exc:
-            logger.error("This start does not take over what engine %s left; lists answer 503 while files of it wait: %s", name, exc)
+        except (EngineDirRefused, RecordsUnreadable, StateRefused) as exc:   # StateRefused: its memory is full
+            logger.error("What engine %s left is not taken over; the next start of an engine tries again, and lists answer 503 "
+                         "while files of it wait: %s", name, exc)
 
 
 async def waiting(records: Records, storage: StorageConfig) -> List[Path]:
     """The directories whose records are not taken over yet; at METADATA_DIR itself, an engine's start moves them first."""
     found = [storage.metadata_dir] if _has_records(storage.metadata_dir) else []
     for name in _engines(storage):
-        if _has_records(storage.engine_dir(name)) and not await records.taken_over(name):
+        if _has_records(storage.engine_dir(name)) and await records.taken_over(name) is None:
             found.append(storage.engine_dir(name))
     return found
