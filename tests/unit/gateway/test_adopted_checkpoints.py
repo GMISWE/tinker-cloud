@@ -157,13 +157,20 @@ def test_a_delete_sent_again_after_it_was_done_is_404(tmp_path):
     run(main())
 
 
-def test_a_run_first_sent_to_the_engine_that_died_belongs_to_the_one_that_makes_it(tmp_path):
+@pytest.mark.parametrize("accepted", [False, True], ids=["refused-connect", "accepted-then-died"])
+def test_a_run_first_sent_to_the_engine_that_died_belongs_to_the_one_that_makes_it(tmp_path, accepted):
     """Catches a model that trains on one engine while the gateway sends its requests to the other."""
     async def main():
         async with _after(tmp_path, None, []) as (h, _):
             sid = await h.create_session()
-            assert (await h.register("b", os.path.join(str(tmp_path), "b.gone.sock"))).status_code == 200   # UP, and gone
-            assert (await _load(h, sid)).status_code == 503
+            socket = os.path.join(str(tmp_path), "b.2.sock")
+            assert (await h.register("b", socket)).status_code == 200
+            if accepted:   # the client lost the answer, and b died before it made the model
+                async with serve_uds(RecordingEngine(), socket):
+                    assert (await _load(h, sid)).status_code == 200
+                h.registry.mark_down(h.registry.get("b"))
+            else:
+                assert (await _load(h, sid)).status_code == 503
             await Records(os.environ["TINKERCLOUD_STATE_URL"]).adopt("b", "a")
             a = RecordingEngine()
             async with serve_uds(a, os.path.join(str(tmp_path), "a.1.sock")):
@@ -171,4 +178,23 @@ def test_a_run_first_sent_to_the_engine_that_died_belongs_to_the_one_that_makes_
                 assert (await _load(h, sid)).status_code == 200
                 r = await h.post_json("/api/v1/optim_step", {"model_id": f"{sid}:train:0"})
                 assert r.status_code == 200 and len(a.requests) == 2, r.text
+    run(main())
+
+
+@pytest.mark.parametrize("answer", [200, 400])
+def test_a_second_load_of_one_id_does_not_take_the_model_from_an_engine_that_is_up(tmp_path, answer):
+    """The checkpoints are of two engines. Catches the first engine's model losing its requests to the second."""
+    async def main():
+        async with _after(tmp_path, _table(b=["fake/b"], c=["fake/c"]), ["b", "c"]) as (h, served):
+            sid = await h.create_session()
+            assert (await _load(h, sid)).status_code == 200
+            served["c"].answers["/api/v1/load_weights"] = answer
+            assert (await _load(h, sid, path=f"tinker://{MB.replace('_b_', '_c_')}/weights/x")).status_code == answer
+            assert (await h.post_json("/api/v1/optim_step", {"model_id": f"{sid}:train:0"})).status_code == 200
+            assert [len(served[name].requests) for name in ("b", "c")] == [2, 1]
+            assert h.store.engine_of_model(f"{sid}:train:0") == "b"
+            h.store.remove_model(f"{sid}:train:0")   # unloaded: its checkpoints still route by what is remembered
+            assert (await _load(h, sid, path=f"tinker://{MB.replace('_b_', '_c_')}/weights/x")).status_code == answer
+            if answer == 400:
+                assert h.store.engine_of_model(f"{sid}:train:0") == "b"
     run(main())

@@ -216,6 +216,16 @@ class Gateway:
                 return self.decider.decide(path, query, headers, read, adopted)
         return decision
 
+    def _follow_model(self, model_id: str, engine: str) -> None:
+        """Engine `engine` took the create of `model_id`. The one recorded for it is another where that one died and the
+        checkpoint it loads was taken over; one that is up keeps the model it has."""
+        recorded = self.decider.model_engine_name(model_id)
+        if recorded is None or recorded == engine:
+            return
+        row = self.decider.current_row(recorded)
+        if row is None or not row.up:
+            self.store.move_model(model_id, engine)
+
     async def _send(self, decision: Route, method: str, path: str, query: bytes, headers: Headers, body: Body) -> Reply:
         if decision.drop_model is not None and self.store.create_pending(decision.drop_model):
             return _create_in_progress(decision.drop_model, path)
@@ -263,6 +273,8 @@ class Gateway:
         finally:
             if decision.record is not None:
                 self.store.settle_model(decision.record.model_id, outcome)
+        if decision.record is not None and outcome is True:
+            self._follow_model(decision.record.model_id, decision.engine.name)
         if decision.drop_model is not None and gone:
             self.store.remove_model(decision.drop_model)
         elif decision.drop_model is not None and resp.status == 404:   # a create for the id began after the send
