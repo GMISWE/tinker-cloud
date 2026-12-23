@@ -80,7 +80,7 @@ def _load(directory: Path, base: Path) -> Tuple[Dict, Dict, Dict]:
     def checkpoint(path: Path, doc: Dict[str, Any]) -> None:
         model_id = path.parent.name
         if path.stem != "counter":
-            if "kind" not in doc or "name" not in doc:   # an older layout's, never listed
+            if "kind" not in doc and "path" in doc:   # the layout before `kind` and `name`, which no list has shown since
                 return
             _check(doc)
             entries.setdefault(model_id, {})[path.stem] = _entry(base, model_id, doc)

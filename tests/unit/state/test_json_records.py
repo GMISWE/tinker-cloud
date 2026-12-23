@@ -111,12 +111,12 @@ def test_a_file_that_holds_no_record_is_named_and_nothing_comes_over(old, record
 
 
 @pytest.mark.parametrize("change", [{"created_at": None}, {"created_at": "soon"}, {"model_id": None}, {"kind": "odd"},
-                                    {"status": "odd"}, {"expires_at": "2026-01-01"}], ids=str)
+                                    {"kind": None}, {"name": None}, dict.fromkeys(record("c")), {"status": "odd"}, {"expires_at": "2026-01-01"}], ids=str)
 def test_a_checkpoint_no_list_could_show_stops_the_import(old, records, change):
     """It came over, and every list answered 500 from then on: the file is not read again."""
     put, _, storage = old
     doc = {**record("c"), **change}
-    put("checkpoints/m/weights--c.json", {name: value for name, value in doc.items() if value is not None or name == "expires_at"})
+    put("checkpoints/m/weights--c.json", {name: value for name, value in doc.items() if value is not None or name not in change})
 
     async def main():
         with pytest.raises(json_records.RecordsUnreadable, match="weights--c.json"):

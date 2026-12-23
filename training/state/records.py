@@ -4,6 +4,7 @@
     runs                       sorted set of run ids by creation time
     checkpoints:{<model id>}   hash, "<kind>--<name>" -> the checkpoint's entry as JSON
     counter:{<model id>}       the last save number handed out
+    steps:{<model id>}         hash, call id -> the save number it was given; gone a minute after the last call
     checkpoint_models          hash, model id -> the engine that writes its checkpoints
     trash:{<engine>}           sorted set of directories no entry names any more, by the time they were dropped
     imported                   hash, engine -> when its JSON records were taken over
@@ -14,6 +15,7 @@ only where the text its caller read still stands.
 import asyncio
 import json
 import time
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, TypeVar
 
@@ -47,6 +49,16 @@ for _, id in ipairs(redis.call('ZREVRANGE', KEYS[1], ARGV[1], ARGV[2])) do
   page[#page + 1] = redis.call('HGETALL', 'run:{' .. id .. '}')
 end
 return page
+"""
+
+# ARGV: the call's id
+_NEXT_STEP = """
+local given = redis.call('HGET', KEYS[2], ARGV[1])
+if given then return tonumber(given) end
+given = redis.call('INCR', KEYS[1])
+redis.call('HSET', KEYS[2], ARGV[1], given)
+redis.call('EXPIRE', KEYS[2], 60)
+return given
 """
 
 # ARGV: field, the text read ('' for none), the new text ('' removes), model, engine, now, directories to drop...
@@ -223,10 +235,10 @@ class Records:
 
     async def next_step(self, model_id: str) -> int:
         """One more than any number handed out for this model before."""
-        return await self._command(b"INCR", _key("counter", model_id))
+        return await self._script(_NEXT_STEP, [_key("counter", model_id), _key("steps", model_id)], [uuid.uuid4().hex])
 
     async def drop_counter(self, model_id: str) -> None:
-        await self._command(b"DEL", _key("counter", model_id))
+        await self._command(b"DEL", _key("counter", model_id), _key("steps", model_id))
 
     async def adopt(self, stopped: str, engine: str) -> int:
         """`engine` writes the checkpoints of engine `stopped` from now on, and removes the directories it dropped.

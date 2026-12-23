@@ -200,7 +200,7 @@ def test_with_its_memory_full_the_state_server_refuses_saves_and_still_deletes(t
 
 
 def test_a_write_whose_answer_is_lost_counts_once(saves, monkeypatch):
-    """Each of begin, complete, TTL and delete: sent, carried out, no answer, sent again."""
+    """Each of the save number, begin, complete, TTL and delete: sent, carried out, no answer, sent again."""
     client = asyncio.run(saves.record_store._connected())
 
     class Lossy:
@@ -222,7 +222,34 @@ def test_a_write_whose_answer_is_lost_counts_once(saves, monkeypatch):
         t = await saved(saves)
         assert (await saves.require(t.ref))["step"] == 1
         assert await saves.set_ttl(t.ref, 60) and await saves.delete(t.ref) and not await saves.delete(t.ref)
-        assert lossy.lost == 8 and await saves.remove_dropped(older_than_s=-1) == 1
+        assert lossy.lost == 10 and await saves.remove_dropped(older_than_s=-1) == 1
+    asyncio.run(main())
+
+
+def test_a_save_number_whose_answer_is_lost_is_handed_out_once(saves):
+    """Catches a number skipped: the call was carried out, got no answer and was sent again, with another save between."""
+    records = saves.record_store
+    client = asyncio.run(records._connected())
+    other = Records(records._url)
+
+    class LosesFirst:
+        lost, between = False, None
+
+        async def _answer(self, reply):
+            if not self.lost:
+                self.lost, self.between = True, await other.next_step("m")
+                raise StateUnavailable("the answer is lost")
+            return reply
+
+        async def execute_script(self, *args):
+            return await self._answer(await client.execute_script(*args))
+
+        async def execute_command(self, *args):
+            return await self._answer(await client.execute_command(*args))
+
+    async def main():
+        records._client = lossy = LosesFirst()
+        assert (await records.next_step("m"), lossy.between, await records.next_step("m")) == (1, 2, 3)
     asyncio.run(main())
 
 
