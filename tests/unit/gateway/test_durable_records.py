@@ -3,6 +3,7 @@ import asyncio
 import contextlib
 import json
 import os
+import threading
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ from training.checkpoints import CheckpointKind, CheckpointSaveOptions, Checkpoi
 from training.gateway.app import build_faces
 from training.gateway.registry import Registry
 from training.config import StorageConfig
+from training.state import json_records
 from training.state.json_records import take_over_retired
 from training.state.records import Records
 
@@ -203,6 +205,24 @@ def test_records_that_come_to_wait_after_a_first_answer_are_not_left_out_of_the_
                 assert (await h.get(path)).status_code == 503, path
         finally:
             await h.close()
+    run(main())
+
+
+def test_a_read_looks_for_waiting_records_off_the_event_loop(tmp_path, monkeypatch):
+    """Every read looks. Catches METADATA_DIR on a slow volume stalling every other request of the worker."""
+    seen, look = [], json_records._has_records
+
+    def recorded(directory):
+        seen.append(threading.current_thread())
+        return look(directory)
+
+    monkeypatch.setattr(json_records, "_has_records", recorded)
+
+    async def main():
+        async with _two(tmp_path) as (t, h, a, b):
+            seen.clear()
+            assert (await h.get("/api/v1/training_runs")).status_code == 200
+            assert seen and threading.current_thread() not in seen
     run(main())
 
 
