@@ -97,11 +97,12 @@ def test_a_checkpoint_op_on_a_down_engine_is_503_and_a_model_op_404(tmp_path):
             sid = await h.create_session()
             path = f"tinker://{MB}/weights/wb"
             create = {"session_id": sid, "model_seq_id": 0, "path": path, "optimizer": False}
-            for state in ("down", "not registered"):
+            for state in ("down", "not registered", "none registered"):
                 if state == "down":
                     t.down("b")
                 else:
-                    assert (await h.control.delete("/engines/b", params={"socket": t.sock["b"]})).status_code == 204
+                    gone = "b" if state == "not registered" else "a"
+                    assert (await h.control.delete(f"/engines/{gone}", params={"socket": t.sock[gone]})).status_code == 204
                 base = f"/api/v1/training_runs/{MB}/checkpoints"
                 got = {
                     "delete": await h.sdk.delete(f"{base}/weights/wb", headers={"X-API-Key": API_KEY}),
@@ -113,10 +114,13 @@ def test_a_checkpoint_op_on_a_down_engine_is_503_and_a_model_op_404(tmp_path):
                     "sampler": await h.post_json("/api/v1/create_sampling_session",
                                                  {"session_id": sid, "sampling_session_seq_id": 0, "model_path": path}),
                 }
+                of_checkpoint = ("delete", "bare delete", "ttl", "create via load")
+                of_model = 503 if state == "none registered" else 404   # an engine that is up may be about to register again
                 assert {k: r.status_code for k, r in got.items()} == {
-                    "delete": 503, "bare delete": 503, "ttl": 503, "create via load": 503,
-                    "load into a model": 404, "optim_step": 404, "sampler": 404}, state
-                assert all("'b'" in r.json()["error"] and MB in r.json()["error"] for r in got.values()), state
+                    **dict.fromkeys(of_checkpoint, 503),
+                    **dict.fromkeys(("load into a model", "optim_step", "sampler"), of_model)}, state
+                assert all("'b'" in r.json()["error"] and MB in r.json()["error"] for k, r in got.items()
+                           if k in of_checkpoint or of_model == 404), state
             assert t.b.requests == [] and h.store.model_ids() == []
     run(main())
 
@@ -182,6 +186,21 @@ def test_a_completed_export_whose_files_are_missing_is_500_not_an_empty_list(tmp
         try:
             r = await h.get(f"/api/v1/training_runs/{MA}/checkpoints/external_weights/hf/external_weights_urls")
             assert r.status_code == 500 and "files are missing" in r.json()["error"], r.text
+        finally:
+            await h.close()
+    run(main())
+
+
+@pytest.mark.parametrize("where", ["engines/old", "."])
+def test_records_that_come_to_wait_after_a_first_answer_are_not_left_out_of_the_lists(tmp_path, where):
+    """An earlier release's directory put back beside a gateway that runs. Catches "nothing waits" remembered for good."""
+    async def main():
+        h = Harness(str(tmp_path), engines=ONE_ENGINE, storage=storage(tmp_path))
+        try:
+            assert (await h.get("/api/v1/training_runs")).status_code == 200
+            (tmp_path / "meta" / where / "training_runs").mkdir(parents=True)
+            for path in READS:
+                assert (await h.get(path)).status_code == 503, path
         finally:
             await h.close()
     run(main())

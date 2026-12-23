@@ -207,13 +207,13 @@ class Gateway:
         return await self._send(decision, method, path, query, headers, body)
 
     async def _decide(self, path: str, query: bytes, headers: Headers, body: Body) -> Union[Route, Reject]:
-        """`Decider.decide`, once more where another engine may have the checkpoints of the one an id names."""
+        """`Decider.decide`, once more with who keeps a checkpoint where the engine its id names is not up."""
         read = body if isinstance(body, bytes) else None
         decision = self.decider.decide(path, query, headers, read)
         if isinstance(decision, Reject) and decision.checkpoints_of is not None:
-            adopted = await self.records.adopted(*decision.checkpoints_of)
-            if adopted is not None:
-                return self.decider.decide(path, query, headers, read, adopted)
+            keeper = await self.records.keeper(decision.checkpoints_of)
+            if keeper is not None:
+                return self.decider.decide(path, query, headers, read, keeper)
         return decision
 
     def _follow_model(self, model_id: str, engine: str) -> None:

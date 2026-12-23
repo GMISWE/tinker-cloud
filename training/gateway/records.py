@@ -8,13 +8,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from ..checkpoints import CheckpointKind, CheckpointNotFound, CheckpointReader, CheckpointRef, CheckpointStatus
+from ..checkpoints import CheckpointKind, CheckpointReader, CheckpointRef, CheckpointStatus
 from ..config import StorageConfig
 from ..models.requests import CheckpointSearchCursor, CheckpointSearchRequest, owner_is_local, require_known_projects
 from ..models.responses import (
     CHECKPOINT_TYPES,
     Checkpoint,
     CheckpointSearchResponse,
+    CheckpointsListResponse,
     TrainingRunResponse,
     WeightsInfoResponse,
     str_metadata,
@@ -53,8 +54,8 @@ def _checkpoint(rec: Dict[str, Any], run: Optional[Dict[str, Any]]) -> Checkpoin
 
 
 @dataclass(frozen=True)
-class Adopted:
-    """A run's checkpoints that another engine than the one its id names writes now."""
+class Keeper:
+    """The engine that writes a run's checkpoints now: the one its id names, or the one that took them over."""
     engine: str
     base_model: Optional[str]   # None: checkpoints older than the run records
 
@@ -64,17 +65,13 @@ class DurableRecords:
         self._storage = storage
         self._records = Records(storage.state_url)
         self._checkpoints = CheckpointReader(storage.checkpoint_base, self._records)
-        self._complete = False
 
     async def _ready(self) -> None:
-        if self._complete:
-            return
         waiting = await json_records.waiting(self._records, self._storage)
         if waiting:
             logger.warning("Records of an earlier release wait for an engine's start to take them over: %s",
                            ", ".join(map(str, waiting)))
             raise RecordsNotTakenOver("the records of an earlier release are not taken over yet; retry")
-        self._complete = True
 
     async def _run(self, run_id: str) -> Dict[str, Any]:
         await self._ready()
@@ -83,14 +80,13 @@ class DurableRecords:
             raise RunNotFound(run_id)
         return run
 
-    async def adopted(self, run_id: str, engine: str) -> Optional[Adopted]:
-        """Who took over the run's checkpoints from `engine`; None when `engine` still has them. CheckpointNotFound when
-        the run has none (left): an answer that waits for `engine` would be retried for nothing."""
+    async def keeper(self, run_id: str) -> Optional[Keeper]:
+        """None when the run has no checkpoints (left)."""
         writer, run = await asyncio.gather(self._records.writer(run_id), self._records.run(run_id))
         if writer is None:
             await self._ready()   # one that waits in an earlier release's files is there
-            raise CheckpointNotFound(f"{run_id} has no checkpoints, and its engine {engine!r} is not up")
-        return None if writer == engine else Adopted(writer, None if run is None else run["base_model"])
+            return None
+        return Keeper(writer, None if run is None else run["base_model"])
 
     async def _runs_of(self, recs: Sequence[Dict[str, Any]]) -> Dict[str, Optional[Dict[str, Any]]]:
         return await in_batches(sorted({rec["model_id"] for rec in recs}), self._records.run)
@@ -121,9 +117,15 @@ class DurableRecords:
         runs, total = await self._records.page_of_runs(limit, offset)
         return [await self._shown_run(run) for run in runs], total
 
-    async def checkpoints_of(self, run_id: str) -> List[Checkpoint]:
+    async def checkpoints_of(self, run_id: str) -> bytes:
+        """The JSON of a CheckpointsListResponse, made in a thread: this list has no pages."""
         run = await self._run(run_id)
-        return [_checkpoint(rec, run) for rec in await self._checkpoints.list(run_id)]
+        recs = await self._checkpoints.list(run_id)
+
+        def answer() -> bytes:
+            listed = CheckpointsListResponse(checkpoints=[_checkpoint(rec, run) for rec in recs], cursor=None)
+            return listed.model_dump_json().encode()
+        return await asyncio.to_thread(answer)
 
     async def checkpoints(self, limit: int, offset: int) -> Tuple[List[Checkpoint], int]:
         """One page of every run's checkpoints, newest first, and the total."""

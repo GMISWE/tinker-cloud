@@ -159,7 +159,7 @@ class TestSaveLifecycle:
         assert store.sweep_expired() == 1       # the model now has no record at all
         y = store.begin_save("m", W, "y", options=SAVE_OPTIONS, optimizer_config=ADAMW)
         assert y.step == 2
-        assert [r["uri"] for r in store.list("m")] == [y.ref.uri]   # the counter is not listed as a checkpoint
+        assert store.list("m") == [{**store.get(y.ref), "uri": y.ref.uri}]   # the counter is not listed as a checkpoint
 
     def test_begin_replaces_stale_bytes_under_the_same_name(self, store):
         t = store.begin_save("m", W, "c1", options=SAVE_OPTIONS, optimizer_config=ADAMW)
