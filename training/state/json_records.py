@@ -12,8 +12,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-from ..checkpoints.store import REPLACED_DIRNAME, entry_text, size_of
+from ..checkpoints.store import REPLACED_DIRNAME, CheckpointRef, CheckpointStatus, entry_text, is_expired, size_of
 from ..config import EnginesTable, StorageConfig, is_engine_name
+from ..models.responses import TrainingRunResponse
 from ..storage.engine_dir import EngineDirRefused, held_for_a_stopped_engine
 from .records import Records
 
@@ -32,6 +33,16 @@ def _each(paths: Iterable[Path], bad: List[str], take: Callable[[Path, Dict[str,
             take(path, json.loads(path.read_text()))
         except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
             bad.append(f"{path} ({type(exc).__name__}: {exc})")
+
+
+def _check(rec: Dict[str, Any]) -> None:
+    """Raises where a checkpoint record lacks what a read of it needs: a list with one such record in it fails whole."""
+    CheckpointRef.make(rec["model_id"], rec["kind"], rec["name"])
+    CheckpointStatus(rec["status"])
+    datetime.fromisoformat(rec["created_at"])
+    is_expired(rec)
+    if rec.get("replaces") is not None:   # absent on a record of no overwrite in flight
+        _check(rec["replaces"])
 
 
 def _entry(base: Path, model_id: str, rec: Dict[str, Any]) -> str:
@@ -61,6 +72,7 @@ def _load(directory: Path, base: Path) -> Tuple[Dict, Dict, Dict]:
 
     def run(path: Path, doc: Dict[str, Any]) -> None:
         datetime.fromisoformat(doc["created_at"])
+        TrainingRunResponse(**{**doc, "last_checkpoint": None, "last_sampler_checkpoint": None, "user_metadata": None})
         runs[path.stem] = doc
 
     def checkpoint(path: Path, doc: Dict[str, Any]) -> None:
@@ -68,6 +80,7 @@ def _load(directory: Path, base: Path) -> Tuple[Dict, Dict, Dict]:
         if path.stem != "counter":
             if "kind" not in doc or "name" not in doc:   # an older layout's, never listed
                 return
+            _check(doc)
             entries.setdefault(model_id, {})[path.stem] = _entry(base, model_id, doc)
             if doc["step"] is None:   # an ephemeral save
                 return
@@ -84,37 +97,40 @@ def _has_records(directory: Path) -> bool:
     return any((directory / name).is_dir() for name in ("training_runs", "checkpoints"))
 
 
-def _engines_with_records(storage: StorageConfig) -> List[str]:
-    """What no engine can be named, such as an operator's copy `<name>.bak`, holds no engine's records."""
-    return sorted(d.name for d in (storage.metadata_dir / "engines").glob("*") if is_engine_name(d.name) and _has_records(d))
+def _engines(storage: StorageConfig) -> List[str]:
+    """Every engine that has a directory. One no engine can be named after, such as a copy `<name>.bak`, is none's."""
+    return sorted(d.name for d in (storage.metadata_dir / "engines").glob("*") if is_engine_name(d.name) and d.is_dir())
 
 
-async def take_over(records: Records, storage: StorageConfig, engine: str, writer: str) -> bool:
-    """Take over engine `engine`'s files unless that was done before; True when this call did it. Engine `writer`
-    settles, expires and removes the checkpoints from then on."""
+async def take_over(records: Records, storage: StorageConfig, engine: str) -> bool:
+    """Take over engine `engine`'s files unless that was done before; True when this call did it."""
     directory = storage.engine_dir(engine)
     if not _has_records(directory) or await records.taken_over(engine):
         return False
-    return await records.take_over(engine, writer, *await asyncio.to_thread(_load, directory, storage.checkpoint_base))
+    return await records.take_over(engine, *await asyncio.to_thread(_load, directory, storage.checkpoint_base))
 
 
 async def take_over_retired(records: Records, storage: StorageConfig, own: str, engines: Optional[EnginesTable]) -> None:
-    """Take over, for `own` to write, the files of engines that start no more: not `own`, and in no engines table. One
-    that still runs, or whose files cannot be read, stays `waiting`; it is no reason for this engine not to start."""
-    for name in _engines_with_records(storage):
+    """Take over, for engine `own` to write, what engines that start no more left, in files or in the state server: not
+    `own`, and in no engines table. Without it nobody settles their unfinished saves or removes what expired. One that
+    still runs, or whose files cannot be read, is left as it is; it is no reason for this engine not to start."""
+    for name in _engines(storage):
         if name == own or (engines is not None and engines.entry(name) is not None):
             continue
         try:
             with held_for_a_stopped_engine(storage, name):
-                await take_over(records, storage, name, writer=own)
+                await take_over(records, storage, name)
+                adopted = await records.adopt(name, own)
+            if adopted:
+                logger.info("This engine keeps the checkpoints of %d model(s) of engine %s from now on", adopted, name)
         except (EngineDirRefused, RecordsUnreadable) as exc:
-            logger.error("The records of engine %s are not taken over, and lists answer 503 until they are: %s", name, exc)
+            logger.error("This start does not take over what engine %s left; lists answer 503 while files of it wait: %s", name, exc)
 
 
 async def waiting(records: Records, storage: StorageConfig) -> List[Path]:
     """The directories whose records are not taken over yet; at METADATA_DIR itself, an engine's start moves them first."""
     found = [storage.metadata_dir] if _has_records(storage.metadata_dir) else []
-    for name in _engines_with_records(storage):
-        if not await records.taken_over(name):
+    for name in _engines(storage):
+        if _has_records(storage.engine_dir(name)) and not await records.taken_over(name):
             found.append(storage.engine_dir(name))
     return found
