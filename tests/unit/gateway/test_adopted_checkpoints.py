@@ -175,6 +175,18 @@ def test_a_run_from_one_whose_base_model_no_engine_serves_is_400(tmp_path):
     run(main())
 
 
+def test_a_load_waits_for_the_engine_that_serves_the_base_model_while_the_keeper_is_up(tmp_path):
+    """Catches the model made on the keeper, which does not serve its base model."""
+    async def main():
+        async with _after(tmp_path, _table(a=["fake/a"], c=["fake/b"]), ["a", "c"]) as (h, served):
+            await Records(os.environ["TINKERCLOUD_STATE_URL"]).adopt("b", "a")
+            h.registry.mark_down(h.registry.get("c"))
+            r = await _load(h)
+            assert r.status_code == 503 and "'c'" in r.json()["error"], r.text
+            assert served["a"].requests == [] and served["c"].requests == []
+    run(main())
+
+
 def test_while_the_engine_that_keeps_them_is_down_the_answer_is_503_naming_it(tmp_path):
     async def main():
         async with _after(tmp_path, _table(a=["fake/a"], c=["fake/b"]), ["a", "c"]) as (h, served):
