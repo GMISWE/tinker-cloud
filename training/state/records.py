@@ -204,6 +204,11 @@ class Records:
         owners = _pairs(await self._command(b"HGETALL", MODELS))
         return sorted(m for m, owner in owners.items() if engine is None or owner.decode() == engine)
 
+    async def writer(self, model_id: str) -> Optional[str]:
+        """The engine that writes the model's checkpoints; None when it has none."""
+        name = await self._command(b"HGET", MODELS, model_id.encode())
+        return None if name is None else name.decode()
+
     async def all_entries(self, engine: Optional[str] = None) -> Dict[str, Dict[str, str]]:
         return await in_batches(await self.models(engine), self.entries)
 

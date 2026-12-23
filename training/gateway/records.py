@@ -3,6 +3,7 @@ server, whether or not an engine is up. Nothing here writes."""
 import asyncio
 import logging
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -51,6 +52,13 @@ def _checkpoint(rec: Dict[str, Any], run: Optional[Dict[str, Any]]) -> Checkpoin
     )
 
 
+@dataclass(frozen=True)
+class Adopted:
+    """A run's checkpoints that another engine than the one its id names writes now."""
+    engine: str
+    base_model: str
+
+
 class DurableRecords:
     def __init__(self, storage: StorageConfig) -> None:
         self._storage = storage
@@ -74,6 +82,11 @@ class DurableRecords:
         if run is None:
             raise RunNotFound(run_id)
         return run
+
+    async def adopted(self, run_id: str, engine: str) -> Optional[Adopted]:
+        """Who took over the run's checkpoints from `engine`; None when nobody did."""
+        writer, run = await asyncio.gather(self._records.writer(run_id), self._records.run(run_id))
+        return None if writer in (None, engine) or run is None else Adopted(writer, run["base_model"])
 
     async def _runs_of(self, recs: Sequence[Dict[str, Any]]) -> Dict[str, Optional[Dict[str, Any]]]:
         return await in_batches(sorted({rec["model_id"] for rec in recs}), self._records.run)
