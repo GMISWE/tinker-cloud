@@ -61,8 +61,9 @@ def test_the_engine_that_keeps_them_now_deletes_and_expires_them(tmp_path, engin
     async def main():
         up = ["a"] if engines is None or len(engines.entries) == 1 else ["a", "c"]
         async with _after(tmp_path, engines, up) as (h, served):
-            before = 503 if engines is None else 404
-            assert await _change(h) == [before] * 3 and served["a"].requests == []
+            refused = [await _delete(h), await _load(h)]   # b may still run: nobody took them over
+            assert await _change(h) == [503] * 3 and all(e.requests == [] for e in served.values())
+            assert all(r.status_code == 503 and "'b'" in r.json()["error"] and MB in r.json()["error"] for r in refused)
             await Records(os.environ["TINKERCLOUD_STATE_URL"]).adopt("b", "a")
             assert await _change(h) == [200] * 3   # the recording engine's answer
             assert len(served["a"].requests) == 3 and all(e.requests == [] for n, e in served.items() if n != "a")

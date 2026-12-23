@@ -5,7 +5,7 @@ from typing import Literal, Optional
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 from ..config import ExternalWeightsConfig
 from ..models.requests import MAX_PAGE_LIMIT, CheckpointSearchRequest, WeightsInfoRequest, require_known_projects
@@ -53,7 +53,7 @@ def add_record_routes(app: FastAPI, records: DurableRecords, external: ExternalW
     @app.get("/api/v1/training_runs/{model_id}/checkpoints", response_model=CheckpointsListResponse)
     async def list_checkpoints(model_id: str):
         """Checkpoints of a training run, unpaginated."""
-        return CheckpointsListResponse(checkpoints=await records.checkpoints_of(model_id), cursor=None)
+        return Response(await records.checkpoints_of(model_id), media_type="application/json")
 
     @app.get("/api/v1/checkpoints", response_model=CheckpointsListResponse)
     async def list_user_checkpoints(limit: int = Query(100, ge=1, le=MAX_PAGE_LIMIT), offset: int = Query(0, ge=0)):

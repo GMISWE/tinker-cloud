@@ -22,7 +22,7 @@ from ..utils.auth import key_matches
 from ..utils.helpers import (BASE_MODEL_HEADER, BASE_MODEL_SAMPLING_UNSUPPORTED, MODEL_ID_HEADER, PINNED_VERSION_HEADER,
                              create_via_load_id, engine_name_of, is_create_via_load_id, mint_id)
 from . import routing
-from .records import Adopted
+from .records import Keeper
 from .registry import EngineRow, Registry
 from .sessions import SamplerCache, SessionStore
 
@@ -69,7 +69,7 @@ class Route:
 class Reject:
     status: int
     message: str
-    checkpoints_of: Optional[Tuple[str, str]] = None   # (run, engine): an op on a checkpoint of an engine that is not up
+    checkpoints_of: Optional[str] = None   # the run whose checkpoint an op names, whose engine is not up
 
 
 def _header(headers: Headers, name: bytes) -> bytes:
@@ -105,9 +105,10 @@ class Decider:
         return self._keys is None or key_matches(_header(headers, self._key_header).decode("latin-1"), self._keys)
 
     def decide(self, path: str, query: bytes, headers: Headers, body: Optional[bytes],
-               adopted: Optional[Adopted] = None) -> Union[Route, Reject]:
-        """The request has passed `authorized`. `adopted`: who has the checkpoints of a `Reject.checkpoints_of` now. `path` is `routing.canonical_path`'s. `body` is the whole body when
-        `routing.reads_body(path)`, else None (it streams past the decision)."""
+               keeper: Optional[Keeper] = None) -> Union[Route, Reject]:
+        """The request has passed `authorized`. `path` is `routing.canonical_path`'s. `body` is the whole body when
+        `routing.reads_body(path)`, else None (it streams past the decision). `keeper`: who has the checkpoints of a
+        `Reject.checkpoints_of` now."""
         if not _header(headers, b"host"):
             return Reject(400, "a Host header is required")
         content_type = _header(headers, b"content-type")
@@ -117,7 +118,7 @@ class Decider:
             create = self._create_model(doc)
             if create is not None:
                 return create
-        target = self._target(path, query, content_type, content_encoding, body, doc, adopted)
+        target = self._target(path, query, content_type, content_encoding, body, doc, keeper)
         if isinstance(target, Reject):
             return target
         engine, add = target
@@ -172,27 +173,27 @@ class Decider:
 
     def _model_engine(self, name: str, id_: str, for_checkpoint: bool) -> Union[EngineRow, Reject]:
         """The UP engine `name`. A model or a future went with its engine's process: 404 while it is not up. A
-        checkpoint did not (`for_checkpoint`): 503, which the SDK retries until the engine is back, and
-        `Reject.checkpoints_of`, since another engine may have taken it over."""
-        checkpoints_of = (id_, name) if for_checkpoint else None
+        checkpoint did not (`for_checkpoint`): `Reject.checkpoints_of`, since the records say who has it now. While no
+        engine is registered at all, 503: one that is up registers again when the gateway lost its row."""
         engine = self.current_row(name)   # read again before a 404, which is final for the SDK
+        if engine is not None and engine.up:
+            return engine
+        checkpoints_of = id_ if for_checkpoint else None
+        if not self._registry.rows():
+            return Reject(503, "no engine registered", checkpoints_of)
         if engine is None:
-            if not self._registry.rows():
-                return Reject(503, "no engine registered")
-            if for_checkpoint and self._engines is not None and self._engines.entry(name) is not None:
-                return Reject(503, f"engine {name!r}, which holds the checkpoints of {id_!r}, is not registered", checkpoints_of)
             return Reject(404, f"no engine named {name!r} is registered for id {id_!r}", checkpoints_of)
-        if not engine.up:
-            if for_checkpoint:
-                return Reject(503, f"engine {name!r}, which holds the checkpoints of {id_!r}, is down", checkpoints_of)
-            return Reject(404, f"engine {name!r} is down: {id_!r} went with it")
-        return engine
+        return Reject(404, f"engine {name!r} is down: {id_!r} went with it", checkpoints_of)
 
-    def _adopter(self, name: str, run_id: str) -> Union[EngineRow, Reject]:
-        """The UP engine that took over the checkpoints of `run_id`; 503 until it is: it does so before it registers."""
-        engine = self.current_row(name)
+    def _kept_by(self, keeper: Keeper, run_id: str, creates: bool, named: Optional[str]) -> Union[EngineRow, Reject]:
+        """The engine for an op on a checkpoint of `run_id`, whose id names engine `named`: the one that keeps it, and
+        503, which the SDK retries, until that one is up. A load that `creates` a model from one that was taken over
+        needs an engine that serves the base model; any engine reads the files."""
+        if creates and keeper.engine != named and keeper.base_model is not None:   # None: the keeper refuses the load
+            return self.base_model_engine(keeper.base_model)
+        engine = self.current_row(keeper.engine)
         if engine is None or not engine.up:
-            return Reject(503, f"engine {name!r}, which took over the checkpoints of {run_id!r}, is not up")
+            return Reject(503, f"engine {keeper.engine!r}, which holds the checkpoints of {run_id!r}, is not up")
         return engine
 
     def base_model_engine(self, base_model: str) -> Union[EngineRow, Reject]:
@@ -214,7 +215,7 @@ class Decider:
         return Reject(400, f"base model {base_model!r} is not served here") if name is None else name
 
     def _target(self, path: str, query: bytes, content_type: bytes, content_encoding: bytes, body: Optional[bytes],
-                doc: Optional[dict], adopted: Optional[Adopted]) -> Union[Tuple[EngineRow, Headers], Reject]:
+                doc: Optional[dict], keeper: Optional[Keeper]) -> Union[Tuple[EngineRow, Headers], Reject]:
         """The engine a request goes to and the headers the gateway adds, or the gateway's own answer."""
         found = routing.routed_id(path, query, content_type, content_encoding, body, doc)
         if found is not None:
@@ -222,11 +223,8 @@ class Decider:
             # a load into a model is decided by its model_id; one that creates its model, by the checkpoint's path
             for_checkpoint = routing.CHECKPOINT_OP.match(path) is not None or (
                 path == LOAD_WEIGHTS and doc is not None and not isinstance(doc.get("model_id"), str))
-            if for_checkpoint and adopted is not None:
-                # any engine reads the files, and a new run needs one that serves its base model; with none recorded,
-                # the engine that has the checkpoint refuses the load
-                engine = (self.base_model_engine(adopted.base_model) if path == LOAD_WEIGHTS and adopted.base_model is not None
-                          else self._adopter(adopted.engine, id_))
+            if for_checkpoint and keeper is not None:
+                engine = self._kept_by(keeper, id_, path == LOAD_WEIGHTS, name or self.model_engine_name(id_))
             else:
                 engine = (self._model_engine(name, id_, for_checkpoint) if name is not None
                           else self.engine_of_model(id_, for_checkpoint))

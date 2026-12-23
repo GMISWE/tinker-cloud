@@ -191,6 +191,7 @@ def test_a_route_that_is_refused_undoes_everything_the_create_recorded(make_serv
     assert service.backend._models == {}
     assert clients == {} and runs == {}
     assert _run(service) is None   # list_training_runs must not list a run whose create failed
+    assert asyncio.run(service.store.record_store.page_of_runs(10, 0)) == ([], 0)
 
 
 def test_a_delete_while_the_create_runs_is_refused_and_the_model_is_freed_after(make_service, tmp_path, monkeypatch):
