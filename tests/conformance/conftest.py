@@ -163,6 +163,14 @@ def rest(server, service_client):
     return tinker.RestClient(base_url=server.base_url, api_key=API_KEY)
 
 
+def wait_until_gone(directory: Path, timeout_s: float = 30) -> None:
+    """A deleted checkpoint's files go in the background, some seconds after its record."""
+    deadline = time.monotonic() + timeout_s
+    while directory.exists():
+        assert time.monotonic() < deadline, f"{directory} is still there"
+        time.sleep(0.2)
+
+
 def run_cli(server, *args, timeout=120):
     """`python -m tinker.cli --format json <args>` against the server."""
     env = {**os.environ, "TINKER_BASE_URL": server.base_url, "TINKER_API_KEY": API_KEY}

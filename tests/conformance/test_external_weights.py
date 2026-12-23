@@ -9,7 +9,7 @@ import pytest
 import requests
 from tinker import types
 
-from .conftest import API_KEY, SIGNING_KEY, make_datum
+from .conftest import API_KEY, SIGNING_KEY, make_datum, wait_until_gone
 
 
 def _retrieve(server, request_id):
@@ -32,7 +32,7 @@ def test_export_list_urls_download_delete(service_client, server):
     urls = rest.get_external_weights_urls(path).result()
     assert set(urls.urls) == {"adapter_config.json", "adapter_model.safetensors"}
     assert urls.expires.timestamp() > time.time() + 3000
-    root = server.checkpoint_base / tc.model_id / "external_weights" / "hf1"
+    [root] = (server.checkpoint_base / tc.model_id).glob("saves/*/hf1")
     for relpath, url in urls.urls.items():
         assert url.startswith(server.base_url + "/api/v1/external_weights/")
         got = requests.get(url, timeout=30)                    # no API key: the URL is the credential
@@ -51,7 +51,7 @@ def test_export_list_urls_download_delete(service_client, server):
     # the SDK's own delete (checkpoint_id external_weights/hf1) removes record, bytes and URLs
     rest.delete_checkpoint_from_tinker_path(path).result()
     assert rest.list_checkpoints(tc.model_id).result().checkpoints == []
-    assert not root.exists()
+    wait_until_gone(root)
     assert requests.get(url, timeout=30).status_code == 404
     r = requests.get(f"{server.base_url}/api/v1/training_runs/{tc.model_id}/checkpoints/external_weights/hf1/external_weights_urls",
                      headers={"X-API-Key": API_KEY}, timeout=30)
@@ -85,7 +85,7 @@ def test_full_finetune_fails_clearly_not_silently(service_client, server):
     assert r.status_code == 200, r.text
     fut = _retrieve(server, r.json()["request_id"])
     assert fut.status_code == 400 and "no HF export" in fut.json()["error"], fut.text
-    assert not any((server.checkpoint_base / tc.model_id / "external_weights" / "full").rglob("*"))
+    assert not any((server.checkpoint_base / tc.model_id).glob("saves/*/full/**/*"))
     r = requests.get(f"{server.base_url}/api/v1/training_runs/{tc.model_id}/checkpoints/external_weights/full/external_weights_urls",
                      headers={"X-API-Key": API_KEY}, timeout=30)
     assert r.status_code == 500 and "failed" in r.json()["error"]   # the store's verdict on a failed save

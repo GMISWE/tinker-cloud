@@ -3,6 +3,7 @@ validated; the entry point builds the configuration once, and a runtime value ma
 import argparse
 import inspect
 import logging
+import os
 import re
 import socket
 
@@ -199,10 +200,12 @@ def test_importing_the_app_module_builds_no_configuration():
     assert config.default is inspect.Parameter.empty
 
 
-def test_create_app_refuses_a_configuration_without_a_signing_key():
+def test_the_gateway_refuses_a_configuration_without_a_signing_key(tmp_path):
     """Catches a configuration built outside load_config (from_env, a constructor) serving with an empty URL signing
     key: anyone can compute HMAC-SHA256 under the empty key and download any checkpoint file without an API key."""
-    from training import api
+    from training.gateway import app as gateway_app
+    from training.gateway.registry import Registry
+    state = {"TINKERCLOUD_STATE_URL": os.environ["TINKERCLOUD_STATE_URL"], "METADATA_DIR": str(tmp_path)}
     with pytest.raises(ValueError, match="no URL signing key"):
-        api.create_app(TrainingConfig.from_env(environ={}))
-    api.create_app(TrainingConfig.from_env({"external_weights": {"url_signing_key": "k"}}, environ={}))
+        gateway_app.build_faces(TrainingConfig.from_env(environ=state), Registry())
+    gateway_app.build_faces(TrainingConfig.from_env({"external_weights": {"url_signing_key": "k"}}, environ=state), Registry())

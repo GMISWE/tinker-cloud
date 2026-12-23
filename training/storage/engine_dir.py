@@ -5,9 +5,12 @@ two engines sharing one directory failed with `database is locked`. The lock mak
 exit before it registers. A release before this one kept the same files at `METADATA_DIR` itself; a one-engine
 deployment's engine moves them into its directory, and with two or more engines nobody can tell whose they are.
 """
+import contextlib
 import errno
 import fcntl
 import os
+from pathlib import Path
+from typing import Iterator
 
 from ..config import StorageConfig
 
@@ -20,6 +23,32 @@ class EngineDirRefused(RuntimeError):
     """The engine may not use its directory; the message names the directory or the files in the way."""
 
 
+def _locked(path: Path, name: str) -> int:
+    """The descriptor that holds the lock of engine `name`'s directory; EngineDirRefused while another process does."""
+    fd = os.open(path / _LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        # a record lock, not flock: a child the engine forks does not inherit it (fcntl(2)), so the lock
+        # ends with this process even while an orphaned child lives
+        fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(fd)
+        if exc.errno not in (errno.EACCES, errno.EAGAIN):
+            raise
+        raise EngineDirRefused(f"{path} is held by another start of engine {name!r}") from None
+    return fd
+
+
+@contextlib.contextmanager
+def held_for_a_stopped_engine(storage: StorageConfig, name: str) -> Iterator[None]:
+    """Hold the directory of an engine that does not run. Never for this process's own engine: closing any descriptor
+    of the file ends the process's record lock on it (fcntl(2))."""
+    fd = _locked(storage.engine_dir(name), name)
+    try:
+        yield
+    finally:
+        os.close(fd)
+
+
 class EngineDir:
     """Engine `name`'s directory, locked until `close()` or the process exits."""
 
@@ -29,16 +58,8 @@ class EngineDir:
         more engines, or when a file of the same name is already in the directory."""
         self.path = storage.engine_dir(name)
         self.path.mkdir(parents=True, exist_ok=True)
-        self._fd = os.open(self.path / _LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+        self._fd = _locked(self.path, name)
         try:
-            # a record lock, not flock: a child the engine forks does not inherit it (fcntl(2)), so the lock
-            # ends with this process even while an orphaned child lives
-            try:
-                fcntl.lockf(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                if exc.errno not in (errno.EACCES, errno.EAGAIN):
-                    raise
-                raise EngineDirRefused(f"{self.path} is held by another start of engine {name!r}") from None
             move_lock = os.open(storage.metadata_dir / _MOVE_LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
             try:
                 fcntl.lockf(move_lock, fcntl.LOCK_EX)

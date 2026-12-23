@@ -1,6 +1,7 @@
 """`record_stability_info`: the SDK sends it on every sampling request, false by default. The server keeps no
 stability records, so `true` is refused by name; `false` and absent are served."""
 import asyncio
+import os
 
 import pytest
 from fastapi import HTTPException
@@ -10,7 +11,7 @@ from tinkercloud.training.checkpoints.store import CheckpointStore
 from tinkercloud.training.models.requests import ASampleRequest
 from tinkercloud.training.routers.sampling import asample
 from tinkercloud.training.services.sampling_service import SamplingService
-from tinkercloud.training.storage.metadata import MetadataStorage
+from tinkercloud.training.state.records import Records
 from tinkercloud.training.storage.sample_futures import SampleFutureStore
 from tinkercloud.training.utils import helpers
 
@@ -28,7 +29,7 @@ def _asample(tmp_path, monkeypatch, **fields) -> str:
         request = ASampleRequest.model_validate({"prompt": {"tokens": [1, 2]}, "sampling_params": {"max_tokens": 2},
                                                  "sampling_session_id": "s1", **fields})
         op = await asample(request, None, SamplingService(backend), futures, {MODEL_ID: {"backend_handle": handle}},
-                           CheckpointStore(tmp_path / "ckpt", MetadataStorage(tmp_path / "meta")),
+                           CheckpointStore(tmp_path / "ckpt", Records(os.environ["TINKERCLOUD_STATE_URL"]), "t"),
                            x_model_id=MODEL_ID, x_pinned_version=None, x_base_model=None)
         future = futures.get(op.request_id)
         assert future is not None

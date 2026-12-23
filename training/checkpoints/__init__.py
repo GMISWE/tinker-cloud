@@ -2,7 +2,6 @@
 adapter interchange format. Backends receive resolved directories from the
 store and never parse a tinker:// URI themselves."""
 from .store import (
-    CheckpointDeleteFailed,
     CheckpointError,
     CheckpointExists,
     CheckpointFailed,
@@ -10,6 +9,7 @@ from .store import (
     CheckpointKindMismatch,
     CheckpointNotFound,
     CheckpointPending,
+    CheckpointReader,
     CheckpointRef,
     CheckpointSaveOptions,
     CheckpointStatus,
@@ -20,8 +20,8 @@ from .store import (
 )
 
 __all__ = [
-    "CheckpointDeleteFailed", "CheckpointError", "CheckpointExists", "CheckpointFailed",
+    "CheckpointError", "CheckpointExists", "CheckpointFailed",
     "CheckpointKind", "CheckpointKindMismatch", "CheckpointNotFound", "CheckpointPending",
-    "CheckpointRef", "CheckpointSaveOptions", "CheckpointStatus", "CheckpointStore",
+    "CheckpointReader", "CheckpointRef", "CheckpointSaveOptions", "CheckpointStatus", "CheckpointStore",
     "InvalidCheckpointPath", "SaveTicket", "is_expired",
 ]

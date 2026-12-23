@@ -3,6 +3,7 @@ model carries them, the router refuses the unsupported ones by name (400), the
 service caps top-k at the engine's limit and masks prompt scores before a
 prompt_logprobs_last_n suffix."""
 import asyncio
+import os
 import json
 
 import pytest
@@ -15,7 +16,7 @@ from tinkercloud.training.checkpoints.store import CheckpointStore
 from tinkercloud.training.models.requests import ASampleRequest, SampleRequest, SamplingParams
 from tinkercloud.training.routers.sampling import check_sample_extensions, sample
 from tinkercloud.training.services.sampling_service import SamplingService, _check_sample_request, _mask_prompt_prefix
-from tinkercloud.training.storage.metadata import MetadataStorage
+from tinkercloud.training.state.records import Records
 from tinkercloud.training.storage.sample_futures import SampleFutureStore
 from tinkercloud.training.utils import helpers
 
@@ -107,7 +108,7 @@ def test_sync_sample_forwards_pinned_version_to_backend(tmp_path, monkeypatch):
         clients = {model_id: {"backend_handle": handle}}
         service = SamplingService(backend)
         futures = SampleFutureStore()
-        store = CheckpointStore(tmp_path / "ckpt", MetadataStorage(tmp_path / "meta"))
+        store = CheckpointStore(tmp_path / "ckpt", Records(os.environ["TINKERCLOUD_STATE_URL"]), "t")
 
         params = SamplingParams(max_tokens=2)
         reqs = [

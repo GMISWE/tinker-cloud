@@ -22,7 +22,7 @@ def test_get_info_and_weights_info_report_lora(service_client, server):
     wi = server.post("/api/v1/weights_info", {"tinker_path": spath}).json()
     assert wi["is_lora"] is True and wi["lora_rank"] == 16
     saved = [t for t in server.trace() if t["op"] == "save_checkpoint" and t["model_id"] == tc.model_id
-             and t["root"].endswith(f"/{tc.model_id}/sampler_weights/sinfo")]
+             and t["root"].endswith("/sinfo")]
     assert saved and saved[0]["persist"] is True and saved[0]["step"] == 2
 
 

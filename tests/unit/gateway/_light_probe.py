@@ -17,17 +17,24 @@ FORWARDED = [
     ("GET", "/api/v1/get_server_capabilities"), ("POST", "/api/v1/telemetry"),
     ("POST", "/api/v1/create_model"), ("POST", "/api/v1/delete_model"),
     ("POST", "/api/v1/unload_model"), ("POST", "/api/v1/get_info"), ("GET", "/api/v1/get_tokenizer?model_id=m"),
-    ("GET", f"/api/v1/training_runs/{MODEL}"), ("POST", "/api/v1/forward"),
+    ("POST", "/api/v1/forward"),
     ("POST", "/api/v1/forward_backward"), ("POST", "/api/v1/optim_step"), ("POST", "/api/v1/asample"),
     ("POST", "/api/v1/sample"), ("POST", "/api/v1/create_sampling_client"), ("POST", "/api/v1/save_weights"),
     ("POST", "/api/v1/save_weights_for_sampler"), ("POST", "/api/v1/save_weights_external"),
-    ("POST", "/api/v1/load_weights"), ("GET", f"/api/v1/training_runs/{MODEL}/checkpoints"),
+    ("POST", "/api/v1/load_weights"),
     ("DELETE", f"/api/v1/training_runs/{MODEL}/checkpoints/weights/c"),
-    ("GET", f"/api/v1/training_runs/{MODEL}/checkpoints/external_weights/n/external_weights_urls"),
-    ("GET", f"/api/v1/external_weights/{MODEL}/n/adapter_config.json"),
-    ("POST", "/api/v1/weights_info"), ("POST", "/api/v1/retrieve_future/req_fake_0123456789abcdef"),
+    ("POST", "/api/v1/retrieve_future/req_fake_0123456789abcdef"),
     ("POST", "/api/v1/retrieve_future"), ("POST", "/api/v1/retrieve_futures"), ("POST", "/api/v1/cancel_future"),
-    ("POST", "/api/v1/cleanup_futures"), ("GET", "/api/v1/billing/usage/checkpoints/current"),
+    ("POST", "/api/v1/cleanup_futures"),
+]
+# the gateway's own reads of the records, with none there: the answer to each
+RECORDS = [
+    ("GET", "/api/v1/training_runs", None, 200), ("GET", f"/api/v1/training_runs/{MODEL}", None, 404),
+    ("GET", f"/api/v1/training_runs/{MODEL}/checkpoints", None, 404), ("GET", "/api/v1/checkpoints", None, 200),
+    ("POST", "/api/v1/checkpoints/search", {}, 200), ("GET", "/api/v1/billing/usage/checkpoints/current", None, 200),
+    ("GET", f"/api/v1/training_runs/{MODEL}/checkpoints/external_weights/n/external_weights_urls", None, 404),
+    ("GET", f"/api/v1/external_weights/{MODEL}/n/adapter_config.json?exp=1&sig=x", None, 404),
+    ("POST", "/api/v1/weights_info", {"tinker_path": f"tinker://{MODEL}/weights/w"}, 404),
 ]
 
 
@@ -47,7 +54,7 @@ async def main() -> int:
     key = {"X-API-Key": "gw-test-key"}
     engine = RecordingEngine()
     for client in ("aiohttp", "httpx"):
-        faces = build_faces(config(client), Registry(), SessionStore(None))
+        faces = build_faces(config(client, storage={"metadata_dir": tmp}), Registry(), SessionStore(None))
         async with serve_uds(engine, sock):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=faces.control), base_url="http://g", headers=key) as eng:
                 r = await eng.post("/engines/register", json={"name": "fake", "backend": "fake", "gpus": [], "socket": sock, "pid": 1,
@@ -77,6 +84,9 @@ async def main() -> int:
                         r = await sdk.request(method, path, content=body if method != "GET" else b"",
                                               headers={**key, "content-type": ct})
                         assert r.status_code == 200, (client, method, path, r.status_code, r.text)
+                for method, path, body, want in RECORDS:
+                    r = await sdk.request(method, path, json=body, headers=key)
+                    assert r.status_code == want, (client, method, path, r.status_code, r.text)
                 r = await sdk.post("/api/v1/asample", headers={**key, "content-type": "application/json"},
                                    content=orjson.dumps({"sampling_session_id": sampler, "prompt": {"tokens": [1]}}))
                 assert r.status_code == 200, r.text

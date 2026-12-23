@@ -1,4 +1,5 @@
 """The create route passes the backend a GPU count even when only a parallelism degree was given."""
+import os
 from unittest.mock import AsyncMock
 
 import pytest
@@ -20,7 +21,8 @@ def test_create_keeps_the_gpu_count_with_parallelism(tmp_path, monkeypatch, need
     config = TrainingConfig.from_env(
         {"backend": {"backend_type": "fake"}, "external_weights": {"url_signing_key": "k"}},
         environ={"TINKER_API_KEY": "k", "METADATA_DIR": str(tmp_path / "meta"),
-                 "TINKERCLOUD_CHECKPOINT_BASE": str(tmp_path / "ckpt")})
+                 "TINKERCLOUD_CHECKPOINT_BASE": str(tmp_path / "ckpt"),
+                 "TINKERCLOUD_STATE_URL": os.environ["TINKERCLOUD_STATE_URL"]})
     app = create_app(config)
     with TestClient(app, headers={"X-API-Key": "k"}) as client:
         backend = app.state.backend

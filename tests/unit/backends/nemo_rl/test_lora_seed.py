@@ -1,6 +1,8 @@
 """A create_model whose LoRA seed the NeMo RL Megatron worker cannot start from (Megatron-Bridge's RNG setup
 asserts a seed above 0) answers 400 naming the seed, before any worker is built; the DTensor worker takes any
 seed. Through the server's create route and its future, with the nemo_rl backend's create_model."""
+import os
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -11,6 +13,8 @@ from tinkercloud.training.config import TrainingConfig
 from tinkercloud.training.utils import helpers
 
 from .test_builder import LLAMA
+
+pytestmark = pytest.mark.usefixtures("state_server")   # create_app needs one
 
 
 class _WorkersReached(Exception):
@@ -33,7 +37,8 @@ def _create(tmp_path, monkeypatch, megatron: bool, seed: int):
     config = TrainingConfig.from_env(
         {"backend": {"backend_type": "fake"}, "external_weights": {"url_signing_key": "k"}},
         environ={"TINKER_API_KEY": "k", "METADATA_DIR": str(tmp_path / "meta"),
-                 "TINKERCLOUD_CHECKPOINT_BASE": str(tmp_path / "ckpt")})
+                 "TINKERCLOUD_CHECKPOINT_BASE": str(tmp_path / "ckpt"),
+                 "TINKERCLOUD_STATE_URL": os.environ["TINKERCLOUD_STATE_URL"]})
     app = create_app(config)
     nemo_rl = nb.NemoRLBackend({"megatron": megatron})
     with TestClient(app, headers={"X-API-Key": "k"}) as client:

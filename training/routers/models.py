@@ -11,29 +11,25 @@ Endpoints:
 - GET /api/v1/training_runs/{model_id} - Get training run metadata
 """
 import logging
-from typing import Dict, Literal, Optional
+from typing import Dict, Optional
 
 import httpx
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 
 from ..storage.futures import DuplicateSeqId
-from ..services.checkpoint_service import CheckpointService
+from ..checkpoints import CheckpointStore
 from ..services.model_service import CreateInProgress, DeleteInProgress, ModelService
 from ..core.model_state import ModelNotFound
 from ..core.task_manager import TaskManager
 from ..core.dependencies import (
     verify_api_key_dep,
-    get_checkpoint_service,
+    get_checkpoint_store,
     get_model_service, 
-    known_project,
-    get_metadata_storage,
     get_task_manager,
     get_training_clients,
     get_training_runs_metadata, 
 )
-from ..storage import MetadataStorage
 from ..models.requests import (
-    MAX_PAGE_LIMIT,
     CreateModelRequest,
     DeleteModelRequest,
     UnloadModelRequest,
@@ -45,12 +41,8 @@ from ..models.responses import (
     UnloadModelResponse,
     GetInfoResponse,
     ModelData,
-    Cursor,
-    TrainingRunResponse,
-    TrainingRunsResponse,
     TokenizerInfo,
     SpecialTokens,
-    str_metadata,
 )
 from ..utils import generate_request_id
 from ..utils.helpers import CREATE_NOT_SUBMITTED_HEADER, MODEL_ID_HEADER, engine_name, engine_name_of
@@ -71,7 +63,7 @@ async def create_model(
     _: None = Depends(verify_api_key_dep),
     service: ModelService = Depends(get_model_service),
     task_manager: TaskManager = Depends(get_task_manager),
-    metadata_storage: MetadataStorage = Depends(get_metadata_storage),
+    store: CheckpointStore = Depends(get_checkpoint_store),
     training_clients: Dict = Depends(get_training_clients),
     training_runs_metadata: Dict = Depends(get_training_runs_metadata),
     x_model_id: Optional[str] = Header(None, alias=MODEL_ID_HEADER),
@@ -90,6 +82,8 @@ async def create_model(
     model_id = x_model_id
     payload = request.model_dump()
     futures_storage = task_manager.futures_storage
+    # read before the lookup below: from it to the submit nothing awaits
+    created_before = await store.record_store.run(model_id) is not None
     try:
         first = futures_storage.filed_create(model_id, payload)
     except DuplicateSeqId as e:
@@ -107,7 +101,7 @@ async def create_model(
         if first is not None:
             return AsyncOperationResponse(request_id=first.request_id, model_id=model_id)
         raise HTTPException(status_code=400, detail=f"Model {model_id} already exists but its create future expired")
-    if first is not None or metadata_storage.load_training_run(model_id) is not None:
+    if first is not None or created_before:
         raise HTTPException(status_code=400, detail=f"Model {model_id} was deleted, or freed by an engine restart")
 
     # The family is fixed for the model's life; a family the
@@ -129,7 +123,6 @@ async def create_model(
                 # Only a supplied num_gpus overrides the count in ModelService and the Miles builder.
                 parallelism_config=(request.parallelism_config.model_dump(exclude_none=True)
                                     if request.parallelism_config else None),
-                metadata_storage=metadata_storage,
                 training_clients=training_clients,
                 training_runs_metadata=training_runs_metadata,
                 optimizer_config=request.optimizer_config,
@@ -174,7 +167,6 @@ async def delete_model(
     request: DeleteModelRequest,
     _: None = Depends(verify_api_key_dep),
     service: ModelService = Depends(get_model_service),
-    metadata_storage: MetadataStorage = Depends(get_metadata_storage),
     training_clients: Dict = Depends(get_training_clients),
 ):
     """Delete training client and release GPU resources."""
@@ -182,7 +174,6 @@ async def delete_model(
         result = await service.delete_model(
             model_id=request.model_id,
             training_clients=training_clients,
-            metadata_storage=metadata_storage
         )
         return DeleteModelResponse(**result)
     except (CreateInProgress, DeleteInProgress) as e:   # the gateway treats it as not confirmed and retries
@@ -195,7 +186,6 @@ async def unload_model(
     _: None = Depends(verify_api_key_dep),
     service: ModelService = Depends(get_model_service),
     task_manager: TaskManager = Depends(get_task_manager),
-    metadata_storage: MetadataStorage = Depends(get_metadata_storage),
     training_clients: Dict = Depends(get_training_clients),
 ):
     """Unload model and release GPU resources (Tinker SDK compatible).
@@ -215,7 +205,6 @@ async def unload_model(
         await service.delete_model(
             model_id=model_id,
             training_clients=training_clients,
-            metadata_storage=metadata_storage
         )
         # Return UnloadModelResponse format for retrieve_future
         return UnloadModelResponse(model_id=model_id).dict()
@@ -286,52 +275,3 @@ async def get_tokenizer(
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to load tokenizer: {str(e)}") from e
-
-
-def _training_run(metadata: Dict, checkpoints: CheckpointService) -> TrainingRunResponse:
-    """A stored run as the SDK's TrainingRun; its last checkpoints come from the store, so a
-    deleted or expired checkpoint is never reported as the one to resume from."""
-    run = {**metadata, **checkpoints.latest_checkpoints(metadata["training_run_id"])}
-    if run["lora_rank"] == 0:   # stored full-parameter rank, null on the SDK's TrainingRun
-        run["lora_rank"] = None
-    if run.get("user_metadata") is not None:   # absent on older runs
-        run["user_metadata"] = str_metadata(run["user_metadata"])
-    return TrainingRunResponse(**run)
-
-
-@router.get("/api/v1/training_runs", response_model=TrainingRunsResponse)
-async def list_training_runs(
-    limit: int = Query(20, ge=1, le=MAX_PAGE_LIMIT),
-    offset: int = Query(0, ge=0),
-    access_scope: Literal["owned", "accessible"] = "owned",   # the SDK's own default; one owner here, so no filter
-    _: None = Depends(verify_api_key_dep),
-    _project: Optional[str] = Depends(known_project),
-    service: ModelService = Depends(get_model_service),
-    checkpoints: CheckpointService = Depends(get_checkpoint_service),
-    metadata_storage: MetadataStorage = Depends(get_metadata_storage),
-):
-    """Every training run this server has recorded, live or deleted (a deleted run's
-    checkpoints still resume). The server has one implicit owner and one project, as
-    session search: access_scope does not filter, and a project_id other than the
-    default one is a 404."""
-    runs, total = service.list_training_runs(limit=limit, offset=offset, metadata_storage=metadata_storage)
-    return TrainingRunsResponse(
-        training_runs=[_training_run(m, checkpoints) for m in runs],
-        cursor=Cursor(offset=offset, limit=limit, total_count=total),
-    )
-
-
-@router.get("/api/v1/training_runs/{model_id}", response_model=TrainingRunResponse)
-async def get_training_run(
-    model_id: str,
-    _: None = Depends(verify_api_key_dep),
-    service: ModelService = Depends(get_model_service),
-    checkpoints: CheckpointService = Depends(get_checkpoint_service),
-    metadata_storage: MetadataStorage = Depends(get_metadata_storage)
-):
-    """Get persistent training run metadata."""
-    metadata = service.get_training_run_metadata(
-        model_id=model_id,
-        metadata_storage=metadata_storage
-    )
-    return _training_run(metadata, checkpoints)

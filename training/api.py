@@ -7,7 +7,6 @@ load the configuration and call it.
 """
 import asyncio
 import logging
-import math
 import os
 import signal
 
@@ -16,12 +15,15 @@ os.environ["RAY_DISABLE_AUTO_INIT"] = "1"
 
 import ray
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 # Import modules
-from .storage import FuturesStorage, MetadataStorage, SampleFutureStore
+from tinkercloud_state_client import StateRefused, StateUnavailable
+
+from .state.json_records import take_over, take_over_retired
+from .state.records import Records
+from .storage import FuturesStorage, SampleFutureStore
 from .checkpoints import CheckpointError, CheckpointStore
 from .storage.futures import DuplicateSeqId
 from .config import EngineConfig, TrainingConfig
@@ -30,14 +32,12 @@ from .core.model_state import ModelNotFound
 from .core.runtime_state import TrainingRuntimeState
 from .gateway.reaper import ModelReaper
 from .utils.helpers import engine_name, set_engine_name
+from .utils.refusals import state_refusal, validation_refusal
 # Configure logging
 logger = logging.getLogger(__name__)
 
 def create_app(config: TrainingConfig) -> FastAPI:
     """Application factory for the training API."""
-    # an empty key signs URLs anyone can forge; load_config gives development a key of the process's own
-    if not config.external_weights.url_signing_key:
-        raise ValueError("create_app: no URL signing key; build the configuration with load_config")
     application = FastAPI(title="TinkerCloud training API", version="3.1.0")
 
     # Store config/runtime scaffolding for later use
@@ -56,7 +56,6 @@ def create_app(config: TrainingConfig) -> FastAPI:
     from .routers import models as models_router_module
     from .routers import checkpoints as checkpoints_router_module
     from .routers import sampling as sampling_router_module
-    from .routers import billing as billing_router_module
 
     # Include all routers
     application.include_router(training_router_module.router)
@@ -65,8 +64,7 @@ def create_app(config: TrainingConfig) -> FastAPI:
     application.include_router(models_router_module.router)
     application.include_router(checkpoints_router_module.router)
     application.include_router(sampling_router_module.router)
-    application.include_router(billing_router_module.router)
-    logger.info("✅ Modular routers integrated: training, health, futures, models, checkpoints, sampling, billing")
+    logger.info("✅ Modular routers integrated: training, health, futures, models, checkpoints, sampling")
 
     @application.on_event("startup")
     async def startup_event():
@@ -95,19 +93,20 @@ def create_app(config: TrainingConfig) -> FastAPI:
         logging.getLogger("uvicorn.error").setLevel(logging.INFO)
 
         # this engine's own state (StorageConfig.engine_dir); a fresh pod has none of it and SQLite does not
-        # create directories. MetadataStorage makes its record directories under it.
+        # create directories
         engine_dir = config_obj.storage.engine_dir(engine_name())
         engine_dir.mkdir(parents=True, exist_ok=True)
         futures_db = engine_dir / config_obj.storage.futures_db_name
         futures_storage = FuturesStorage(futures_db)
-        metadata_storage = MetadataStorage(engine_dir)
         config_obj.storage.checkpoint_base.mkdir(parents=True, exist_ok=True)
-        checkpoint_store = CheckpointStore(config_obj.storage.checkpoint_base, metadata_storage)
-        metadata_storage.sweep_temp_files()   # before any writer runs
-        swept = checkpoint_store.sweep_pending()
-        if swept:
-            logger.warning("Failed %d checkpoint save(s) interrupted by the last shutdown; each that replaced a "
-                           "checkpoint put it back", swept)
+        records = Records(config_obj.storage.state_url)
+        if await take_over(records, config_obj.storage, engine_name()):
+            logger.info("Took over the training runs and checkpoints an earlier release recorded in %s", engine_dir)
+        await take_over_retired(records, config_obj.storage, engine_name(), config_obj.engines)
+        checkpoint_store = CheckpointStore(config_obj.storage.checkpoint_base, records, engine_name())
+        unfinished = await checkpoint_store.fail_unfinished()   # before any save starts
+        if unfinished:
+            logger.warning("Failed %d checkpoint save(s) interrupted by the last shutdown", unfinished)
         application.state.checkpoint_sweeper = asyncio.create_task(checkpoint_store.sweep_forever())
         logger.info("Checkpoint base: %s", config_obj.storage.checkpoint_base)
 
@@ -144,7 +143,6 @@ def create_app(config: TrainingConfig) -> FastAPI:
 
         # Store in app state for dependency injection
         application.state.futures_storage = futures_storage
-        application.state.metadata_storage = metadata_storage
         application.state.checkpoint_store = checkpoint_store
         application.state.auth = auth
         application.state.backend = backend
@@ -225,7 +223,7 @@ def create_app(config: TrainingConfig) -> FastAPI:
     @application.exception_handler(CheckpointError)
     async def checkpoint_error_handler(request: Request, exc: CheckpointError):
         """Store verdicts on a checkpoint identity: 400 malformed / wrong kind,
-        404 unknown, 425 still being written, 500 the save or a delete failed."""
+        404 unknown, 425 still being written, 500 the save failed."""
         return JSONResponse(status_code=exc.status_code, content={"error": str(exc), "status_code": exc.status_code,
                                                                   "path": str(request.url.path)})
 
@@ -235,11 +233,14 @@ def create_app(config: TrainingConfig) -> FastAPI:
         return JSONResponse(status_code=404, content={"error": str(exc), "status_code": 404,
                                                       "path": str(request.url.path)})
 
+    @application.exception_handler(StateUnavailable)
+    @application.exception_handler(StateRefused)
+    async def state_error_handler(request: Request, exc: Exception):
+        return state_refusal(exc, request.url.path)
+
     @application.exception_handler(RequestValidationError)
     async def request_validation_handler(request: Request, exc: RequestValidationError):
-        """FastAPI's own 422 body, with each float that is not finite written as its name: the body echoes the
-        input it refused, JSON has no NaN or Infinity, and the server's parser reads both."""
-        return JSONResponse(status_code=422, content={"detail": _name_non_finite(jsonable_encoder(exc.errors()))})
+        return validation_refusal(exc)
 
     @application.exception_handler(HTTPException)
     async def http_exception_handler(request: Request, exc: HTTPException):
@@ -267,17 +268,6 @@ def create_app(config: TrainingConfig) -> FastAPI:
         )
 
     return application
-
-
-def _name_non_finite(value):
-    """`value` (JSON-shaped) with each float that is not finite replaced by its name: 'nan', 'inf' or '-inf'."""
-    if isinstance(value, float) and not math.isfinite(value):
-        return str(value)
-    if isinstance(value, dict):
-        return {key: _name_non_finite(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_name_non_finite(item) for item in value]
-    return value
 
 
 async def _free_within_limit(application: FastAPI) -> None:
@@ -321,7 +311,6 @@ async def _free_model(application: FastAPI, model_id: str, reason: str) -> None:
         await application.state.model_service.delete_model(
             model_id=model_id,
             training_clients=runtime.training_clients,
-            metadata_storage=application.state.metadata_storage,
         )
     except Exception:  # pylint: disable=broad-except
         logger.exception("Failed to free model %s (%s)", model_id, reason)

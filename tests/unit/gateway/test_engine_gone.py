@@ -101,8 +101,8 @@ def test_without_a_table_a_worker_that_holds_only_the_down_row_routes_to_the_eng
     one-engine route to the UP row, not to the DOWN row it read first."""
     async def main():
         async with _worker_that_holds_only_the_down_row(tmp_path) as h:
-            r = await h.get("/api/v1/training_runs")   # first: no earlier request has refreshed the copy
-            assert r.status_code == 200 and h.engine.requests[-1]["path"] == "/api/v1/training_runs", r.text
+            r = await h.get("/api/v1/some_new_route")   # first: no earlier request has refreshed the copy
+            assert r.status_code == 200 and h.engine.requests[-1]["path"] == "/api/v1/some_new_route", r.text
         (tmp_path / "create").mkdir()
         async with _worker_that_holds_only_the_down_row(tmp_path / "create") as h:
             sid = await h.create_session()

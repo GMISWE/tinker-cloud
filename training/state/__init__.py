@@ -2,7 +2,7 @@
 `scripts/lib/state_server.sh` starts it."""
 import sys
 
-from .config import StorageConfig
+from ..config import StorageConfig
 
 
 def require_state(storage: StorageConfig, process: str) -> None:

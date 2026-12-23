@@ -55,7 +55,7 @@ router = APIRouter()
 
 
 
-def resolve_target_model(
+async def resolve_target_model(
     training_clients: Dict,
     sampling_session_id: Optional[str] = None,
     model_path: Optional[str] = None,
@@ -98,15 +98,14 @@ def resolve_target_model(
             raise RuntimeError(
                 "resolve_target_model needs the checkpoint store to resolve a model_path"
             )
-        store.require(ref)
+        rec = await store.require(ref)
         if ref.model_id not in training_clients:
             raise HTTPException(
                 status_code=404,
                 detail=f"Model {ref.model_id!r} from model_path {model_path!r} not found",
             )
         refuse_failed(training_clients, ref.model_id)
-        rec = store.get(ref) or {}
-        return ref.model_id, rec.get("weight_version")
+        return ref.model_id, rec["weight_version"]
     if base_model:
         raise HTTPException(status_code=400, detail=BASE_MODEL_SAMPLING_UNSUPPORTED)
     raise HTTPException(
@@ -114,7 +113,7 @@ def resolve_target_model(
     )
 
 
-def resolve_sample_target(
+async def resolve_sample_target(
     training_clients: Dict,
     sampling_session_id: Optional[str],
     model_path: Optional[str],
@@ -132,7 +131,7 @@ def resolve_sample_target(
             raise HTTPException(status_code=400,
                                 detail=f"{BASE_MODEL_HEADER} comes with a sampling_session_id and no {MODEL_ID_HEADER}")
         return None, None, base_model_header
-    model_id, pinned_version = resolve_target_model(
+    model_id, pinned_version = await resolve_target_model(
         training_clients, sampling_session_id=sampling_session_id, model_path=model_path, base_model=base_model,
         store=store, model_id_header=model_id_header, pinned_version_header=pinned_version_header,
     )
@@ -196,7 +195,7 @@ async def asample(
     # the live refit-every-step engine. The sampler also names its OWNING
     # model — required routing under a multi-tenant pool, where find-first
     # would serve a co-tenant's adapter.
-    model_id, pinned_version, target_base = resolve_sample_target(
+    model_id, pinned_version, target_base = await resolve_sample_target(
         training_clients, request.sampling_session_id, request.model_path, request.base_model, store,
         x_model_id, x_pinned_version, x_base_model,
     )
@@ -273,7 +272,7 @@ async def sample(
     if empty:
         raise HTTPException(status_code=400, detail=f"No tokens found in prompts {empty}")
 
-    model_id, pinned_version, target_base = resolve_sample_target(
+    model_id, pinned_version, target_base = await resolve_sample_target(
         training_clients, request.sampling_session_id, request.model_path, request.base_model, store,
         x_model_id, x_pinned_version, x_base_model,
     )
@@ -339,7 +338,7 @@ async def resolve_sampler_target(
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         return ResolveSamplerTargetResponse(model_id=None, pinned_version=None, base_model=request.base_model)
-    model_id, pinned_version = resolve_target_model(
+    model_id, pinned_version = await resolve_target_model(
         training_clients, model_path=request.model_path, base_model=request.base_model, store=store,
     )
     return ResolveSamplerTargetResponse(
@@ -364,7 +363,7 @@ async def create_sampling_client(
     """
     request_id = generate_request_id()
 
-    model_id, _ = resolve_target_model(
+    model_id, _ = await resolve_target_model(
         training_clients,
         sampling_session_id=request.sampling_session_id,
         model_path=request.model_path,

@@ -14,5 +14,6 @@ engine, and the primitives that distillation from several teachers needs:
 
 The tinker-cookbook recipe `recipes/distillation/mopd` uses all four: a 3B student, three teachers
 and one sampler on four GPUs. Deploy it with `scripts/deploy_tinkercloud.sh --profile verl`, or start the server
-with `python -m training --backend verl` inside a verl environment. Its settings:
+with `python -m training --backend verl` inside a verl environment, after
+`export TINKERCLOUD_STATE_URL=$(scripts/lib/state_server.sh start <dir>)`, the state server (Valkey) it needs. Its settings:
 [docs/configuration.md](../../../docs/configuration.md#backend-verl).
