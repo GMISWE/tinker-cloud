@@ -16,11 +16,14 @@ START_SERVERS = {"engine", "gateway", "test_env_config.py", "test_rotate_readine
 
 
 @pytest.fixture(autouse=True)
-def state_server_where_servers_start(request):
-    """The other tests also run where state_server.sh cannot: on Linux arm64, or without a network."""
+def state_server_where_servers_start(request, monkeypatch):
+    """The other tests also run where state_server.sh cannot: on Linux arm64, or without a network. They do not see the
+    address of one an earlier test started: a file missing from START_SERVERS would pass in the suite and fail alone."""
     if request.path.relative_to(Path(__file__).parent).parts[0] in START_SERVERS:
         url = request.getfixturevalue("state_server")
         asyncio.run(raw_command(url, b"FLUSHALL"))   # tests use the same ids
+    elif "state_server" not in request.fixturenames:
+        monkeypatch.delenv("TINKERCLOUD_STATE_URL", raising=False)
 
 
 @pytest.fixture(scope="session")
