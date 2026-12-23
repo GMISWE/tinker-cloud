@@ -84,6 +84,8 @@ class DurableRecords:
         writer, run = await asyncio.gather(self._records.writer(run_id), self._records.run(run_id))
         if writer is None:
             await self._ready()   # one that waits in an earlier release's files is there
+            writer, run = await asyncio.gather(self._records.writer(run_id), self._records.run(run_id))   # or came since
+        if writer is None:
             return None
         return Keeper(writer, None if run is None else run["base_model"])
 

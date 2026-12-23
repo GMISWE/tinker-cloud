@@ -6,6 +6,7 @@ import pytest
 
 from training.checkpoints import CheckpointRef
 from training.config import EngineEntry, EnginesTable
+from training.state import json_records
 from training.state.records import Records
 
 from .support import API_KEY, Harness, RecordingEngine, run, serve_uds
@@ -84,6 +85,38 @@ def test_the_records_name_the_engine_of_a_run_whose_id_and_session_do_not(tmp_pa
     run(main())
 
 
+def test_a_load_from_such_a_run_goes_to_the_engine_of_its_base_model(tmp_path):
+    """Its engine is retired. Catches the new model made on the keeper, which does not serve its base model."""
+    async def main():
+        loaded = "s0:train:3"
+        async with _after(tmp_path, _table(a=["fake/a"], c=["fake/b"]), ["a", "c"]) as (h, served):
+            b = Written(tmp_path, "b")
+            await b.run(loaded, "2026-01-01T00:00:00")
+            await b.save(loaded, "w")
+            await Records(os.environ["TINKERCLOUD_STATE_URL"]).adopt("b", "a")
+            assert (await _load(h, path=f"tinker://{loaded}/weights/w")).status_code == 200
+            assert [len(served[name].requests) for name in ("a", "c")] == [0, 1]
+    run(main())
+
+
+def test_records_taken_over_during_a_lookup_are_not_missed(tmp_path, monkeypatch):
+    """An engine imports before it registers. Catches a final 404 for a checkpoint imported between the two reads."""
+    async def main():
+        h = Harness(str(tmp_path), engines=_table(a=["fake/a"], b=["fake/b"]), storage=storage(tmp_path))
+
+        async def imported_now(_records, _storage):
+            b = Written(tmp_path, "b")
+            await b.run(MB, "2026-01-01T00:00:00")
+            await b.save(MB, "wb")
+            return []
+        monkeypatch.setattr(json_records, "waiting", imported_now)
+        try:
+            assert (await _delete(h)).status_code == 503
+        finally:
+            await h.close()
+    run(main())
+
+
 def test_a_run_with_no_checkpoint_left_is_404_while_no_engine_is_registered(tmp_path):
     """Catches a resent delete, whose first answer was lost, retried until some engine registers."""
     async def main():
@@ -126,7 +159,7 @@ def test_a_run_from_one_starts_on_the_engine_that_serves_its_base_model(tmp_path
         async with _after(tmp_path, engines, sorted({"a", serving})) as (h, served):
             await Records(os.environ["TINKERCLOUD_STATE_URL"]).adopt("b", "a")
             assert (await _load(h)).status_code == 200
-            assert (await _load(h, base_model="fake/b")).status_code == 200
+            assert (await _load(h)).status_code == 200
             assert {name: len(engine.requests) for name, engine in served.items()} == {"a": 0, serving: 2}
             assert len(h.store.model_ids()) == 2
     run(main())

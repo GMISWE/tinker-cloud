@@ -192,8 +192,10 @@ class Decider:
     def _kept_by(self, keeper: Keeper, run_id: str, creates: bool, named: Optional[str]) -> Union[EngineRow, Reject]:
         """The engine for an op on a checkpoint of `run_id`, whose id or session names engine `named`: the one that keeps
         it, and 503, which the SDK retries, until that one is up. A load that `creates` a model from one that was taken
-        over needs an engine that serves the base model; any engine reads the files."""
-        if creates and named is not None and keeper.engine != named and keeper.base_model is not None:   # None: the keeper refuses the load
+        over needs an engine that serves the base model; any engine reads the files. `named` is None where the engine that
+        made the run is unknown: with a table the base model finds it too, and without one no engine is registered."""
+        taken_over = keeper.engine != named and (named is not None or self._engines is not None)
+        if creates and taken_over and keeper.base_model is not None:   # None: the keeper refuses the load
             return self.base_model_engine(keeper.base_model)
         engine = self.current_row(keeper.engine)
         if engine is None or not engine.up:
