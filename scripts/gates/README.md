@@ -20,7 +20,7 @@ rotate the server between runs (models are not auto-reaped).
 | `g9_adapter_interchange.py` | G9a adapter round-trip / G9b seam continuity | `export`: exported `hf_adapter/` reproduces the training engine's logprobs under fp32 HF+peft (corr > 0.999, gap < 0.03 nats). `import`: a model created FROM that checkpoint on another backend matches the source's logprobs on the same frozen probe batch |
 
 G9 is the Q5 migration seam gate (specs/007-q5-migration). Run `export` on
-the source pod, `kubectl cp` `/data/checkpoints/<run_id>/<name>` to the
+the source pod, `kubectl cp` `/data/checkpoints/<run_id>/saves/<id>/<name>` to the
 destination pod at the same path, then run `import` there with the
 exporter's JSON as `--reference`.
 

@@ -38,10 +38,9 @@ LOAD_WEIGHTS = "/api/v1/load_weights"
 SAMPLE_OPS = frozenset({"/api/v1/asample", "/api/v1/sample", "/api/v1/create_sampling_client"})
 RETRIEVE_FUTURES = "/api/v1/retrieve_futures"
 DROP_MODEL_OPS = frozenset({"/api/v1/delete_model", "/api/v1/unload_model"})
-# views over every engine's records: with a table of two engines or more, one engine's answer would miss the others'
-# records, whether or not the others have registered
-CROSS_ENGINE_ROUTES = frozenset({"/api/v1/training_runs", "/api/v1/checkpoints",
-                                 "/api/v1/billing/usage/checkpoints/current", "/api/v1/cleanup_futures"})
+# over every engine's futures: with a table of two engines or more, one engine's answer would miss the others',
+# whether or not the others have registered
+CROSS_ENGINE_ROUTES = frozenset({"/api/v1/cleanup_futures"})
 _MODEL_ID_HEADER = MODEL_ID_HEADER.lower().encode()
 _PINNED_HEADER = PINNED_VERSION_HEADER.lower().encode()
 _BASE_MODEL_HEADER = BASE_MODEL_HEADER.lower().encode()
@@ -107,7 +106,7 @@ class Decider:
         """The request has passed `authorized`. `path` is `routing.canonical_path`'s. `body` is the whole body when
         `routing.reads_body(path)`, else None (it streams past the decision)."""
         if not _header(headers, b"host"):
-            return Reject(400, "a Host header is required: the engine builds the URLs it returns from it")
+            return Reject(400, "a Host header is required")
         content_type = _header(headers, b"content-type")
         content_encoding = _header(headers, b"content-encoding")
         doc = routing.json_doc(content_type, content_encoding, body) if body is not None and routing.reads_body(path) else None
@@ -140,14 +139,14 @@ class Decider:
             name = self._only_engine_name()
         return name
 
-    def engine_of_model(self, model_id: str) -> Union[EngineRow, Reject]:
-        """The UP engine that holds `model_id`. A model on a DOWN engine is gone: 404."""
+    def engine_of_model(self, model_id: str, for_checkpoint: bool = False) -> Union[EngineRow, Reject]:
+        """The UP engine that holds `model_id`; `for_checkpoint` as in `_model_engine`."""
         name = self.model_engine_name(model_id)
         if name is None:
             if one_engine(self._engines):   # the table is unset and no engine is registered
                 return Reject(503, "no engine registered")
             return Reject(404, f"model {model_id!r} names no engine and is not recorded")
-        return self._model_engine(name, model_id)
+        return self._model_engine(name, model_id, for_checkpoint)
 
     def _only_engine_name(self) -> Optional[str]:
         """The one engine's name: the table's entry, or with the table unset the one UP (registration admits one
@@ -168,13 +167,19 @@ class Decider:
             engine = self._registry.get(name)
         return engine
 
-    def _model_engine(self, name: str, id_: str) -> Union[EngineRow, Reject]:
+    def _model_engine(self, name: str, id_: str, for_checkpoint: bool) -> Union[EngineRow, Reject]:
+        """The UP engine `name`. A model or a future went with its engine's process: 404 while it is not up. A
+        checkpoint did not (`for_checkpoint`): 503, which the SDK retries until the engine is back."""
         engine = self.current_row(name)   # read again before a 404, which is final for the SDK
         if engine is None:
             if not self._registry.rows():
                 return Reject(503, "no engine registered")
+            if for_checkpoint and self._engines is not None and self._engines.entry(name) is not None:
+                return Reject(503, f"engine {name!r}, which holds the checkpoints of {id_!r}, is not registered")
             return Reject(404, f"no engine named {name!r} is registered for id {id_!r}")
         if not engine.up:
+            if for_checkpoint:
+                return Reject(503, f"engine {name!r}, which holds the checkpoints of {id_!r}, is down")
             return Reject(404, f"engine {name!r} is down: {id_!r} went with it")
         return engine
 
@@ -202,7 +207,11 @@ class Decider:
         found = routing.routed_id(path, query, content_type, content_encoding, body, doc)
         if found is not None:
             id_, name = found
-            engine = self._model_engine(name, id_) if name is not None else self.engine_of_model(id_)
+            # a load into a model is decided by its model_id; one that creates its model, by the checkpoint's path
+            for_checkpoint = routing.CHECKPOINT_OP.match(path) is not None or (
+                path == LOAD_WEIGHTS and doc is not None and not isinstance(doc.get("model_id"), str))
+            engine = (self._model_engine(name, id_, for_checkpoint) if name is not None
+                      else self.engine_of_model(id_, for_checkpoint))
             return engine if isinstance(engine, Reject) else (engine, [])
         if doc is not None and path in SAMPLE_OPS:
             sid = doc.get("sampling_session_id")   # absent: model_path (named above) or base_model
@@ -224,7 +233,7 @@ class Decider:
             return engine if isinstance(engine, Reject) else (engine, [])
         if path in CROSS_ENGINE_ROUTES and not one_engine(self._engines):
             return Reject(501, f"{path} is not served while two or more engines are registered in the engines "
-                                f"table: one engine's answer would miss the others' records")
+                                f"table: one engine's answer would miss the others' futures")
         engine = self._registry.first_up()
         if engine is None:
             return Reject(503, "no engine registered" if not self._registry.rows() else "no engine is up")

@@ -11,13 +11,13 @@ from urllib.parse import quote
 
 import pytest
 import uvicorn
-from fastapi import FastAPI
 
-from tinkercloud.training.checkpoints import CheckpointKind, CheckpointSaveOptions, CheckpointStore
-from tinkercloud.training.config import AuthConfig, ExternalWeightsConfig, TrainingConfig
-from tinkercloud.training.routers import checkpoints
-from tinkercloud.training.storage.metadata import MetadataStorage
-from tinkercloud.training.utils.auth import APIKeyAuth
+from tinkercloud.training.checkpoints import CheckpointKind, CheckpointSaveOptions
+from training.gateway.app import build_faces
+from training.gateway.registry import Registry
+from training.gateway.sessions import SessionStore
+
+from .support import API_KEY, config
 
 MODEL = "model_e_0123456789abcdef"
 # the relpaths carry the escaping cases for files; "hf1" in the names below isolates them
@@ -25,15 +25,9 @@ FILES = {"adapter_config.json": b"{}", "sub/adapter model.safetensors": b"weight
 SAVE = CheckpointSaveOptions(ttl_seconds=None, overwrite=True, user_metadata=None)
 
 
-@pytest.fixture(scope="module")
-def server(tmp_path_factory):
-    tmp = tmp_path_factory.mktemp("external_weights")
-    store = CheckpointStore(tmp / "ckpt", MetadataStorage(tmp / "meta"))
-    app = FastAPI()
-    app.include_router(checkpoints.router)
-    app.state.checkpoint_store = store
-    app.state.config = TrainingConfig(external_weights=ExternalWeightsConfig(url_signing_key="k"))
-    app.state.auth = APIKeyAuth(AuthConfig(api_key="key"))
+@pytest.fixture
+def server(store):
+    app = build_faces(config(storage={"checkpoint_base": str(store.base), "metadata_dir": str(store.base / "meta")}), Registry(), SessionStore(None)).sdk
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     srv = uvicorn.Server(uvicorn.Config(app, log_level="warning", lifespan="off"))
@@ -55,11 +49,11 @@ def test_each_url_opens_its_file_with_urllib(server, name):
     for relpath, data in FILES.items():
         (t.root / relpath).parent.mkdir(parents=True, exist_ok=True)
         (t.root / relpath).write_bytes(data)
-    store.complete(t.ref)
+    store.complete(t)
 
     listing = urllib.request.Request(
         f"{base}/api/v1/training_runs/{MODEL}/checkpoints/external_weights/{quote(name, safe='')}/external_weights_urls",
-        headers={"X-API-Key": "key"})
+        headers={"X-API-Key": API_KEY})
     with urllib.request.urlopen(listing, timeout=10) as r:
         urls = json.load(r)["urls"]
     assert set(urls) == set(FILES)

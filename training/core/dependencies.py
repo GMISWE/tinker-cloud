@@ -19,7 +19,6 @@ from ..services.sampling_service import SamplingService
 from ..services.training_service import TrainingService
 from ..storage.futures import FuturesStorage
 from ..storage.sample_futures import SampleFutureStore
-from ..storage.metadata import MetadataStorage
 from ..utils.auth import APIKeyAuth
 
 
@@ -59,10 +58,6 @@ def get_sample_futures(request: Request) -> SampleFutureStore:
 
 def get_task_manager(request: Request) -> TaskManager:
     return TaskManager(request.app.state.futures_storage, request.app.state.runtime.training_clients)
-
-
-def get_metadata_storage(request: Request) -> MetadataStorage:
-    return request.app.state.metadata_storage
 
 
 def get_model_service(request: Request) -> ModelService:

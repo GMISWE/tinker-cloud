@@ -69,8 +69,6 @@ def test_a_multi_megabyte_response_passes_through(harness):
         try:
             async with serve_uds(h.engine, h.engine_socket):
                 await h.register()
-                r = await h.sdk.get("/api/v1/external_weights/x/y/z", headers={"X-API-Key": API_KEY})
-                assert r.status_code == 200   # a public path: the engine's answer, whatever it is
                 r = await h.sdk.post("/api/v1/stream/4", headers={"X-API-Key": API_KEY})
                 assert r.status_code == 200 and len(r.content) == 4 * 1024 * 1024
                 assert r.content[:256] == bytes(range(256))
@@ -111,11 +109,10 @@ def test_an_id_naming_another_engine_is_404_at_the_gateway(harness):
                     ("POST", "/api/v1/cancel_future", orjson.dumps({"request_id": f"req_other_{HEX}"}), "application/json", f"req_other_{HEX}"),
                     ("POST", "/api/v1/optim_step", orjson.dumps({"model_id": OTHER}), "application/json", OTHER),
                     ("POST", "/api/v1/forward_backward", proto_other, "application/x-protobuf", OTHER),
-                    ("GET", f"/api/v1/training_runs/{OTHER}/checkpoints", b"", "application/json", OTHER),
+                    ("DELETE", f"/api/v1/training_runs/{OTHER}/checkpoints/weights/s", b"", "application/json", OTHER),
                     ("GET", f"/api/v1/get_tokenizer?model_id={OTHER}", b"", "application/json", OTHER),
                     ("POST", "/api/v1/create_sampling_client", orjson.dumps({"model_path": f"tinker://{OTHER}/sampler_weights/s"}), "application/json", OTHER),
                     ("POST", "/api/v1/asample", orjson.dumps({"model_path": f"tinker://{OTHER}/weights/s", "prompt": {"tokens": [1]}}), "application/json", OTHER),
-                    ("POST", "/api/v1/weights_info", orjson.dumps({"tinker_path": f"tinker://{OTHER}/weights/s"}), "application/json", OTHER),
                     ("POST", "/api/v1/load_weights", orjson.dumps({"model_id": OTHER, "path": f"tinker://{OTHER}/weights/s"}), "application/json", OTHER),
                 ]
                 for method, path, body, ct, id_ in cases:

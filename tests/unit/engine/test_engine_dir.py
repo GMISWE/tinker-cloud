@@ -1,6 +1,7 @@
 """An engine's state lives in its own directory under METADATA_DIR, locked while it runs: a second start of its
 name exits before it serves; an earlier release's files at METADATA_DIR move into it in a one-engine deployment,
 and refuse a start beside two or more engines."""
+import asyncio
 import json
 import os
 import socket
@@ -10,6 +11,7 @@ import time
 
 import pytest
 
+from ..conftest import raw_command
 from .support import KEY, REPO, SOURCE, done, engine, env, own_dir, started, traced
 
 
@@ -19,46 +21,53 @@ def _second_start(tmp, **extra: str) -> subprocess.CompletedProcess:
                           capture_output=True, text=True, timeout=120)
 
 
-def test_a_second_start_of_a_running_name_exits_naming_its_directory(tmp_path):
+def test_a_second_start_of_a_running_name_exits_naming_its_directory(tmp_path, records):
     """Catches a second start that purges the running engine's futures and sweeps its pending saves."""
     with engine(tmp_path) as (c, _):
         second = _second_start(tmp_path)
         assert second.returncode != 0 and str(own_dir(tmp_path)) in second.stderr, second.stderr[-3000:]
         assert len(list(tmp_path.glob("t.*.sock"))) == 1   # it never bound a socket, so never registered
         assert c.get("/health").status_code == 200
-        r = c.get(f"/api/v1/training_runs/{SOURCE}/checkpoints")
-        assert r.status_code == 200 and len(r.json()["checkpoints"]) == 1, r.text
+        assert list(asyncio.run(records.entries(SOURCE))) == ["weights--w"]
 
 
-def _as_an_earlier_release_left_it(tmp) -> None:
-    """Move engine t's files to METADATA_DIR itself, where a release before the engine directory kept them."""
-    for name in ("training_runs", "checkpoints", "futures.db"):
-        os.rename(own_dir(tmp) / name, tmp / "meta" / name)
+def _as_an_earlier_release_left_it(tmp, records) -> None:
+    """Engine t's state as a release before the engine directory kept it: at METADATA_DIR itself, its records in JSON
+    files, a checkpoint's bytes under its name, and nothing in the state server."""
+    run, [entry] = asyncio.run(records.run(SOURCE)), asyncio.run(records.entries(SOURCE)).values()
+    rec = json.loads(entry)["current"]
+    os.renames(tmp / "ckpt" / SOURCE / rec.pop("dir"), tmp / "ckpt" / SOURCE / "weights" / "w")
+    del rec["size_bytes"]
+    for path, doc in [(f"training_runs/{SOURCE}.json", run), (f"checkpoints/{SOURCE}/weights--w.json", rec),
+                      (f"checkpoints/{SOURCE}/counter.json", {"step": 1})]:
+        (tmp / "meta" / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp / "meta" / path).write_text(json.dumps(doc))
+    asyncio.run(raw_command(os.environ["TINKERCLOUD_STATE_URL"], b"FLUSHALL"))
+    os.rename(own_dir(tmp) / "futures.db", tmp / "meta" / "futures.db")
     for name in ("futures.db-wal", "futures.db-shm"):
         if (own_dir(tmp) / name).exists():
             os.rename(own_dir(tmp) / name, tmp / "meta" / name)
 
 
-def test_an_earlier_releases_files_move_into_the_engine_dir_and_its_checkpoint_still_loads(tmp_path):
+def test_an_earlier_releases_files_move_into_the_engine_dir_and_its_checkpoint_still_loads(tmp_path, records):
     """Catches an upgrade that leaves the records behind: every saved checkpoint answers "not found"."""
     with engine(tmp_path) as (_, path):
         pass
-    _as_an_earlier_release_left_it(tmp_path)
+    _as_an_earlier_release_left_it(tmp_path, records)
     with started(tmp_path) as c:
         assert not (tmp_path / "meta" / "training_runs").exists() and not (tmp_path / "meta" / "futures.db").exists()
         assert (own_dir(tmp_path) / "training_runs" / f"{SOURCE}.json").exists()
         load = {"session_id": "s2", "model_seq_id": 0, "path": path, "optimizer": False}
         done(c, c.post("/api/v1/load_weights", json=load, headers=KEY))
         assert traced(tmp_path, "load_checkpoint") == ["s2:train:0"]   # its record was found, and the load ran
-        r = c.get(f"/api/v1/training_runs/{SOURCE}/checkpoints")
-        assert r.status_code == 200 and [p["tinker_path"] for p in r.json()["checkpoints"]] == [path], r.text
+        assert path == f"tinker://{SOURCE}/weights/w" and list(asyncio.run(records.entries(SOURCE))) == ["weights--w"]
 
 
-def test_an_earlier_releases_files_refuse_an_engine_of_several(tmp_path):
+def test_an_earlier_releases_files_refuse_an_engine_of_several(tmp_path, records):
     """Catches one engine of several taking files that may be another's."""
     with engine(tmp_path):
         pass
-    _as_an_earlier_release_left_it(tmp_path)
+    _as_an_earlier_release_left_it(tmp_path, records)
     table = [{"name": "t", "backend": "fake", "base_models": ["fake/tiny"]},
              {"name": "u", "backend": "fake", "base_models": ["fake/other"]}]
     second = _second_start(tmp_path, TINKERCLOUD_ENGINES=json.dumps(table))

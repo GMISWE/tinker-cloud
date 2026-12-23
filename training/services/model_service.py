@@ -11,15 +11,15 @@ All model lifecycle operations delegate to the TrainingBackend instance.
 import asyncio
 import logging
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Optional, Set
 
 from ..backends.base import BackendHandle, TrainingBackend
 from ..models.requests import OptimizerConfig
+from tinkercloud_state_client import StateRefused, StateUnavailable
+
 from ..checkpoints import CheckpointStore
 from ..core import routing
 from ..core.model_state import ModelNotFound
-from ..storage import MetadataStorage
-from ..storage.metadata import MetadataReadError
 from ..storage.sample_futures import SampleFutureStore
 from ..utils.model_config import check_model_code, detect_architecture, detect_num_gpus, remote_code_trusted
 
@@ -100,7 +100,6 @@ class ModelService:
         base_model: str,
         lora_config: Optional[Dict[str, Any]],
         parallelism_config: Optional[Dict[str, Any]],
-        metadata_storage: MetadataStorage,
         training_clients: Dict[str, Dict[str, Any]],
         training_runs_metadata: Dict[str, Dict[str, Any]],
         optimizer_config: OptimizerConfig,
@@ -146,6 +145,7 @@ class ModelService:
         # The backend holds this model's resources from here on, and the reaper and
         # delete_model find a handle only in training_clients: whatever raises below,
         # undo it once and report the original error.
+        metadata: Optional[Dict[str, Any]] = None
         try:
             optimizer_record = optimizer_config.record()
             # validated before the save, so that a refused route leaves no record
@@ -173,7 +173,7 @@ class ModelService:
                 "last_sampler_checkpoint": None,
             }
             # whole or not at all, and the last step that can fail: a failed create leaves no record
-            metadata_storage.save_training_run(model_id, metadata)
+            await self.store.record_store.save_run(model_id, metadata)
             training_runs_metadata[model_id] = metadata
 
             # Backend-agnostic record; engine state stays behind the handle.
@@ -190,8 +190,8 @@ class ModelService:
             training_clients[model_id] = client_info
             if endpoint is not None:
                 routing.table.publish(model_id, endpoint)
-        except Exception:
-            await self._undo_failed_create(handle, request_id, model_id, training_clients, training_runs_metadata)
+        except BaseException:   # a cancel can land in the record's write
+            await self._undo_failed_create(handle, request_id, model_id, training_clients, training_runs_metadata, metadata)
             raise
 
         logger.info("[%s] Model %s created successfully", request_id, model_id)
@@ -209,6 +209,7 @@ class ModelService:
         model_id: str,
         training_clients: Dict[str, Dict[str, Any]],
         training_runs_metadata: Dict[str, Dict[str, Any]],
+        run: Optional[Dict[str, Any]],
     ) -> None:
         """Take back what a create that is about to fail had registered, then free what the backend allocated.
 
@@ -224,6 +225,8 @@ class ModelService:
             await self.backend.delete_model(handle)
         except Exception:
             logger.exception("[%s] Could not release %s after its create failed", request_id, model_id)
+        if run is not None:   # a write that got no answer may have been carried out
+            await self.store.drop_run(run)
 
     def require_held(self, model_id: str, training_clients: Dict[str, Dict[str, Any]]) -> None:
         """Raises CreateInProgress while the model's create task runs, ModelNotFound when this engine holds no such
@@ -237,7 +240,6 @@ class ModelService:
         self,
         model_id: str,
         training_clients: Dict[str, Dict[str, Any]],
-        metadata_storage: MetadataStorage,
     ) -> Dict[str, Any]:
         """Delete training client and release GPU resources. One delete per model runs at a time:
         another that arrives while it runs raises DeleteInProgress and never reaches the backend,
@@ -265,15 +267,10 @@ class ModelService:
         # ephemeral sampler records and the save counter die with the model; persistent checkpoints
         # and the native area stay for a later resume
         try:
-            self.store.release_model(model_id)
-        except MetadataReadError:
-            logger.exception("Failed to release checkpoints for %s during delete", model_id)
-
-        if "training_run_id" in client_info:
-            metadata_storage.update_training_run(
-                client_info["training_run_id"],
-                {"last_request_time": datetime.now().isoformat()},
-            )
+            await self.store.release_model(model_id)
+            await self.store.record_store.update_run(model_id, {"last_request_time": datetime.now().isoformat()})
+        except (StateUnavailable, StateRefused):   # the model is gone whatever its records say: the delete is done
+            logger.exception("Deleted model %s, but its ephemeral checkpoint records stay", model_id)
 
         logger.info("Deleted model %s", model_id)
         return {
@@ -343,28 +340,3 @@ class ModelService:
             },
             "hf_checkpoint": hf_path,
         }
-
-    def list_training_runs(
-        self, limit: int, offset: int, metadata_storage: MetadataStorage,
-    ) -> Tuple[List[Dict[str, Any]], int]:
-        """One page of every recorded run, live or deleted, newest first by creation (so
-        offsets stay stable while runs train), and the total."""
-        runs = metadata_storage.list_training_runs(limit=None)
-        runs.sort(key=lambda m: (m["created_at"], m["training_run_id"]), reverse=True)
-        return runs[offset:offset + limit], len(runs)
-
-    def get_training_run_metadata(
-        self,
-        model_id: str,
-        metadata_storage: MetadataStorage,
-    ) -> Dict[str, Any]:
-        """Load persistent training run metadata."""
-        metadata = metadata_storage.load_training_run(model_id)
-        if not metadata:
-            raise ModelNotFound(model_id, "Training run")
-
-        metadata_storage.update_training_run(
-            model_id,
-            {"last_request_time": datetime.now().isoformat()},
-        )
-        return metadata

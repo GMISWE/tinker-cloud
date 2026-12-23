@@ -61,7 +61,7 @@ def test_load_refuses_a_family_the_backend_lacks_naming_both(monkeypatch):
     client = {"optimizer_config": {"type": "adamw"}}
     for optimizer in (False, True):
         with pytest.raises(ValueError, match="dimuon.*FakeBackend|FakeBackend.*dimuon"):
-            service.require_load_family(client, ref, optimizer, OptimizerConfig(type="dimuon", version=1))
+            service.require_load_family(client, ref, {}, optimizer, OptimizerConfig(type="dimuon", version=1))
 
 
 def test_version_is_a_strict_integer():

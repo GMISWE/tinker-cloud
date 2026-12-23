@@ -21,12 +21,13 @@ cross-engine envelope measured in 006 (G_lp 0.004, G8a 0.031).
 Usage:
   python3 -B scripts/gates/g9_adapter_interchange.py export \
       --steps 3 --name g9-seam --out /data/g9_export_<backend>.json
-  # kubectl cp /data/checkpoints/<run_id>/<name> to the destination pod
+  # kubectl cp /data/checkpoints/<run_id>/saves/<id>/<name> to the destination pod
   python3 -B scripts/gates/g9_adapter_interchange.py import \
       --resume tinker://<run_id>/weights/g9-seam \
       --reference /data/g9_export_<backend>.json --out /data/g9_import_<backend>.json
 """
 import argparse
+import asyncio
 import json
 import os
 import sys
@@ -169,11 +170,17 @@ def _offline_adapter_logprobs(adapter_dir: str, probe: list[list[int]]) -> list[
 
 def _resolve_local(path: str) -> str:
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
-    from training.checkpoints import CheckpointRef, CheckpointStore
+    from training.checkpoints import CheckpointReader, CheckpointRef
     from training.checkpoints.interchange import find_hf_adapter
     from training.config import TrainingConfig
+    from training.state.records import Records
 
-    root = str(CheckpointStore(TrainingConfig.from_env().storage.checkpoint_base, metadata=None).root(CheckpointRef.parse(path)))
+    storage = TrainingConfig.from_env().storage
+
+    async def recorded_root() -> str:
+        checkpoints = CheckpointReader(storage.checkpoint_base, Records(storage.state_url))
+        return str(checkpoints.root(await checkpoints.require(CheckpointRef.parse(path))))
+    root = asyncio.run(recorded_root())
     adapter = find_hf_adapter(root)
     if adapter is None:
         raise SystemExit(

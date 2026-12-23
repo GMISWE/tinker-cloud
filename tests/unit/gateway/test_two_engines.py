@@ -99,7 +99,7 @@ def test_a_killed_engine_takes_only_its_own_models_and_comes_back(tmp_path):
 
         caps = _fresh(port, "GET", "/api/v1/get_server_capabilities").json()
         assert sorted(m["model_name"] for m in caps["supported_models"]) == ["fake/a", "fake/b"], caps
-        assert _fresh(port, "GET", "/api/v1/training_runs").status_code == 501   # no list missing an engine
+        assert _fresh(port, "GET", "/api/v1/training_runs").json()["training_runs"] == []   # the gateway's own
         assert _fresh(port, "GET", "/api/v1/healthz").status_code == 200          # a route no engine owns
 
         sid = _fresh(port, "POST", "/api/v1/create_session", json={"tags": [], "user_metadata": {}, "sdk_version": "t"}).json()["session_id"]

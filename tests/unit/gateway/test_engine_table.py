@@ -28,8 +28,7 @@ TABLE = EnginesTable(entries=[EngineEntry(name="a", backend="fake", base_models=
                               EngineEntry(name="b", backend="fake", base_models=["fake/b"])])
 HEX = "0123456789abcdef"
 MA, MB, RB = f"model_a_{HEX}", f"model_b_{HEX}", f"req_b_{HEX}"
-CROSS = [("GET", "/api/v1/training_runs"), ("GET", "/api/v1/checkpoints"),
-         ("GET", "/api/v1/billing/usage/checkpoints/current"), ("POST", "/api/v1/cleanup_futures")]
+CROSS = "/api/v1/cleanup_futures"
 AGNOSTIC = [("POST", "/api/v1/client/config"), ("POST", "/api/v1/client/dynamic_config"),
             ("POST", "/api/v1/telemetry"), ("GET", "/api/v1/healthz"), ("GET", "/api/v1/some_new_route")]
 
@@ -143,8 +142,6 @@ def test_a_down_engines_ids_are_404_and_its_socket_receives_nothing(tmp_path):
                 sent.append(("POST", path, {"sampling_session_id": "smp-1"}))
             sent.append(("POST", "/api/v1/retrieve_futures", {"target": {"sampling_session_id": "smp-1"}}))
             sent += [("POST", f"/api/v1/retrieve_future/{RB}", {"request_id": RB}),
-                     ("GET", f"/api/v1/training_runs/{MB}", None), ("GET", f"/api/v1/training_runs/{MB}/checkpoints", None),
-                     ("GET", f"/api/v1/external_weights/{MB}/n/adapter_config.json", None),
                      ("GET", f"/api/v1/get_tokenizer?model_id={MB}", None)]
             for method, path, doc in sent:
                 if method == "GET":
@@ -202,8 +199,8 @@ def test_capabilities_are_the_gateways_from_the_registrations_filtered_by_the_ta
     run(main())
 
 
-def test_the_views_over_every_engines_records_are_501_with_a_table_of_two_and_forwarded_with_one(tmp_path):
-    """Catches a list answered by one engine alone: the SDK cannot tell it is missing the other's records. With
+def test_a_cleanup_of_every_engines_futures_is_501_with_a_table_of_two_and_forwarded_with_one(tmp_path):
+    """Catches a cleanup answered by one engine alone: the SDK cannot tell it is missing the other's futures. With
     b DOWN, and with b not registered at all (a start, or a stop), a's answer would still miss b's."""
     async def main():
         t = Two(str(tmp_path))
@@ -211,9 +208,8 @@ def test_the_views_over_every_engines_records_are_501_with_a_table_of_two_and_fo
             for state in ("both up", "b down", "b not registered"):
                 if state == "b not registered":
                     assert (await h.control.delete("/engines/b", params={"socket": t.sock["b"]})).status_code == 204
-                for method, path in CROSS:
-                    r = await (h.get(path) if method == "GET" else h.post_json(path, {}))
-                    assert r.status_code == 501 and "two or more engines" in r.json()["error"], (state, path, r.text)
+                r = await h.post_json(CROSS, {})
+                assert r.status_code == 501 and "two or more engines" in r.json()["error"], (state, r.text)
                 if state == "both up":
                     t.down("b")
             assert t.a.requests == [] and t.b.requests == []
@@ -223,10 +219,9 @@ def test_the_views_over_every_engines_records_are_501_with_a_table_of_two_and_fo
             try:
                 async with serve_uds(h.engine, h.engine_socket):
                     assert (await h.register()).status_code == 200
-                    for method, path in CROSS:
-                        r = await (h.get(path) if method == "GET" else h.post_json(path, {}))
-                        assert r.status_code == 200, (engines, path, r.text)
-                    assert [q["path"] for q in h.engine.requests] == [p for _, p in CROSS]
+                    r = await h.post_json(CROSS, {})
+                    assert r.status_code == 200, (engines, r.text)
+                    assert _paths(h.engine) == [CROSS]
             finally:
                 await h.close()
     run(main())
@@ -572,7 +567,7 @@ def test_a_registration_whose_backend_is_not_the_tables_is_409():
 
 def test_a_dropped_create_via_load_models_checkpoints_still_route_to_its_engine(tmp_path):
     """Catches the engine of a create-via-load id forgotten when its model is reaped: its checkpoints, named
-    tinker://<that id>/..., stay on the engine, and a load of one would answer 404 though it exists."""
+    tinker://<that id>/..., stay on the engine, and a delete of one would answer 404 though it exists."""
     async def main():
         t = Two(str(tmp_path))
         async with t.serving() as h:
@@ -581,8 +576,8 @@ def test_a_dropped_create_via_load_models_checkpoints_still_route_to_its_engine(
             h.store.add_model(sid, loaded, 0, "fake/b", "b")
             h.store.remove_model(loaded)
             assert h.store.model_ids() == []
-            r = await h.post_json("/api/v1/weights_info", {"tinker_path": f"tinker://{loaded}/weights/w"})
-            assert r.status_code == 200 and _paths(t.b) == ["/api/v1/weights_info"] and t.a.requests == [], r.text
+            r = await _delete_checkpoint(h, loaded)
+            assert r.status_code == 200 and _paths(t.b) == [_checkpoint(loaded)] and t.a.requests == [], r.text
     run(main())
 
 
@@ -600,14 +595,13 @@ def test_a_registration_marked_down_twice_is_logged_once(caplog):
 
 
 def test_a_trailing_slash_routes_as_the_path_without_it(tmp_path):
-    """Catches `/x/` missing every exact-path decision: a cross-engine list answered by one engine, and a
+    """Catches `/x/` missing every exact-path decision: a cross-engine cleanup answered by one engine, and a
     forward_backward sent to the first engine by name instead of its model's."""
     async def main():
         t = Two(str(tmp_path))
         async with t.serving() as h:
-            for method, path in CROSS:
-                r = await (h.get(path + "/") if method == "GET" else h.post_json(path + "/", {}))
-                assert r.status_code == 501 and "two or more engines" in r.json()["error"], (path, r.text)
+            r = await h.post_json(CROSS + "/", {})
+            assert r.status_code == 501 and "two or more engines" in r.json()["error"], r.text
             r = await h.post_json("/api/v1/forward_backward/", {"model_id": MB})
             assert r.status_code == 200 and _paths(t.b) == ["/api/v1/forward_backward"] and t.a.requests == [], r.text
     run(main())
@@ -638,24 +632,24 @@ def test_an_unrecorded_create_via_load_id_goes_to_the_one_engine(tmp_path):
     record names its engine; before the upgrade they went to the only engine), and a 404 (final for the SDK)
     in place of 503 while that engine has not registered yet."""
     async def main():
-        path = {"tinker_path": "tinker://s0:train:3/weights/w"}
+        loaded = "s0:train:3"
         for engines in (ONE_ENGINE, None):
             (tmp_path / f"one-{engines is None}").mkdir()
             h = Harness(str(tmp_path / f"one-{engines is None}"), engines=engines)
             try:
-                r = await h.post_json("/api/v1/weights_info", path)
+                r = await _delete_checkpoint(h, loaded)
                 assert r.status_code == 503 and r.json()["error"] == "no engine registered", (engines, r.text)
                 async with serve_uds(h.engine, h.engine_socket):
                     assert (await h.register()).status_code == 200
-                    r = await h.post_json("/api/v1/weights_info", path)
-                    assert r.status_code == 200 and h.engine.requests[-1]["path"] == "/api/v1/weights_info", r.text
+                    r = await _delete_checkpoint(h, loaded)
+                    assert r.status_code == 200 and h.engine.requests[-1]["path"] == _checkpoint(loaded), r.text
             finally:
                 await h.close()
         t = Two(str(tmp_path / "two"))
         (tmp_path / "two").mkdir()
         async with t.serving() as h:
-            r = await h.post_json("/api/v1/weights_info", path)
-            assert r.status_code == 404 and "s0:train:3" in r.json()["error"], r.text
+            r = await _delete_checkpoint(h, loaded)
+            assert r.status_code == 404 and loaded in r.json()["error"], r.text
             assert t.a.requests == [] and t.b.requests == []
     run(main())
 
@@ -695,20 +689,27 @@ def test_a_reap_whose_engine_lookup_meets_a_busy_registry_does_not_raise(tmp_pat
 
 
 def test_a_percent_encoded_path_routes_as_the_engine_decodes_it(tmp_path):
-    """Catches a decision taken on the path as spelled while the engine routes on it decoded: `training%5Fruns`
-    and `checkpoints%2F` reached the first engine with one engine's records, and an id spelled with `%5F` went
-    to the first engine instead of its own."""
+    """Catches a decision taken on the path as spelled while the engine routes on it decoded: `cleanup%5Ffutures`
+    reached the first engine, and an id spelled with `%5F` went to the first engine instead of its own."""
     async def main():
         t = Two(str(tmp_path))
         async with t.serving() as h:
-            for method, path in CROSS:
-                for spelled in (path.replace("_", "%5F"), path + "%2F"):
-                    r = await (h.get(spelled) if method == "GET" else h.post_json(spelled, {}))
-                    assert r.status_code == 501 and "two or more engines" in r.json()["error"], (spelled, r.text)
+            for spelled in (CROSS.replace("_", "%5F"), CROSS + "%2F"):
+                r = await h.post_json(spelled, {})
+                assert r.status_code == 501 and "two or more engines" in r.json()["error"], (spelled, r.text)
             assert t.a.requests == [] and t.b.requests == []
-            r = await h.get("/api/v1/training_runs/" + MB.replace("_", "%5F"))
-            assert r.status_code == 200 and _paths(t.b) == [f"/api/v1/training_runs/{MB}"] and t.a.requests == [], r.text
+            r = await _delete_checkpoint(h, MB.replace("_", "%5F"))
+            assert r.status_code == 200 and _paths(t.b) == [_checkpoint(MB)] and t.a.requests == [], r.text
     run(main())
+
+
+def _checkpoint(model_id: str) -> str:
+    return f"/api/v1/training_runs/{model_id}/checkpoints/weights/w"
+
+
+async def _delete_checkpoint(h, model_id: str) -> httpx.Response:
+    """A checkpoint op, which goes to the engine that holds the model's checkpoints."""
+    return await h.sdk.delete(_checkpoint(model_id), headers={"X-API-Key": h.cfg.auth.api_key})
 
 
 def _registered_elsewhere(h, name: str) -> None:
@@ -717,8 +718,8 @@ def _registered_elsewhere(h, name: str) -> None:
                              (time.time(), name))
 
 
-def test_a_base_model_route_and_the_search_read_the_registry_again_for_a_down_copy(tmp_path):
-    """Catches a base-model sampling session answered 503 "not up", and a run's checkpoints counted 0 unasked,
+def test_a_base_model_route_and_a_checkpoint_op_read_the_registry_again_for_a_down_copy(tmp_path):
+    """Catches a base-model sampling session answered 503 "not up", and a checkpoint's delete answered 503 "down",
     by a worker whose copy still has the engine DOWN after another worker took its new registration."""
     async def main():
         t = Two(str(tmp_path))
@@ -729,12 +730,10 @@ def test_a_base_model_route_and_the_search_read_the_registry_again_for_a_down_co
             r = await h.post_json("/api/v1/create_sampling_session",
                                   {"session_id": sid, "sampling_session_seq_id": 0, "base_model": "fake/a"})
             assert r.status_code == 400 and "base-model sampling" in r.json()["error"], r.text   # a is UP: its own verdict
-            h.store.add_model(sid, MB, 0, "fake/b", "b")
-            t.b.answers[f"/api/v1/training_runs/{MB}/checkpoints"] = 404
             t.down("b")
             _registered_elsewhere(h, "b")
-            r = await h.post_json("/api/v1/sessions/search", {"session_id": sid})
-            assert r.status_code == 200 and f"/api/v1/training_runs/{MB}/checkpoints" in _paths(t.b), r.text
+            r = await _delete_checkpoint(h, MB)
+            assert r.status_code == 200 and _paths(t.b) == [_checkpoint(MB)], r.text
     run(main())
 
 
@@ -761,8 +760,8 @@ def _spellings(path: str) -> List[str]:
 
 def test_every_spelling_of_a_routed_path_routes_as_the_path(tmp_path):
     """Catches a gateway decision taken on a path as spelled while the engine matches it decoded and without a
-    trailing slash: each id-carrying route then reaches the first engine by name, and a cross-engine list one
-    engine's records. One case per route of each set the gateway matches by exact path."""
+    trailing slash: each id-carrying route then reaches the first engine by name, and a cross-engine cleanup one
+    engine. One case per route of each set the gateway matches by exact path."""
     async def main():
         t = Two(str(tmp_path))
         async with t.serving() as h:
@@ -772,13 +771,12 @@ def test_every_spelling_of_a_routed_path_routes_as_the_path(tmp_path):
                     t.b.requests.clear()
                     r = await h.post_json(spelled, {"model_id": MB})
                     assert r.status_code == 200 and _paths(t.b) == [path] and t.a.requests == [], (spelled, r.text)
-            for spelled in _spellings(f"/api/v1/training_runs/{MB}"):
+            for spelled in _spellings(_checkpoint(MB)):
                 t.b.requests.clear()
-                r = await h.get(spelled)
-                assert r.status_code == 200 and _paths(t.b) == [f"/api/v1/training_runs/{MB}"], (spelled, r.text)
-            for method, path in CROSS:
-                for spelled in _spellings(path):
-                    r = await (h.get(spelled) if method == "GET" else h.post_json(spelled, {}))
-                    assert r.status_code == 501, (spelled, r.text)
+                r = await h.sdk.delete(spelled, headers={"X-API-Key": h.cfg.auth.api_key})
+                assert r.status_code == 200 and _paths(t.b) == [_checkpoint(MB)], (spelled, r.text)
+            for spelled in _spellings(CROSS):
+                r = await h.post_json(spelled, {})
+                assert r.status_code == 501, (spelled, r.text)
             assert t.a.requests == []
     run(main())

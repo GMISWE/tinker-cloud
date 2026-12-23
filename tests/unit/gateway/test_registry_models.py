@@ -1,6 +1,7 @@
 """The model registry is written at submit: the gateway mints the id, records the model under its
 session before the engine answers, and drops the row when the engine has deleted the model or never had it."""
 import asyncio
+import os
 import re
 
 import orjson
@@ -203,7 +204,8 @@ def test_a_create_400_releases_an_unanswered_sequence_only_if_not_submitted(tmp_
         engine = create_app(TrainingConfig.from_env(
             {"backend": {"backend_type": "fake"}, "external_weights": {"url_signing_key": "k"}},
             environ={"TINKER_API_KEY": API_KEY, "METADATA_DIR": str(tmp_path / "meta"),
-                     "TINKERCLOUD_CHECKPOINT_BASE": str(tmp_path / "checkpoints")},
+                     "TINKERCLOUD_CHECKPOINT_BASE": str(tmp_path / "checkpoints"),
+                     "TINKERCLOUD_STATE_URL": os.environ["TINKERCLOUD_STATE_URL"]},
         ))
         forward = gateway_app.forward
         lost = None

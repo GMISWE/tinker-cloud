@@ -17,10 +17,12 @@ from typing import Any, Awaitable, Callable, Dict, List, NamedTuple, Optional, T
 
 import orjson
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, StrictBool, StrictInt, ValidationError, field_validator
 from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Receive, Scope, Send
+from tinkercloud_state_client import StateRefused, StateUnavailable
 
 from ..config import ENGINES_ENV, EnginesTable, TrainingConfig
 from ..models.requests import (
@@ -57,11 +59,15 @@ from ..models.responses import (
     str_metadata,
 )
 from ..utils.helpers import BASE_MODEL_SAMPLING_UNSUPPORTED, CREATE_NOT_SUBMITTED_HEADER, valid_engine_name
+from ..checkpoints import CheckpointError
+from ..utils.refusals import state_refusal, validation_refusal
 from . import routing
 from .decide import MODEL_SEQUENCE_CONFLICT, Decider, Headers, Reject, Route
 from .sockets import refuses
 from .forward import Body, EngineNotConnected, EngineResponse, EngineUnreachable, Pool, forward
 from .reaper import ModelReaper
+from .record_routes import add_record_routes
+from .records import DurableRecords, RecordsNotTakenOver, RunNotFound
 from .search import search, status_of
 from .registry import EngineRow, Registry, RegistryConflict, RegistryUnavailable
 from .sessions import CreateOutcome, SamplerCache, SessionStore
@@ -134,6 +140,7 @@ class Gateway:
         self.registry = registry
         self.store = store
         self.samplers = SamplerCache(store)
+        self.records = DurableRecords(config.storage)
         self.pool = Pool(config.gateway, registry)
         keys, self._own_key = config.auth.parsed_keys()   # None, None: auth off, the engine takes bare calls
         if keys is not None and not keys:
@@ -376,7 +383,9 @@ class Gateway:
 
 class KeyGate:
     """Refuses a request without a valid key from its headers; its body is discarded as it arrives. A route's
-    dependency is too late for that: FastAPI reads the body a route declares before it runs the dependencies."""
+    dependency is too late for that: FastAPI reads the body a route declares before it runs the dependencies.
+    An admitted request goes on under its canonical path, so that a route of the gateway's own matches each spelling
+    that a forwarded one does."""
 
     def __init__(self, app: ASGIApp, decider: Decider) -> None:
         self._app = app
@@ -393,6 +402,7 @@ class KeyGate:
                 if message["type"] == "http.request":   # else the client left
                     await _send_reply(send, _error(401, denied, path))
                 return
+            scope = {**scope, "path": path}
         await self._app(scope, receive, send)
 
 
@@ -414,6 +424,29 @@ def sdk_face(gateway: Gateway) -> FastAPI:
     @app.exception_handler(RegistryUnavailable)
     async def registry_busy(request: Request, exc: RegistryUnavailable):   # a route that re-reads engines.db
         return _response(_error(503, f"engine registry busy: {exc}", request.url.path))
+
+    @app.exception_handler(RequestValidationError)
+    async def request_refused(request: Request, exc: RequestValidationError):
+        return validation_refusal(exc)
+
+    @app.exception_handler(RunNotFound)
+    async def run_not_found(request: Request, exc: RunNotFound):
+        return _response(_error(404, str(exc), request.url.path))
+
+    @app.exception_handler(CheckpointError)
+    async def checkpoint_error(request: Request, exc: CheckpointError):
+        return _response(_error(exc.status_code, str(exc), request.url.path))
+
+    @app.exception_handler(RecordsNotTakenOver)
+    async def records_wait(request: Request, exc: RecordsNotTakenOver):
+        return _response(_error(503, str(exc), request.url.path))
+
+    @app.exception_handler(StateUnavailable)
+    @app.exception_handler(StateRefused)
+    async def state_error(request: Request, exc: Exception):
+        return state_refusal(exc, request.url.path)
+
+    add_record_routes(app, gateway.records, gateway.config.external_weights)
 
     @app.post("/api/v1/create_session", response_model=CreateSessionResponse)
     async def create_session(request: CreateSessionRequest):
@@ -512,30 +545,9 @@ def sdk_face(gateway: Gateway) -> FastAPI:
         for s in page:
             summaries.append(SessionSummary(
                 session_id=s.session_id, created_at=s.created_at, owner=LOCAL_OWNER, project_id=DEFAULT_PROJECT,
-                status=status_of(s), checkpoints_count=await _checkpoints_count(s.model_ids),
+                status=status_of(s), checkpoints_count=await gateway.records.checkpoint_count(s.model_ids),
                 display_name=s.display_name, user_metadata=str_metadata(s.user_metadata)))
         return SessionSearchResponse(sessions=summaries, next_cursor=next_cursor)
-
-    async def _checkpoints_count(model_ids: List[str]) -> int:
-        """Checkpoints of the session's training runs, as each run's engine lists them. A run the engine no
-        longer holds (404), or whose engine is DOWN or not registered (stopped: the run went with it), has
-        none; one engine's absence does not fail the page."""
-        total = 0
-        for model_id in model_ids:
-            name = gateway.decider.model_engine_name(model_id)
-            engine = gateway.decider.current_row(name) if name is not None else None
-            if engine is None or not engine.up:
-                continue
-            try:
-                resp = await gateway.engine_call(engine, "GET", f"/api/v1/training_runs/{model_id}/checkpoints", None)
-            except EngineUnreachable as exc:
-                raise HTTPException(status_code=503, detail=f"engine {engine.name} unreachable: {exc}") from exc
-            if resp.status == 404:
-                continue
-            if resp.status != 200:
-                raise HTTPException(status_code=502, detail=f"engine listed {model_id}'s checkpoints with {resp.status}")
-            total += len(orjson.loads(resp.body)["checkpoints"])
-        return total
 
     @app.get("/api/v1/samplers/{sampler_id}", response_model=GetSamplerResponse)
     async def get_sampler(sampler_id: str):

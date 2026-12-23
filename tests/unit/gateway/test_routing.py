@@ -27,7 +27,6 @@ def test_engine_name_of_is_none_for_another_shape():
 def test_path_ids():
     assert _name(f"/api/v1/retrieve_future/req_fake_{HEX}", b"", b"", b"", None) == "fake"
     assert _name(f"/api/v1/training_runs/model_nemo_rl_{HEX}/checkpoints", b"", b"", b"", None) == "nemo_rl"
-    assert _name(f"/api/v1/external_weights/model_fake_{HEX}/hf1/adapter_config.json", b"", b"", b"", None) == "fake"
     assert _name("/api/v1/retrieve_future/req_123", b"", b"", b"", None) is None
     assert _name("/api/v1/create_model", b"", b"", b"", None) is None
 
@@ -70,8 +69,6 @@ def test_the_id_itself_comes_back_with_the_name():
     assert routing.named_engine("/api/v1/asample", b"", b"application/json", b"", body) is None
     body = orjson.dumps({"path": f"tinker://model_fake_{HEX}/weights/x"})
     assert routing.named_engine("/api/v1/load_weights", b"", b"application/json", b"", body) == (f"model_fake_{HEX}", "fake")
-    body = orjson.dumps({"tinker_path": f"tinker://model_other_{HEX}/weights/x"})
-    assert routing.named_engine("/api/v1/weights_info", b"", b"application/json", b"", body) == (f"model_other_{HEX}", "other")
     assert routing.named_engine("/api/v1/load_weights", b"", b"application/json", b"", orjson.dumps({"path": "tinker://nope/w/x"})) is None
 
 

@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from ..checkpoints import CheckpointStatus
+from ..checkpoints import CheckpointKind, CheckpointStatus
 from ..core.tensor_values import DEFAULT_TENSOR_DTYPE, batched_layout, is_array, list_or_array
 from .requests import CheckpointSearchCursor, CheckpointType
 
@@ -393,6 +393,13 @@ class UnloadModelResponse(_Result):
 
 
 # ============= Training Run Responses =============
+
+CHECKPOINT_TYPES: Dict[CheckpointKind, CheckpointType] = {
+    CheckpointKind.WEIGHTS: "training",
+    CheckpointKind.SAMPLER_WEIGHTS: "sampler",
+    CheckpointKind.EXTERNAL_WEIGHTS: "external",
+}
+
 
 class Checkpoint(BaseModel):
     """A checkpoint in the SDK's Checkpoint shape, plus `status` (an extension: the SDK

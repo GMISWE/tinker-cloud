@@ -1,7 +1,7 @@
 """External weights (save_weights_external): the store's third kind and its
 expiry, the URL signer, and the base-class export over the fake backend.
 
-Pure filesystem tests; no server."""
+No API server."""
 import asyncio
 from datetime import datetime, timedelta, timezone
 
@@ -28,10 +28,9 @@ E = CheckpointKind.EXTERNAL_WEIGHTS
 
 
 class TestStoreKind:
-    def test_external_is_a_parsed_kind_with_its_own_root(self, store):
+    def test_external_is_a_parsed_kind(self):
         ref = CheckpointRef.parse("tinker://m/external_weights/hf1")
         assert (ref.kind, ref.record_key) == (E, "external_weights--hf1")
-        assert store.root(ref) == store.base / "m" / "external_weights" / "hf1"
         with pytest.raises(InvalidCheckpointPath):
             CheckpointRef.parse("tinker://m/external/hf1")  # the SDK type name is not a kind
 
@@ -40,8 +39,8 @@ class TestStoreKind:
         (t.root / "a.json").write_text("{}")
         (t.root / "sub").mkdir()
         (t.root / "sub" / "b.bin").write_bytes(b"xy")
-        store.complete(t.ref)
-        files = store.files(t.ref, kind=E)
+        store.complete(t)
+        files = store.files(t.ref)
         assert set(files) == {"a.json", "sub/b.bin"} and files["sub/b.bin"].read_bytes() == b"xy"
         with pytest.raises(CheckpointNotFound):
             store.files(CheckpointRef.make("m", E, "nope"))
@@ -50,7 +49,7 @@ class TestStoreKind:
 class TestTtl:
     def test_ttl_is_recorded_and_listed(self, store):
         t = store.begin_save("m", E, "hf1", options=TTL_OPTIONS, optimizer_config=ADAMW)
-        store.complete(t.ref)
+        store.complete(t)
         rec = store.get(t.ref)
         delta = datetime.fromisoformat(rec["expires_at"]) - datetime.now(timezone.utc)
         assert timedelta(minutes=59) < delta <= timedelta(hours=1)
@@ -60,23 +59,22 @@ class TestTtl:
     def test_expired_reads_as_not_found_and_is_swept(self, store):
         t = store.begin_save("m", E, "hf1", options=TTL_OPTIONS, optimizer_config=ADAMW)
         (t.root / "weights.bin").write_bytes(b"weights")
-        store.complete(t.ref)
+        store.complete(t)
         rec = store.get(t.ref)
         assert not is_expired(rec)
         assert store.sweep_expired() == 0
         assert is_expired(rec, now=datetime.now(timezone.utc) + timedelta(hours=2))
-        rec["expires_at"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
-        store._write(t.ref, rec)
+        assert store.set_ttl(t.ref, 0)
         with pytest.raises(CheckpointNotFound, match="expired"):
             store.require(t.ref)
         assert store.sweep_expired() == 1
-        assert not t.root.exists() and store.get(t.ref) is None
-        assert store.list("m") == [] and store.usage() == (0, 0)
+        assert store.get(t.ref) is None and store.list("m") == [] and store.usage() == (0, 0)
+        assert store.remove_dropped(older_than_s=-1) == 1 and not t.root.exists()
         assert not is_expired({"status": "completed"})  # pre-ttl record: never expires
 
     def test_set_ttl_moves_or_clears_expiry_of_a_persistent_checkpoint(self, store):
         w = store.begin_save("m", CheckpointKind.WEIGHTS, "w1", options=SAVE_OPTIONS, optimizer_config=ADAMW)
-        store.complete(w.ref)
+        store.complete(w)
         assert store.get(w.ref)["expires_at"] is None
         assert store.set_ttl(w.ref, 7200)
         delta = datetime.fromisoformat(store.get(w.ref)["expires_at"]) - datetime.now(timezone.utc)
@@ -91,17 +89,15 @@ class TestTtl:
         eph = store.begin_save("m", CheckpointKind.SAMPLER_WEIGHTS, "s", options=SAVE_OPTIONS, persist=False, optimizer_config=ADAMW)
         assert not store.set_ttl(eph.ref, 3600)
         t = store.begin_save("m", E, "hf1", options=TTL_OPTIONS, optimizer_config=ADAMW)
-        store.complete(t.ref)
-        rec = store.get(t.ref)
-        rec["expires_at"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
-        store._write(t.ref, rec)
+        store.complete(t)
+        assert store.set_ttl(t.ref, 0)
         assert not store.set_ttl(t.ref, None)   # gone to readers; the sweep still deletes it
         assert store.sweep_expired() == 1
 
     def test_a_shortened_ttl_is_swept_once_it_has_passed(self, store, monkeypatch):
         t = store.begin_save("m", E, "hf1", options=SAVE_OPTIONS, optimizer_config=ADAMW)
         (t.root / "weights.bin").write_bytes(b"weights")
-        store.complete(t.ref)
+        store.complete(t)
         assert store.set_ttl(t.ref, 3600) and store.sweep_expired() == 0
 
         class _AnHourLater(datetime):
@@ -111,7 +107,8 @@ class TestTtl:
 
         monkeypatch.setattr(store_module, "datetime", _AnHourLater)
         assert store.sweep_expired() == 1
-        assert not t.root.exists() and store.get(t.ref) is None and store.list("m") == []
+        assert store.get(t.ref) is None and store.list("m") == []
+        assert store.remove_dropped(older_than_s=-1) == 1 and not t.root.exists()
 
 
 class TestSigner:

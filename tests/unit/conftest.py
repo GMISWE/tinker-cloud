@@ -1,4 +1,6 @@
+import asyncio
 import hmac
+import inspect
 import shutil
 import subprocess
 import tempfile
@@ -9,14 +11,15 @@ import pytest
 
 # the directories and files of tests/unit whose tests start server processes
 START_SERVERS = {"engine", "gateway", "test_env_config.py", "test_rotate_readiness_marker.py",
-                 "test_single_process_stop.py", "test_state.py"}
+                 "test_single_process_stop.py", "test_state.py", "checkpoints", "routers", "services", "state"}
 
 
 @pytest.fixture(autouse=True)
 def state_server_where_servers_start(request):
     """The other tests also run where state_server.sh cannot: on Linux arm64, or without a network."""
     if request.path.relative_to(Path(__file__).parent).parts[0] in START_SERVERS:
-        request.getfixturevalue("state_server")
+        url = request.getfixturevalue("state_server")
+        asyncio.run(raw_command(url, b"FLUSHALL"))   # tests use the same ids
 
 
 @pytest.fixture(scope="session")
@@ -29,6 +32,76 @@ def state_server():
         patch.setenv("TINKERCLOUD_STATE_URL", url)
         yield url
     subprocess.run([script, "stop", directory], check=True)
+    shutil.rmtree(directory)
+
+
+@pytest.fixture
+def records(state_server):
+    """The suite's state server, emptied, through the records' own interface."""
+    from tinkercloud.training.state.records import Records
+    found = Records(state_server)
+    asyncio.run(raw_command(state_server, b"FLUSHALL"))
+    return found
+
+
+async def raw_command(state_url, *args):
+    from tinkercloud_state_client import StateClient
+    return await StateClient(state_url).execute_command(*args)
+
+
+class SyncStore:
+    """The store, each coroutine run to its end."""
+
+    def __init__(self, store):
+        self.real = store
+
+    def __getattr__(self, name):
+        found = getattr(self.real, name)
+        if not inspect.iscoroutinefunction(found):
+            return found
+        return lambda *a, **k: asyncio.run(found(*a, **k))
+
+    def require(self, ref, kind=None):
+        return self.real.root(asyncio.run(self.real.require(ref, kind)))
+
+    def resolve_resume(self, ref, optimizer):
+        return self.real.root(asyncio.run(self.real.resolve_resume(ref, optimizer)))
+
+    def next_step(self, model_id):
+        return asyncio.run(self.real.record_store.next_step(model_id))
+
+    def key_count(self):
+        return asyncio.run(self.real.record_store._command(b"DBSIZE"))
+
+    def save_run(self, run_id, run):
+        asyncio.run(self.real.record_store.save_run(run_id, {"created_at": "2026-01-01T00:00:00", **run}))
+
+
+def restarted(store):
+    """The store of a new process over the same directory and records."""
+    from tinkercloud.training.checkpoints import CheckpointStore
+    return SyncStore(CheckpointStore(store.base, store.record_store, store.engine))
+
+
+@pytest.fixture
+def store(tmp_path, records):
+    from tinkercloud.training.checkpoints import CheckpointStore
+    return SyncStore(CheckpointStore(tmp_path / "ckpt", records, "e"))
+
+
+@pytest.fixture
+def own_state_server(tmp_path_factory):
+    """A state server of the test's own, to stop or fill: (URL, stop, start)."""
+    script = str(Path(__file__).resolve().parents[2] / "scripts/lib/state_server.sh")
+    directory = tempfile.mkdtemp(prefix="tcown", dir="/tmp")
+
+    def start():
+        return subprocess.run([script, "start", directory], check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
+
+    def stop():
+        subprocess.run([script, "stop", directory], check=True)
+    yield start(), stop, start
+    stop()
     shutil.rmtree(directory)
 
 

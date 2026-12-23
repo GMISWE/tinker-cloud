@@ -306,7 +306,7 @@ def test_a_create_is_checked_before_the_backend_sees_the_model(monkeypatch, tmp_
     service = ModelService(backend=backend, store=None, sample_futures=None)
     with pytest.raises(ValueError, match=re.escape("auto_map in tokenizer_config.json")):
         asyncio.run(service.create_model(model_id="m", request_id="r", base_model=repo, lora_config=None,
-                                         parallelism_config=None, metadata_storage=None, training_clients={},
+                                         parallelism_config=None, training_clients={},
                                          training_runs_metadata={}, optimizer_config=OptimizerConfig()))
 
 

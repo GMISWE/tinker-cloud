@@ -24,13 +24,15 @@ ONE_ENGINE = EnginesTable(entries=[EngineEntry(name="fake", backend="fake")])
 
 
 def config(client: str = "aiohttp", engines: Optional[EnginesTable] = ONE_ENGINE, session_timeout_s: float = -1,
-           session_reap_interval_s: float = 60.0, **gateway: Any) -> TrainingConfig:
-    """`engines` None: TINKERCLOUD_ENGINES unset. The environment is not read."""
+           session_reap_interval_s: float = 60.0, storage: Optional[dict] = None, **gateway: Any) -> TrainingConfig:
+    """`engines` None: TINKERCLOUD_ENGINES unset. Of the environment only the suite's state server is read."""
     return TrainingConfig.from_env({
         "auth": {"api_key": API_KEY},
         "gateway": {"client": client, "connect_timeout_s": 1.0, **gateway},
         "engines": engines, "session_timeout_s": session_timeout_s,
         "session_reap_interval_s": session_reap_interval_s,
+        "storage": {"state_url": os.environ["TINKERCLOUD_STATE_URL"], **(storage or {})},
+        "external_weights": {"url_signing_key": "k"},
     }, environ={})
 
 
@@ -139,12 +141,13 @@ class Harness:
 
     def __init__(self, tmp: str, client: str = "aiohttp", store: Optional[SessionStore] = None,
                  engines: Optional[EnginesTable] = ONE_ENGINE, registry: Optional[Registry] = None,
-                 session_timeout_s: float = -1, session_reap_interval_s: float = 60.0, **gateway: Any) -> None:
+                 session_timeout_s: float = -1, session_reap_interval_s: float = 60.0, storage: Optional[dict] = None, **gateway: Any) -> None:
         """`registry`: one that already holds rows, as engines.db does when the gateway restarts."""
         self.tmp = tmp
         self.registry = registry if registry is not None else Registry()
         self.store = store if store is not None else SessionStore(None)
-        self.cfg = config(client, engines, session_timeout_s, session_reap_interval_s, **gateway)
+        self.cfg = config(client, engines, session_timeout_s, session_reap_interval_s,
+                          {"metadata_dir": os.path.join(tmp, "meta"), **(storage or {})}, **gateway)
         faces = build_faces(self.cfg, self.registry, self.store)
         self.app = faces.sdk
         self.gateway = self.app.state.gateway

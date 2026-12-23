@@ -2,16 +2,17 @@
 import json
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 import requests
-from fastapi import FastAPI
 from tinker import types
 
-from tinkercloud.training.routers import checkpoints as checkpoint_routes
-from tinkercloud.training.routers import models as model_routes
+from training.config import TrainingConfig
+from training.gateway.app import build_faces
+from training.gateway.registry import Registry
 
-from .conftest import API_KEY, make_datum, run_cli
+from .conftest import API_KEY, make_datum, run_cli, wait_until_gone
 
 
 def _delete(server, model_id, checkpoint_id, **q):
@@ -36,9 +37,10 @@ def test_list_and_delete(service_client, server):
     assert [c.checkpoint_id for c in remaining] == ["weights/c1"]
     assert server.post("/api/v1/weights_info", {"tinker_path": sp}).status_code == 404
     assert server.post("/api/v1/weights_info", {"tinker_path": p}).status_code == 200
-    # bytes are gone for the deleted kind only
-    assert not (server.checkpoint_base / tc.model_id / "sampler_weights" / "c1").exists()
-    assert (server.checkpoint_base / tc.model_id / "weights" / "c1").exists()
+    # bytes go for the deleted kind only, a few seconds after the record
+    weights, sampler = (Path(t["root"]) for t in server.trace() if t["op"] == "save_checkpoint" and t["model_id"] == tc.model_id)
+    wait_until_gone(sampler)
+    assert weights.exists()
 
     assert _delete(server, tc.model_id, "c1", checkpoint_type="training").status_code == 204
     assert rest.list_checkpoints(tc.model_id).result().checkpoints == []
@@ -159,7 +161,7 @@ def test_load_weights_honours_the_optimizer_flag(service_client, server):
 
     # a checkpoint that carries no optimizer state: weights-only fine, with-optimizer refused
     import json
-    state = server.checkpoint_base / src.model_id / "weights" / "opt" / "fake_state.json"
+    [state] = (server.checkpoint_base / src.model_id).glob("saves/*/opt/fake_state.json")
     st = json.loads(state.read_text())
     st.pop("optimizer")
     state.write_text(json.dumps(st))
@@ -304,11 +306,10 @@ def test_every_route_reports_one_checkpoint_shape(service_client, server, rest):
     assert typed.time.tzinfo is not None   # the CLI compares it with aware dates
 
 
-def test_checkpoint_schema_is_one_model_with_a_required_time():
-    app = FastAPI()
-    app.include_router(checkpoint_routes.router)
-    app.include_router(model_routes.router)
-    spec = app.openapi()
+def test_checkpoint_schema_is_one_model_with_a_required_time(tmp_path):
+    config = TrainingConfig.from_env({"external_weights": {"url_signing_key": "k"}},
+                                     environ={"METADATA_DIR": str(tmp_path), "TINKERCLOUD_STATE_URL": "redis+unix:///unused"})
+    spec = build_faces(config, Registry()).sdk.openapi()
     schemas = spec["components"]["schemas"]
 
     def body(path):

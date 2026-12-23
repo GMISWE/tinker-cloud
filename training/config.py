@@ -72,23 +72,23 @@ class ModelInfo(BaseModel):
     model_params: Optional[float] = Field(default=None, description="Model size in billions")
 
 
-# an engine's record directories, at METADATA_DIR in a release before engine directories (MetadataStorage)
+# an engine's record directories, at METADATA_DIR in a release before engine directories, and an earlier release's own there
 _RECORD_DIRS = ("training_runs", "checkpoints")
 
 
 class StorageConfig(EnvConfig):
     """Storage configuration."""
 
-    metadata_dir: Path = Field(default=Path("/data/metadata"), description="The gateway's sessions and engines DBs; each engine's futures DB and its training-run and "
-                                  "checkpoint records under engines/<name>/ (an engine of a one-engine deployment moves the ones an "
-                                  "earlier release left at the root there)")
+    metadata_dir: Path = Field(default=Path("/data/metadata"), description="The gateway's sessions and engines DBs; each engine's futures DB under engines/<name>/. An engine "
+                                  "start copies the training-run and checkpoint records an earlier release kept as files there, "
+                                  "or, in a one-engine deployment, at the root, into the state server")
     checkpoint_base: Path = Field(default=Path("/data/checkpoints"),
                                   description="Root of every model's checkpoints "
-                                  "(`<model>/{weights,sampler_weights,external_weights}/<name>/`) and native area (`<model>/native/`)")
+                                  "(one directory per save, `<model>/saves/<id>/<name>/`) and native area (`<model>/native/`)")
     futures_db_name: str = Field(default="futures.db", description="SQLite database filename")
     max_future_age_hours: int = Field(default=24, description="Maximum age for futures before cleanup")
-    state_url: Optional[str] = Field(default=None, description="The state server (Valkey) the gateway and every engine connect to; neither "
-                                     "starts without it. `scripts/lib/state_server.sh start <dir>` starts one and prints this value")
+    state_url: Optional[str] = Field(default=None, description="The state server (Valkey) the gateway and every engine connect to; it holds "
+                                     "the training runs and checkpoints, and neither starts without it. `scripts/lib/state_server.sh start <dir>` starts one and prints this value")
 
     ENV = {"metadata_dir": "METADATA_DIR", "checkpoint_base": "TINKERCLOUD_CHECKPOINT_BASE", "state_url": "TINKERCLOUD_STATE_URL"}
 
@@ -100,11 +100,11 @@ class StorageConfig(EnvConfig):
             records = (self.metadata_dir / name).resolve()
             if base == records or records in base.parents:
                 raise ValueError(f"TINKERCLOUD_CHECKPOINT_BASE {self.checkpoint_base} lies in {records}, where "
-                                 f"METADATA_DIR {self.metadata_dir} keeps {name} records; give it a directory apart")
+                                 f"an earlier release kept {name} records under METADATA_DIR {self.metadata_dir}; give it a directory apart")
         return self
 
     def engine_dir(self, name: str) -> Path:
-        """Engine `name`'s own state: its futures store, its training-run and checkpoint records. The
+        """Engine `name`'s own state: its futures store, and the records an earlier release kept as files. The
         gateway's files (`sessions.db`, `engines.db`) stay at `metadata_dir`."""
         return self.metadata_dir / "engines" / valid_engine_name(name)   # a name is a path segment
 

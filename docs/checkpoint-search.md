@@ -45,5 +45,6 @@ pages does not repeat checkpoints already seen.
 
 Search uses the same persistent-record set as the lists. A checkpoint's `status` still reports pending, completed or
 failed. Loads still enforce completion and expiry. Owners and projects follow the same single-owner policy as
-session search (`urn:tinkercloud:owner:local`, project `default`). A run's base model is read once per run. Sizes
-are computed only for the selected page.
+session search (`urn:tinkercloud:owner:local`, project `default`). A run's base model is read once per run. A size
+is the one measured when the save completed. Lists and search answer while an engine is down, and 503 while the state
+server is.

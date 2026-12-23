@@ -1,56 +1,53 @@
-"""Checkpoint router: SDK search filters and stable cursor paging over real stored records."""
-from uuid import UUID
+"""The checkpoint lists: SDK search filters and stable cursor paging over real stored records."""
+import asyncio
+import json
 from datetime import datetime, timedelta
+from uuid import UUID
 
 import pytest
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from tinkercloud.training.checkpoints import CheckpointKind, CheckpointSaveOptions, CheckpointStore
-from tinkercloud.training.config import AuthConfig
+from tinkercloud.training.checkpoints import CheckpointKind, CheckpointRef, CheckpointSaveOptions
 from tinkercloud.training.models.requests import LOCAL_OWNER
-from tinkercloud.training.routers import checkpoints
-from tinkercloud.training.services.checkpoint_service import CheckpointService
-from tinkercloud.training.storage.metadata import MetadataStorage
-from tinkercloud.training.utils.auth import APIKeyAuth
+from training.gateway import records as gateway_records
+from training.gateway.app import build_faces
+from training.gateway.registry import Registry
+from training.gateway.sessions import SessionStore
+
+from .support import API_KEY, config
 
 PATH = "/api/v1/checkpoints/search"
-KEY = {"X-API-Key": "checkpoint-search-test-key"}
+KEY = {"X-API-Key": API_KEY}
 W, S, E = CheckpointKind.WEIGHTS, CheckpointKind.SAMPLER_WEIGHTS, CheckpointKind.EXTERNAL_WEIGHTS
 
 
 @pytest.fixture
-def store(tmp_path):
-    return CheckpointStore(tmp_path / "checkpoints", MetadataStorage(tmp_path / "metadata"))
-
-
-@pytest.fixture
 def client(store):
-    app = FastAPI()
-    app.include_router(checkpoints.router)
-    app.state.checkpoint_store = store
-    app.state.metadata_storage = store.metadata
-    app.state.checkpoint_service = CheckpointService(backend=None, store=store)
-    app.state.auth = APIKeyAuth(AuthConfig(api_key=KEY["X-API-Key"]))
-    with TestClient(app, raise_server_exceptions=False) as c:
-        yield c
+    faces = build_faces(config(storage={"checkpoint_base": str(store.base), "metadata_dir": str(store.base / "meta")}), Registry(), SessionStore(None))
+    return TestClient(faces.sdk, raise_server_exceptions=False)
+
+
+def _set_created_at(store, ref, time):
+    async def change():
+        text = await store.record_store.entry(ref.model_id, ref.record_key)
+        entry = {which: rec and {**rec, "created_at": time} for which, rec in json.loads(text).items()}
+        assert await store.record_store.replace_entry(ref.model_id, ref.record_key, text, json.dumps(entry), engine=store.engine)
+    asyncio.run(change())
 
 
 def _save(store, model_id, kind, name, time, metadata=None, base_model="org/model-a", persist=True, status="completed"):
     if base_model is not None:
-        store.metadata.save_training_run(model_id, {"base_model": base_model, "lora_config": {"rank": 2}})
+        store.save_run(model_id, {"base_model": base_model})
     ticket = store.begin_save(model_id, kind, name,
         options=CheckpointSaveOptions(ttl_seconds=None, overwrite=False, user_metadata=metadata),
         persist=persist, optimizer_config={"type": "adamw"})
     if persist:
         (ticket.root / "weights.bin").write_bytes(name.encode())
     if status == "completed":
-        store.complete(ticket.ref)
+        store.complete(ticket)
     elif status == "failed":
-        store.fail(ticket.ref, "test failure")
-    record = store.get(ticket.ref)
-    record["created_at"] = time
-    store._write(ticket.ref, record)
+        store.fail(ticket, "test failure")
+    _set_created_at(store, ticket.ref, time)
     return ticket.ref.uri
 
 
@@ -156,22 +153,10 @@ def test_a_newer_insert_and_an_older_delete_do_not_repeat_the_first_page(client,
     first = _search(client, {"limit": 2})
     assert [c["tinker_path"] for c in first["checkpoints"]] == paths[:1:-1]
     _save(store, "run", W, "new", "2026-01-01T00:00:05")
-    from tinkercloud.training.checkpoints import CheckpointRef
     store.delete(CheckpointRef.parse(paths[0]))
     second = _search(client, {"limit": 2, "cursor": first["next_cursor"]})
     assert [c["tinker_path"] for c in second["checkpoints"]] == [paths[1]]
     assert second["next_cursor"] is None
-
-
-def test_file_sizes_are_walked_only_for_the_filtered_page(client, seeded, store, monkeypatch):
-    newest = _save(store, "run_a", W, "newest", "2026-01-01T00:00:05", {"experiment": "nightly"})
-    walked = []
-    original = store.size_bytes
-    monkeypatch.setattr(store, "size_bytes", lambda ref: walked.append(ref.uri) or original(ref))
-    response = _search(client, {"checkpoint_type": "training", "user_metadata": {"experiment": "nightly"}, "limit": 1})
-    assert [c["tinker_path"] for c in response["checkpoints"]] == [newest]
-    assert walked == [newest] and response["checkpoints"][0]["size_bytes"] == len("newest")
-    assert response["next_cursor"] is not None
 
 
 def test_search_and_existing_lists_share_one_checkpoint_shape(client, store):
@@ -223,10 +208,14 @@ def test_legacy_records_without_metadata_or_a_training_run_are_searchable(client
     assert _search(client, {"base_models": ["org/model-a"]})["checkpoints"] == []
 
 
-def _count_run_reads(store, monkeypatch):
+def _count_run_reads(monkeypatch):
     reads = []
-    original = store.metadata.load_training_run
-    monkeypatch.setattr(store.metadata, "load_training_run", lambda model_id: (reads.append(model_id), original(model_id))[1])
+    original = gateway_records.Records.run
+
+    async def run(self, run_id):
+        reads.append(run_id)
+        return await original(self, run_id)
+    monkeypatch.setattr(gateway_records.Records, "run", run)
     return reads
 
 
@@ -237,13 +226,9 @@ def test_a_listing_reads_each_runs_record_once_not_once_per_checkpoint(client, s
         _save(store, "run_a", W, f"a{i}", f"2026-01-01T00:00:0{i}")
     for i in range(3):
         _save(store, "run_b", W, f"b{i}", f"2026-01-02T00:00:0{i}", base_model="org/model-b")
-    reads = _count_run_reads(store, monkeypatch)
-    service = client.app.state.checkpoint_service
-    assert len(service.list_checkpoints("run_a")) == 5
-    assert reads == ["run_a"]
-    reads.clear()
+    reads = _count_run_reads(monkeypatch)
     assert len(client.get("/api/v1/training_runs/run_a/checkpoints", headers=KEY).json()["checkpoints"]) == 5
-    assert reads == ["run_a", "run_a"]                    # the route's own 404 check, then the service's single read
+    assert reads == ["run_a"]
     reads.clear()
     assert len(client.get("/api/v1/checkpoints?limit=100", headers=KEY).json()["checkpoints"]) == 8
     assert sorted(reads) == ["run_a", "run_b"]
@@ -269,15 +254,34 @@ def test_empty_search_has_no_next_cursor(client):
     assert _search(client, {}) == {"checkpoints": [], "next_cursor": None}
 
 
-def test_a_cursor_stays_valid_when_the_store_is_reopened(client, store, seeded):
+def test_a_cursor_stays_valid_at_another_worker(client, store, seeded):
     first = _search(client, {"limit": 2})
-    client.app.state.checkpoint_service.store = CheckpointStore(store.base, MetadataStorage(store.metadata.metadata_dir))
-    second = _search(client, {"limit": 2, "cursor": first["next_cursor"]})
+    faces = build_faces(config(storage={"checkpoint_base": str(store.base), "metadata_dir": str(store.base / "meta")}), Registry(), SessionStore(None))
+    other = TestClient(faces.sdk, raise_server_exceptions=False)
+    second = _search(other, {"limit": 2, "cursor": first["next_cursor"]})
     assert [c["tinker_path"] for c in second["checkpoints"]] == list(reversed(seeded[:2]))
     assert _search(client, {"limit": 2})["next_cursor"] == first["next_cursor"]
 
 
-def test_corrupt_training_run_metadata_is_not_treated_as_a_nonmatching_model(client, store, seeded):
-    (store.metadata.training_runs_dir / "run_a.json").write_text("{")
-    response = client.post(PATH, json={"base_models": ["org/model-a"]}, headers=KEY)
-    assert response.status_code == 500
+def test_expired_checkpoints_are_in_no_list_or_total(client, store):
+    kept = [_save(store, "run_a", W, "a1", "2026-01-01T00:00:01"), _save(store, "run_b", S, "b1", "2026-01-01T00:00:02")]
+    gone = _save(store, "run_a", W, "expired", "2026-01-01T00:00:03")
+    assert store.set_ttl(CheckpointRef.parse(gone), 0)
+    listed = client.get("/api/v1/checkpoints?limit=1", headers=KEY).json()
+    assert [c["tinker_path"] for c in listed["checkpoints"]] == kept[1:] and listed["cursor"]["total_count"] == 2
+    assert [c["tinker_path"] for c in client.get("/api/v1/training_runs/run_a/checkpoints", headers=KEY).json()["checkpoints"]] == kept[:1]
+
+
+def test_a_runs_last_checkpoints_are_the_newest_loadable_ones(client, store):
+    """Catches a pending, failed or expired checkpoint, or an export, shown as the one to resume from."""
+    run = {"is_lora": True, "lora_rank": 2, "last_request_time": "2026-01-01T00:00:00", "model_owner": "o", "corrupted": False}
+    ok = _save(store, "run", W, "ok", "2026-01-01T00:00:01")
+    sampler = _save(store, "run", S, "s1", "2026-01-01T00:00:02")
+    _save(store, "run", W, "pending", "2026-01-01T00:00:03", status="pending")
+    _save(store, "run", W, "failed", "2026-01-01T00:00:04", status="failed")
+    assert store.set_ttl(CheckpointRef.parse(_save(store, "run", W, "old", "2026-01-01T00:00:05")), 0)
+    _save(store, "run", E, "hf", "2026-01-01T00:00:06")
+    store.save_run("run", {"base_model": "org/model-a", **run})
+    shown = client.get("/api/v1/training_runs/run", headers=KEY).json()
+    assert shown["last_checkpoint"]["tinker_path"] == ok and shown["last_checkpoint"]["checkpoint_type"] == "training"
+    assert shown["last_sampler_checkpoint"]["tinker_path"] == sampler

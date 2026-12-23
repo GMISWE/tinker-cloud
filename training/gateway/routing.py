@@ -16,16 +16,18 @@ BODY_ID_OPS = frozenset({
     "/api/v1/forward", "/api/v1/forward_backward", "/api/v1/optim_step",
     "/api/v1/save_weights", "/api/v1/save_weights_for_sampler", "/api/v1/save_weights_external",
     "/api/v1/load_weights", "/api/v1/delete_model", "/api/v1/unload_model", "/api/v1/get_info",
-    "/api/v1/weights_info", "/api/v1/retrieve_future", "/api/v1/cancel_future",
+    "/api/v1/retrieve_future", "/api/v1/cancel_future",
     "/api/v1/create_sampling_client", "/api/v1/resolve_sampler_target", "/api/v1/asample", "/api/v1/sample",
 })
 # bodies the decision opens for a field other than an id: the session a create names, the sampler a poll names
 DECIDE_BODY_OPS = frozenset({"/api/v1/create_model", "/api/v1/retrieve_futures"})
+# the ops an engine does on a checkpoint, which outlives the engine's process
+CHECKPOINT_OP = re.compile(r"^/api/v1/training_runs/[^/]+/checkpoints/")
 _TINKER_URI = re.compile(r"^tinker://([^/]+)/")
 # the request fields that hold an id or a tinker:// URI; tests/unit/gateway/test_routing_table.py pins
 # this and BODY_ID_OPS to the request models behind the engine's routes
-ID_FIELDS = ("model_id", "request_id", "model_path", "path", "tinker_path")
-PATH_ID = re.compile(r"^/api/v1/(?:retrieve_future|training_runs|external_weights)/([^/?]+)")
+ID_FIELDS = ("model_id", "request_id", "model_path", "path")
+PATH_ID = re.compile(r"^/api/v1/(?:retrieve_future|training_runs)/([^/?]+)")
 # spelled as training/proto spells it: the gateway imports nothing from that package
 # (tests/unit/gateway/test_imports.py), and an ASGI header value is bytes
 PROTO_CONTENT_TYPE = b"application/x-protobuf"

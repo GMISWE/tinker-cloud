@@ -7,6 +7,7 @@ the backend after the process tore it down."""
 import asyncio
 import contextlib
 import logging
+import os
 
 import pytest
 
@@ -24,7 +25,8 @@ def _config(tmp_path) -> TrainingConfig:
     return TrainingConfig.from_env(
         {"backend": {"backend_type": "fake"}, "engine": {"shutdown_timeout_s": LIMIT_S},
          "external_weights": {"url_signing_key": "k"}},
-        environ={"METADATA_DIR": str(tmp_path / "meta"), "TINKERCLOUD_CHECKPOINT_BASE": str(tmp_path / "ckpt")})
+        environ={"METADATA_DIR": str(tmp_path / "meta"), "TINKERCLOUD_CHECKPOINT_BASE": str(tmp_path / "ckpt"),
+                 "TINKERCLOUD_STATE_URL": os.environ["TINKERCLOUD_STATE_URL"]})
 
 
 @contextlib.contextmanager

@@ -1,0 +1,37 @@
+"""Answers the gateway and an engine give alike: a request that does not validate, and a state server that cannot serve."""
+import logging
+import math
+from typing import Any
+
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from tinkercloud_state_client import StateUnavailable
+
+logger = logging.getLogger(__name__)
+
+
+def _name_non_finite(value: Any) -> Any:
+    """`value` (JSON-shaped) with each float that is not finite replaced by its name: 'nan', 'inf' or '-inf'."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: _name_non_finite(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_name_non_finite(item) for item in value]
+    return value
+
+
+def validation_refusal(exc: RequestValidationError) -> JSONResponse:
+    """FastAPI's own 422 body, with each float that is not finite written as its name: the body echoes the
+    input it refused, JSON has no NaN or Infinity, and the server's parser reads both."""
+    return JSONResponse(status_code=422, content={"detail": _name_non_finite(jsonable_encoder(exc.errors()))})
+
+
+def state_refusal(exc: Exception, path: str) -> JSONResponse:
+    """503 while the state server does not answer; 500 for an error it answers with (its memory is full). The SDK
+    retries both. The client gets no detail of the first: its text names the server's socket."""
+    logger.error("State server: %s: %s", type(exc).__name__, exc)
+    status, message = ((503, "the state server does not answer; retry") if isinstance(exc, StateUnavailable)
+                       else (500, f"the state server refused: {exc}"))
+    return JSONResponse(status_code=status, content={"error": message, "status_code": status, "path": path})

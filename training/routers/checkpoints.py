@@ -6,69 +6,49 @@ Endpoints:
 - POST /api/v1/save_weights_for_sampler - Save weights for SGLang sampler
 - POST /api/v1/save_weights_external - Export weights in HF format (external_weights kind)
 - POST /api/v1/load_weights - Load a training checkpoint as a model's first request
-- GET  /api/v1/training_runs/{model_id}/checkpoints - List
-- GET  /api/v1/checkpoints - List every run's checkpoints (paginated)
-- POST /api/v1/checkpoints/search - Search by metadata, type and base model (cursor-paginated)
 - DELETE .../checkpoints/{kind}/{name} - Delete one checkpoint of any kind
 - PUT  .../checkpoints/{kind}/{name}/ttl - Set or clear a checkpoint's expiry
-- GET  .../checkpoints/external_weights/{name}/external_weights_urls - Signed per-file URLs
-- GET  /api/v1/external_weights/{model_id}/{name}/{relpath} - Serve one signed file
-- POST /api/v1/weights_info - Get weights/checkpoint info from tinker path
+
+The gateway answers every read of a checkpoint (gateway/record_routes.py).
 """
 import logging
-import time
-from datetime import datetime, timezone
 from typing import Dict, Optional
-from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from ..services.checkpoint_service import CheckpointService
 from ..services.model_service import ModelService
 from .models import report_create_failed
 from ..core.task_manager import TaskManager
-from ..config import TrainingConfig
 from ..core.dependencies import (
     verify_api_key_dep, 
     get_checkpoint_store,
-    get_config,
     get_checkpoint_service, 
     get_model_service,
     get_training_runs_metadata,
-    get_metadata_storage, 
     get_futures_storage, 
     get_task_manager,
     get_training_clients,
 )
 from ..checkpoints import CheckpointKind, CheckpointRef, CheckpointSaveOptions, CheckpointStore
-from ..storage import MetadataStorage, FuturesStorage
+from ..storage import FuturesStorage
 from ..storage.futures import DuplicateSeqId
 from ..models.requests import (
-    MAX_PAGE_LIMIT,
-    CheckpointSearchRequest,
     LoadWeightsRequest,
     OptimizerConfig,
     SaveWeightsExternalRequest,
     SaveWeightsRequest,
     SaveWeightsForSamplerRequest,
     SetCheckpointTTLRequest,
-    WeightsInfoRequest,
-    UnknownProject,
 )
 from ..models.responses import (
+    CHECKPOINT_TYPES,
     AsyncOperationResponse,
-    CheckpointsListResponse,
-    CheckpointSearchResponse,
-    Cursor,
     SaveWeightsForSamplerResult,
-    WeightsInfoResponse,
 )
 from fastapi import Response
-from ..services.checkpoint_service import CHECKPOINT_TYPES
 from ..utils import generate_request_id
 from ..utils.helpers import create_via_load_id
-from ..utils import signed_urls
 from ..core.model_state import serving_model
 
 logger = logging.getLogger(__name__)
@@ -85,7 +65,6 @@ async def save_weights(
     _: None = Depends(verify_api_key_dep),
     service: CheckpointService = Depends(get_checkpoint_service),
     task_manager: TaskManager = Depends(get_task_manager),
-    metadata_storage: MetadataStorage = Depends(get_metadata_storage),
     training_clients: Dict = Depends(get_training_clients)
 ):
     """
@@ -135,7 +114,6 @@ async def save_weights_for_sampler(
     _: None = Depends(verify_api_key_dep),
     service: CheckpointService = Depends(get_checkpoint_service),
     task_manager: TaskManager = Depends(get_task_manager),
-    metadata_storage: MetadataStorage = Depends(get_metadata_storage),
     training_clients: Dict = Depends(get_training_clients),
 ):
     """
@@ -257,7 +235,6 @@ async def load_weights(
     model_service: ModelService = Depends(get_model_service),
     task_manager: TaskManager = Depends(get_task_manager),
     futures_storage: FuturesStorage = Depends(get_futures_storage),
-    metadata_storage: MetadataStorage = Depends(get_metadata_storage),
     training_clients: Dict = Depends(get_training_clients),
     training_runs_metadata: Dict = Depends(get_training_runs_metadata),
     store: CheckpointStore = Depends(get_checkpoint_store),
@@ -278,8 +255,12 @@ async def load_weights(
         raise HTTPException(status_code=400, detail=str(e)) from e
     if creates:
         return await _create_via_load(request, http_request, service, model_service, task_manager, futures_storage,
-                                      metadata_storage, training_clients, training_runs_metadata, store)
+                                      training_clients, training_runs_metadata, store)
     assert request.model_id is not None  # creates() is False only with model_id set
+    serving_model(training_clients, request.model_id)
+    ref = CheckpointRef.parse(request.path)           # 400 on a malformed path
+    saved = await store.resolve_resume(ref, request.optimizer)   # 404 / 425 / 500 / not loadable, before the future exists
+    # from here to the submit nothing awaits: a pass filed in between would run before the load
     client_info = serving_model(training_clients, request.model_id)
     if client_info["has_training_requests"]:
         raise HTTPException(
@@ -287,12 +268,10 @@ async def load_weights(
             detail=f"LoadWeights is not permitted with seq_id {request.seq_id}: the model has already "
                    "trained; create a new model and load into it first",
         )
-    ref = CheckpointRef.parse(request.path)           # 400 on a malformed path
-    store.resolve_resume(ref, request.optimizer)   # 404 / 425 / 500 / not loadable, before the future exists
     try:   # one optimizer family per model, for life
         if request.optimizer_config is not None:
             request.optimizer_config.check()
-        service.require_load_family(client_info, ref, request.optimizer, request.optimizer_config)
+        service.require_load_family(client_info, ref, saved, request.optimizer, request.optimizer_config)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     request_id = generate_request_id()
@@ -301,7 +280,7 @@ async def load_weights(
         return await service.load_weights(
             model_id=request.model_id, request_id=request_id, ref=ref,
             optimizer=request.optimizer,
-            training_clients=training_clients, metadata_storage=metadata_storage,
+            training_clients=training_clients,
         )
 
     request_id = task_manager.create_task(
@@ -326,7 +305,6 @@ async def _create_via_load(
     model_service: ModelService,
     task_manager: TaskManager,
     futures_storage: FuturesStorage,
-    metadata_storage: MetadataStorage,
     training_clients: Dict,
     training_runs_metadata: Dict,
     store: CheckpointStore,
@@ -340,6 +318,8 @@ async def _create_via_load(
     the model it made was deleted, and to another load naming the model, it is refused."""
     assert request.session_id is not None and request.model_seq_id is not None  # creates() checked both
     model_id = create_via_load_id(request.session_id, request.model_seq_id)
+    # read before the lookup below: from it to a refusal nothing awaits
+    created_before = await store.record_store.run(model_id) is not None
     taken: Optional[DuplicateSeqId] = None   # another load, with another body, took the id first
     try:
         first = futures_storage.filed(model_id, CREATE_VIA_LOAD_SEQ_ID, "load_weights", request.dict())
@@ -360,18 +340,19 @@ async def _create_via_load(
     # created, then gone: the first future says so, or, once a cleanup or a restart removed it, the
     # training run a create writes and a delete or restart keeps; neither marks which of the two freed
     # the model. The gateway drops the row this resend recorded on the refusal.
-    if first is not None or metadata_storage.load_training_run(model_id) is not None:
+    if first is not None or created_before:
         raise HTTPException(status_code=400, detail=f"Model {model_id} was deleted, or freed by an engine restart, "
                                                     f"after it was created: load into a new model_seq_id")
     ref = CheckpointRef.parse(request.path)           # 400 on a malformed path
-    store.resolve_resume(ref, request.optimizer)   # 404 / 425 / 500 / not loadable, before the future exists
-    source = store.training_run(ref)   # 404 when the run's record is gone
+    # a resend that arrives during these reads finds no future either; the submit answers it with this one's
+    saved = await store.resolve_resume(ref, request.optimizer)   # 404 / 425 / 500 / not loadable, before the future exists
+    source = await store.training_run(ref)   # 404 when the run's record is gone
     base_model = source["base_model"]
     if request.base_model is not None and request.base_model != base_model:
         raise HTTPException(status_code=400, detail=f"base_model {request.base_model!r} is not the checkpoint's ({base_model!r})")
     try:
         if request.optimizer:
-            optimizer_config = OptimizerConfig(**store.optimizer_config(ref))
+            optimizer_config = OptimizerConfig(**store.optimizer_config(saved))
             if request.optimizer_config is not None and request.optimizer_config.type != optimizer_config.type:
                 raise ValueError(f"load_weights declares optimizer {request.optimizer_config.type} but {ref.uri} "
                                  f"holds {optimizer_config.type} optimizer state; load it with optimizer=false")
@@ -389,7 +370,7 @@ async def _create_via_load(
             await model_service.create_model(
                 model_id=model_id, request_id=request_id, base_model=base_model,
                 lora_config=source["lora_config"], parallelism_config=None,
-                metadata_storage=metadata_storage, training_clients=training_clients,
+                training_clients=training_clients,
                 training_runs_metadata=training_runs_metadata, optimizer_config=optimizer_config,
                 user_metadata=request.user_metadata,
             )
@@ -401,7 +382,7 @@ async def _create_via_load(
             raise
         return await service.load_weights(
             model_id=model_id, request_id=request_id, ref=ref, optimizer=request.optimizer,
-            training_clients=training_clients, metadata_storage=metadata_storage,
+            training_clients=training_clients,
         )
 
     request_id = model_service.submit_create(
@@ -411,51 +392,11 @@ async def _create_via_load(
     return AsyncOperationResponse(request_id=request_id, model_id=model_id)
 
 
-@router.get("/api/v1/training_runs/{model_id}/checkpoints", response_model=CheckpointsListResponse)
-async def list_checkpoints(
-    model_id: str,
-    _: None = Depends(verify_api_key_dep),
-    service: CheckpointService = Depends(get_checkpoint_service),
-    metadata_storage: MetadataStorage = Depends(get_metadata_storage),
-):
-    """Checkpoints of a training run, unpaginated."""
-    if metadata_storage.load_training_run(model_id) is None:
-        raise HTTPException(status_code=404, detail=f"Training run not found: {model_id}")
-    return CheckpointsListResponse(checkpoints=service.list_checkpoints(model_id), cursor=None)
-
-
-@router.get("/api/v1/checkpoints", response_model=CheckpointsListResponse)
-async def list_user_checkpoints(
-    limit: int = Query(100, ge=1, le=MAX_PAGE_LIMIT),
-    offset: int = Query(0, ge=0),
-    _: None = Depends(verify_api_key_dep),
-    service: CheckpointService = Depends(get_checkpoint_service),
-):
-    """Every training run's checkpoints, newest first, with a cursor (list_user_checkpoints;
-    `tinker checkpoint list` with no run id). Owners are not tracked, so a key sees every
-    run's checkpoints."""
-    page, total = service.list_all_checkpoints(limit=limit, offset=offset)
-    return CheckpointsListResponse(checkpoints=page, cursor=Cursor(offset=offset, limit=limit, total_count=total))
-
-
 # SDK CheckpointType -> store kind (the inverse of CHECKPOINT_TYPES)
 _KIND_OF_TYPE = {t: k for k, t in CHECKPOINT_TYPES.items()}
 _TYPES_HELP = "|".join(_KIND_OF_TYPE)
 _KIND_VALUES = {k.value for k in CHECKPOINT_TYPES}
 _KINDS_HELP = "|".join(sorted(_KIND_VALUES))
-
-
-@router.post("/api/v1/checkpoints/search", response_model=CheckpointSearchResponse)
-async def search_checkpoints(
-    request: CheckpointSearchRequest,
-    _: None = Depends(verify_api_key_dep),
-    service: CheckpointService = Depends(get_checkpoint_service),
-):
-    """The SDK's read-only checkpoint search, using the same local owner/project as session search."""
-    try:
-        return service.search_checkpoints(request)
-    except UnknownProject as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
 
 
 def _typed_ref(model_id: str, kind: str, checkpoint_id: str) -> CheckpointRef:
@@ -480,7 +421,7 @@ async def delete_checkpoint_typed(
 ):
     """DELETE .../checkpoints/<kind>/<id>, kind in weights|sampler_weights|external_weights."""
     ref = _typed_ref(model_id, kind, checkpoint_id)
-    return _done_or_404(store.delete(ref), ref)
+    return _done_or_404(await store.delete(ref), ref)
 
 
 @router.put("/api/v1/training_runs/{model_id}/checkpoints/{kind}/{checkpoint_id}/ttl", status_code=204)
@@ -492,7 +433,7 @@ async def set_checkpoint_ttl(
     """Expire a checkpoint ttl_seconds from now, or never (null); the background sweep
     deletes it once expired. The SDK sends the checkpoint id `<kind>/<name>` unencoded."""
     ref = _typed_ref(model_id, kind, checkpoint_id)
-    return _done_or_404(store.set_ttl(ref, request.ttl_seconds), ref)
+    return _done_or_404(await store.set_ttl(ref, request.ttl_seconds), ref)
 
 
 @router.delete("/api/v1/training_runs/{model_id}/checkpoints/{checkpoint_id}")
@@ -508,111 +449,4 @@ async def delete_checkpoint_bare(
     if checkpoint_type not in _KIND_OF_TYPE:
         raise HTTPException(status_code=400, detail=f"checkpoint_type must be one of {_TYPES_HELP}")
     ref = CheckpointRef.make(model_id, _KIND_OF_TYPE[checkpoint_type], checkpoint_id)
-    return _done_or_404(store.delete(ref), ref)
-
-
-# ============================================================================
-# External weights: signed per-file download URLs, served by this server
-# ============================================================================
-
-def _public_base(request: Request, config: TrainingConfig) -> str:
-    return config.external_weights.public_base_url or str(request.base_url).rstrip("/")
-
-
-@router.get("/api/v1/training_runs/{model_id}/checkpoints/external_weights/{name}/external_weights_urls")
-async def external_weights_urls(
-    model_id: str, name: str, request: Request,
-    _: None = Depends(verify_api_key_dep),
-    store: CheckpointStore = Depends(get_checkpoint_store),
-    config: TrainingConfig = Depends(get_config),
-):
-    """One signed URL per file of a completed external_weights checkpoint
-    (SDK ExternalWeightsUrlsResponse). The SDK sends the checkpoint id
-    `external_weights/<name>` unencoded, hence the literal segment above."""
-    ref = CheckpointRef.make(model_id, CheckpointKind.EXTERNAL_WEIGHTS, name)
-    files = store.files(ref, kind=CheckpointKind.EXTERNAL_WEIGHTS)  # 404 / 425 / 500 via CheckpointError
-    exp = int(time.time()) + config.external_weights.url_ttl_s
-    key = config.external_weights.url_signing_key
-    base = _public_base(request, config)
-    # a checkpoint name is one path segment (store._segment) and may hold "%", "#" or "?": escaped, the URL
-    # opens in any client and the route decodes it back to the names the signature covers
-    urls = {
-        relpath: f"{base}/api/v1/external_weights/{quote(model_id, safe='')}/{quote(name, safe='')}/{quote(relpath)}"
-                 f"?exp={exp}&sig={signed_urls.sign(key, model_id, name, relpath, exp)}"
-        for relpath in files
-    }
-    return {"urls": urls, "expires": datetime.fromtimestamp(exp, tz=timezone.utc).isoformat()}
-
-
-@router.get("/api/v1/external_weights/{model_id}/{name}/{relpath:path}")
-async def download_external_weights_file(
-    model_id: str, name: str, relpath: str, exp: int, sig: str,
-    store: CheckpointStore = Depends(get_checkpoint_store),
-    config: TrainingConfig = Depends(get_config),
-):
-    """Serve one file of an external_weights checkpoint. The signed URL is the
-    credential (no API key); a bad or expired signature is 404, like an
-    object store's presigned GET."""
-    if not signed_urls.verify(config.external_weights.url_signing_key, model_id, name, relpath, exp, sig):
-        raise HTTPException(status_code=404, detail="invalid or expired download URL")
-    ref = CheckpointRef.make(model_id, CheckpointKind.EXTERNAL_WEIGHTS, name)
-    files = store.files(ref, kind=CheckpointKind.EXTERNAL_WEIGHTS)
-    if relpath not in files:
-        raise HTTPException(status_code=404, detail=f"no file {relpath!r} in {ref.uri}")
-    return FileResponse(files[relpath], filename=files[relpath].name, media_type="application/octet-stream")
-
-
-@router.post("/api/v1/weights_info", response_model=WeightsInfoResponse)
-async def weights_info(
-    request: WeightsInfoRequest,
-    _: None = Depends(verify_api_key_dep),
-    training_clients: Dict = Depends(get_training_clients),
-    metadata_storage: MetadataStorage = Depends(get_metadata_storage),
-    store: CheckpointStore = Depends(get_checkpoint_store),
-):
-    """
-    Get weights/checkpoint info from tinker path.
-    Used for loading checkpoints via create_training_client_from_state.
-
-    The path must name a completed checkpoint of either kind (400 malformed,
-    404 unknown, 425 still being written); the model info comes from the live
-    client or the stored training run.
-    """
-    tinker_path = request.tinker_path
-    logger.info(f"weights_info request for: {tinker_path}")
-    ref = CheckpointRef.parse(tinker_path)
-    store.require(ref)
-    model_id = ref.model_id
-
-    # Try to find model in active training clients first
-    if model_id in training_clients:
-        client_info = training_clients[model_id]
-        base_model = client_info.get("base_model", "")
-        lora_rank = int((client_info.get("lora_config") or {}).get("rank") or 0)
-        is_lora = lora_rank > 0
-        logger.info(f"Found active model: base_model={base_model}, is_lora={is_lora}, lora_rank={lora_rank}")
-        return WeightsInfoResponse(
-            base_model=base_model,
-            is_lora=is_lora,
-            lora_rank=lora_rank if is_lora else None,
-            optimizer_config=store.optimizer_config(ref),
-        )
-
-    # If not in active clients, try metadata storage
-    metadata = metadata_storage.load_training_run(model_id)
-    if metadata:
-        base_model = metadata.get("base_model", "")
-        lora_config = metadata.get("lora_config", {})
-        lora_rank = lora_config.get("rank", 0) if lora_config else 0
-        is_lora = lora_rank > 0
-        logger.info(f"Found stored metadata: base_model={base_model}, is_lora={is_lora}, lora_rank={lora_rank}")
-        return WeightsInfoResponse(
-            base_model=base_model,
-            is_lora=is_lora,
-            lora_rank=lora_rank if is_lora else None,
-            optimizer_config=store.optimizer_config(ref),
-        )
-
-    # Model not found anywhere
-    logger.warning(f"Model not found: {model_id}")
-    raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
+    return _done_or_404(await store.delete(ref), ref)
