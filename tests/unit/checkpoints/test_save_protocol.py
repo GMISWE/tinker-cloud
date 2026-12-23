@@ -201,24 +201,24 @@ def test_with_its_memory_full_the_state_server_refuses_saves_and_still_deletes(t
 
 def test_a_write_whose_answer_is_lost_counts_once(saves, monkeypatch):
     """Each of the save number, begin, complete, TTL and delete: sent, carried out, no answer, sent again."""
-    client = asyncio.run(saves.record_store._connected())
+    client = asyncio.run(saves.record_store._state._connected())
 
     class Lossy:
         def __init__(self):
             self.lost = 0
 
-        async def execute_script(self, *args):
-            reply = await client.execute_script(*args)
+        async def execute_command(self, *args):
+            reply = await client.execute_command(*args)
+            if args[0] != b"EVAL":
+                return reply
             if self.lost % 2 == 0:
                 self.lost += 1
                 raise StateUnavailable("the answer is lost")
             self.lost += 1
             return reply
 
-        execute_command = staticmethod(client.execute_command)
-
     async def main():
-        saves.record_store._client = lossy = Lossy()
+        saves.record_store._state._client = lossy = Lossy()
         t = await saved(saves)
         assert (await saves.require(t.ref))["step"] == 1
         assert await saves.set_ttl(t.ref, 60) and await saves.delete(t.ref) and not await saves.delete(t.ref)
@@ -229,8 +229,8 @@ def test_a_write_whose_answer_is_lost_counts_once(saves, monkeypatch):
 def test_a_save_number_whose_answer_is_lost_is_handed_out_once(saves):
     """Catches a number skipped: the call was carried out, got no answer and was sent again, with another save between."""
     records = saves.record_store
-    client = asyncio.run(records._connected())
-    other = Records(records._url)
+    client = asyncio.run(records._state._connected())
+    other = Records(records._state._url)
 
     class LosesFirst:
         lost, between = False, None
@@ -241,14 +241,11 @@ def test_a_save_number_whose_answer_is_lost_is_handed_out_once(saves):
                 raise StateUnavailable("the answer is lost")
             return reply
 
-        async def execute_script(self, *args):
-            return await self._answer(await client.execute_script(*args))
-
         async def execute_command(self, *args):
             return await self._answer(await client.execute_command(*args))
 
     async def main():
-        records._client = lossy = LosesFirst()
+        records._state._client = lossy = LosesFirst()
         assert (await records.next_step("m"), lossy.between, await records.next_step("m")) == (1, 2, 3)
     asyncio.run(main())
 

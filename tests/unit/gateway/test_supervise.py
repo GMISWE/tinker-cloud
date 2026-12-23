@@ -19,7 +19,6 @@ import pytest
 
 from training import config as config_module
 from training.gateway import __main__ as gateway_main
-from training.gateway.sessions import _stat
 
 from .test_workers import KEY, REPO, _env, _free_port, _fresh, _wait
 
@@ -70,8 +69,8 @@ def test_a_worker_dies_when_its_parent_dies(tmp_path):
 
 def _running(pid: int) -> bool:
     """A zombie still holds its pid until its parent or the container's init reaps it."""
-    state = _stat(pid)
-    return state is not None and state[0] != "Z"
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], stdout=subprocess.PIPE, text=True).stdout.strip()
+    return state != "" and state[0] != "Z"
 
 
 def _wait_for_workers(proc, log: Path, replaced: int | None = None) -> list[int]:

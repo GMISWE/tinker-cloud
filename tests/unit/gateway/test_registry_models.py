@@ -258,8 +258,8 @@ def test_a_same_body_reservation_on_a_new_engine_makes_a_stale_route_retriable(t
                 sid = await h.create_session()
                 decide = h.gateway.decider.decide
 
-                def reserve_after_route(*args):
-                    decision = decide(*args)
+                async def reserve_after_route(*args):
+                    decision = await decide(*args)
                     assert isinstance(decision, Route) and decision.record is not None
                     r = decision.record
                     model_id = r.model_id.replace("model_fake_", "model_replacement_", 1)

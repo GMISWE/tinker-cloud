@@ -1,7 +1,7 @@
 """Sessions and samplers live in the gateway: the eight routes are answered there and the engine sees none of them."""
 import orjson
 
-from training.gateway.sessions import SessionStore
+from .sync_store import SessionStore
 
 from .support import API_KEY, Harness, run, serve_uds
 

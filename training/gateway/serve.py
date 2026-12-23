@@ -75,7 +75,6 @@ class GatewayServers:
                 raise RuntimeError("a gateway listener did not start; its log says why")
         finally:
             await self.gateway.stop()
-            self.gateway.store.close()
             self.gateway.registry.close()
 
 
@@ -137,7 +136,7 @@ def run_worker(config: TrainingConfig, sdk: socket.socket, control: socket.socke
 
     def now_serving() -> None:
         serving.set()
-        print(f"gateway: worker {os.getpid()} serving", file=sys.stderr, flush=True)
+        sys.stderr.write(f"gateway: worker {os.getpid()} serving\n")   # one write: the workers share the stream
     asyncio.run(serve(config, sdk, control, now_serving, supervisor))
 
 
@@ -150,14 +149,13 @@ def preflight(config: TrainingConfig) -> None:
         print(f"gateway: {exc}", file=sys.stderr)
         sys.exit(1)
     try:
-        registry, store = open_shared(config)
+        registry = open_shared(config)
     except GatewayRefused as exc:
         print(f"gateway: {exc}", file=sys.stderr)
         sys.exit(1)
     except (OSError, sqlite3.Error, RegistryUnavailable) as exc:
         print(f"gateway: cannot open the shared files under {config.storage.metadata_dir}: {exc}", file=sys.stderr)
         sys.exit(1)
-    store.close()
     registry.close()
 
 

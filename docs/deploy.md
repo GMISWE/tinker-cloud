@@ -27,7 +27,9 @@ The server itself is `python -m training [--backend miles|nemo_rl|...]`; the dep
 behind a Ray head. Its settings: [configuration.md](configuration.md). It needs the state server (Valkey), which the
 deploy starts beside it with `scripts/lib/state_server.sh`: data and unix socket in the target's `/data/state` (on a Mac
 `MAC_DIR/data/state`). A redeploy and `scripts/pod_rotate_server.sh` leave it running, and restart it only when another
-version of Valkey is installed; its data stays. It holds at most 1 GiB and refuses a write past that. Two state servers
+version of Valkey is installed; its data stays. The first release that keeps the
+sessions here starts with none: restart every engine with the gateway, or the models of the old sessions keep their GPU
+memory. It holds at most 1 GiB and refuses a write past that. Two state servers
 on one directory destroy the data. On Slurm the directory is in `data_dir`, which nodes may share: the deploy refuses a
 `POD` that has a job, and of two deploys of one `POD` started together the second's job waits for the first's to end;
 its deploy gives up after 10 minutes. A job's state server ends with the job. A Linux target must be x86_64: Valkey and the client package have no Linux arm64 build.

@@ -103,7 +103,7 @@ def test_a_failed_engine_delete_is_retried(tmp_path):
 
 
 def test_a_failed_reap_is_durable_and_not_claimed_twice(tmp_path):
-    from training.gateway.sessions import SessionStore
+    from .sync_store import SessionStore
 
     path = tmp_path / "sessions.db"
     first, second = SessionStore(path), SessionStore(path)
@@ -126,7 +126,7 @@ def test_a_failed_reap_is_durable_and_not_claimed_twice(tmp_path):
 def test_a_claim_its_worker_never_settled_is_taken_again_once_stale(tmp_path):
     """A worker killed mid-free neither acknowledges nor releases its claim: the claim stands for the
     lease, then the model is claimed again, and that claim stands in turn."""
-    from training.gateway.sessions import SessionStore
+    from .sync_store import SessionStore
 
     path = tmp_path / "sessions.db"
     killed = SessionStore(path)
@@ -148,7 +148,7 @@ def test_a_claim_its_worker_never_settled_is_taken_again_once_stale(tmp_path):
 def test_a_late_failure_releases_only_its_own_claim(tmp_path):
     """Worker A's delete outlives the lease and worker B claims the model again. A's failure, when it
     comes, leaves B's claim standing, so no third delete goes out; B's own failure releases it."""
-    from training.gateway.sessions import SessionStore
+    from .sync_store import SessionStore
 
     path = tmp_path / "sessions.db"
     a, b = SessionStore(path), SessionStore(path)
@@ -170,13 +170,11 @@ def test_a_late_failure_releases_only_its_own_claim(tmp_path):
 
 def test_two_workers_free_each_expired_model_once(tmp_path):
     """Two gateways over one store file stand in for two workers; a claim is one transaction."""
-    from training.gateway.sessions import SessionStore
 
     async def main():
-        path = tmp_path / "sessions.db"
         timing = {"session_timeout_s": 0.5, "session_reap_interval_s": 0.05}
-        a = Harness(str(tmp_path), store=SessionStore(path), **timing)
-        b = Harness(str(tmp_path / "b"), store=SessionStore(path), **timing)
+        a = Harness(str(tmp_path), **timing)
+        b = Harness(str(tmp_path / "b"), **timing)
         try:
             (tmp_path / "b").mkdir()
             async with serve_uds(a.engine, a.engine_socket):

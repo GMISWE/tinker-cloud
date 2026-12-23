@@ -44,7 +44,6 @@ async def main() -> int:
     importlib.import_module("training.gateway.__main__")   # the entry point's imports count too
     from training.gateway.app import build_faces
     from training.gateway.registry import Registry
-    from training.gateway.sessions import SessionStore
     from .support import RecordingEngine, config, serve_uds
 
     tmp = tempfile.mkdtemp()
@@ -54,7 +53,7 @@ async def main() -> int:
     key = {"X-API-Key": "gw-test-key"}
     engine = RecordingEngine()
     for client in ("aiohttp", "httpx"):
-        faces = build_faces(config(client, storage={"metadata_dir": tmp}), Registry(), SessionStore(None))
+        faces = build_faces(config(client, storage={"metadata_dir": tmp}), Registry())
         async with serve_uds(engine, sock):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=faces.control), base_url="http://g", headers=key) as eng:
                 r = await eng.post("/engines/register", json={"name": "fake", "backend": "fake", "gpus": [], "socket": sock, "pid": 1,

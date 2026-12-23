@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..models.requests import SessionSearchRequest, SessionStatusQuery, owner_is_local, require_known_projects
 from ..models.responses import str_metadata
-from .sessions import Session
+from ..state.sessions import Session
 
 
 def status_of(session: Session) -> Dict[str, Any]:

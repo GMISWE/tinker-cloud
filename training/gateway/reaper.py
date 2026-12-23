@@ -56,14 +56,14 @@ class ModelReaper:
             n += len(starting)
         return n
 
-    async def run_forever(self, interval_s: float, expired: Callable[[], Expired],
+    async def run_forever(self, interval_s: float, expired: Callable[[], Awaitable[Expired]],
                           live: Callable[[], Collection[str]], then: Callable[[], Awaitable[None]]) -> None:
         """Every `interval_s`, a tick and then `then`, which queues what a later tick claims. A pass that
         raises is logged, not fatal; a tick that raises skips that pass's `then`."""
         while True:
             await asyncio.sleep(interval_s)
             try:
-                self.tick(expired(), live())
+                self.tick(await expired(), live())
                 await then()
             except Exception:  # pylint: disable=broad-except
                 logger.exception("Reaper pass failed")

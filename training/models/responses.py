@@ -64,7 +64,7 @@ class HealthResponse(BaseModel):
 
     status: str = Field(default="healthy", description="Health status")
     version: str = Field(default="3.0.0", description="API version")
-    timestamp: Optional[str] = Field(default=None, description="Current server time")
+    timestamp: Optional[str] = Field(default=None, description="Current server time (ISO 8601, UTC)")
     ray_initialized: Optional[bool] = Field(default=None, description="Ray cluster initialization status")
     active_training_clients: Optional[int] = Field(default=None, description="Number of active training clients")
     model_ids: Optional[List[str]] = Field(default=None, description="List of active model IDs; null unless the caller sent a valid API key")

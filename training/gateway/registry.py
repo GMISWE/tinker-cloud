@@ -58,6 +58,11 @@ class EngineRow:
     def up(self) -> bool:
         return self.down_at is None
 
+    @property
+    def start(self) -> str:
+        """Names one start of the engine: its socket's path is new for each, and stays when it registers again."""
+        return self.socket
+
     def as_dict(self, now: float) -> dict:
         return {
             "name": self.name, "backend": self.backend, "gpus": self.gpus, "socket": self.socket,
@@ -206,6 +211,17 @@ class Registry:
 
     def get(self, name: str) -> Optional[EngineRow]:
         return self._rows.get(name)
+
+    def up_start(self, start: Optional[str]) -> Optional[EngineRow]:
+        """The UP engine whose `EngineRow.start` this is, re-reading the table on a miss: it may have registered through another
+        worker."""
+        for refreshed in (False, True):
+            if refreshed:
+                self.refresh()
+            for row in self._rows.values():
+                if row.up and row.start == start:
+                    return row
+        return None
 
     def rows(self) -> List[EngineRow]:
         return list(self._rows.values())

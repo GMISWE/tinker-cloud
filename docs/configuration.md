@@ -58,9 +58,9 @@ The tables below are generated from the config models: change a field's descript
 
 | Variable | Flag | Default | Meaning |
 |---|---|---|---|
-| `METADATA_DIR` |  | `/data/metadata` | The gateway's sessions and engines DBs; each engine's futures DB under engines/<name>/. An engine start copies the training-run and checkpoint records an earlier release kept as files there, or, in a one-engine deployment, at the root, into the state server |
+| `METADATA_DIR` |  | `/data/metadata` | The gateway's engines DB; each engine's futures DB under engines/<name>/. An engine start copies the training-run and checkpoint records an earlier release kept as files there, or, in a one-engine deployment, at the root, into the state server |
 | `TINKERCLOUD_CHECKPOINT_BASE` |  | `/data/checkpoints` | Root of every model's checkpoints (one directory per save, `<model>/saves/<id>/<name>/`) and native area (`<model>/native/`) |
-| `TINKERCLOUD_STATE_URL` |  | unset | The state server (Valkey) the gateway and every engine connect to; it holds the training runs and checkpoints, and neither starts without it. `scripts/lib/state_server.sh start <dir>` starts one and prints this value |
+| `TINKERCLOUD_STATE_URL` |  | unset | The state server (Valkey) the gateway and every engine connect to; it holds the sessions, samplers, models, training runs and checkpoints, and neither starts without it. `scripts/lib/state_server.sh start <dir>` starts one and prints this value |
 
 ### Ray cluster configuration (`ray`)
 

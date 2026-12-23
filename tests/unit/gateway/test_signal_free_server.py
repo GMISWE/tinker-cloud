@@ -10,7 +10,6 @@ from training.gateway.app import build_faces
 from training.gateway.signal_free_server import on_stop_signals
 from training.gateway.registry import Registry
 from training.gateway.serve import GatewayServers
-from training.gateway.sessions import SessionStore
 
 from .support import config, run
 
@@ -18,7 +17,7 @@ from .support import config, run
 def test_stopping_twice_still_drains_and_force_drops():
     """Catches a second `stop()` that forces: shutdown always stops twice (the engine's `also_stop`, then
     `serve_single`'s finally; `run` after the first server returns), and a forced server drops open requests."""
-    servers = GatewayServers(build_faces(config(), Registry(), SessionStore(None)), config())
+    servers = GatewayServers(build_faces(config(), Registry()), config())
     servers.stop()
     servers.stop()
     assert [(s.should_exit, s.force_exit) for s in servers.servers] == [(True, False), (True, False)]
@@ -43,7 +42,7 @@ def test_the_first_signal_stops_and_a_later_one_forces():
 def test_a_server_that_raises_lets_the_other_drain_before_the_gateway_stops(monkeypatch):
     """Catches `run` stopping the gateway (its pool, store and registry) under the other server's open requests
     when one server raises."""
-    servers = GatewayServers(build_faces(config(), Registry(), SessionStore(None)), config())
+    servers = GatewayServers(build_faces(config(), Registry()), config())
     sdk, control = servers.servers
     order = []
 

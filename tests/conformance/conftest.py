@@ -50,13 +50,13 @@ class Server:
         self.gate = tmp / "gate"   # the fake backend holds or fails a model's create on a file here
         for d in (self.metadata_dir, self.checkpoint_base, self.gate):
             d.mkdir(parents=True, exist_ok=True)
-        state_url = subprocess.run([STATE_SERVER, "start", str(self.run_dir / "state")], check=True,
-                                   stdout=subprocess.PIPE, text=True).stdout.strip()
+        self.state_url = subprocess.run([STATE_SERVER, "start", str(self.run_dir / "state")], check=True,
+                                        stdout=subprocess.PIPE, text=True).stdout.strip()
         env = {
             **os.environ,
             "PYTHONPATH": str(REPO_ROOT),
             "METADATA_DIR": str(self.metadata_dir),
-            "TINKERCLOUD_STATE_URL": state_url,
+            "TINKERCLOUD_STATE_URL": self.state_url,
             "TINKERCLOUD_CHECKPOINT_BASE": str(self.checkpoint_base),
             "TINKERCLOUD_BACKEND": backend,
             "TINKER_API_KEY": API_KEY,

@@ -146,23 +146,24 @@ def engine_pool(gateway: GatewayConfig) -> int:
 
 
 class Pool:
-    """One client per engine, opened on first use and closed when the engine's row is dropped."""
+    """One client per engine start, opened on first use and closed when the engine's row is dropped. A request decided on a
+    row that is replaced meanwhile fails on its own start's socket, and takes no later request with it."""
 
     def __init__(self, gateway: GatewayConfig, registry: Registry) -> None:
         self._gw = gateway
         self._size = engine_pool(gateway)
-        self._clients: Dict[str, EngineClient] = {}
+        self._clients: Dict[str, EngineClient] = {}   # by socket
         registry.on_drop(self._drop)
 
     def client_for(self, row: EngineRow) -> EngineClient:
-        client = self._clients.get(row.name)
+        client = self._clients.get(row.socket)
         if client is None:   # this worker's first request since the engine's row appeared or was replaced
             client = make_client(self._gw.client, row.socket, self._size, self._gw.connect_timeout_s, self._gw.keepalive_s)
-            self._clients[row.name] = client
+            self._clients[row.socket] = client
         return client
 
     def _drop(self, row: EngineRow) -> None:
-        client = self._clients.pop(row.name, None)
+        client = self._clients.pop(row.socket, None)
         if client is not None:
             asyncio.get_running_loop().create_task(client.aclose())
 

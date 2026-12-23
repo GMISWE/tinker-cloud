@@ -8,7 +8,6 @@ import httpx
 
 from training.gateway.app import build_faces
 from training.gateway.registry import Registry
-from training.gateway.sessions import SessionStore
 from training.gateway.sockets import bind_unix_socket
 
 from .support import API_KEY, config, run
@@ -19,7 +18,7 @@ ROW = {"name": "fake", "backend": "fake", "gpus": [], "socket": "/tmp/fake.sock"
 
 def test_the_engines_listener_refuses_a_request_without_the_api_key():
     async def main():
-        faces = build_faces(config(), Registry(), SessionStore(None))
+        faces = build_faces(config(), Registry())
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=faces.control), base_url="http://g") as c:
             for headers in ({}, {"X-API-Key": "wrong"}):
                 assert (await c.post("/engines/register", json=ROW, headers=headers)).status_code == 401
