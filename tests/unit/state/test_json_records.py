@@ -110,6 +110,18 @@ def test_a_file_that_holds_no_record_is_named_and_nothing_comes_over(old, record
     asyncio.run(main())
 
 
+@pytest.mark.parametrize("text", ['["path"]', '"/some/path"'])
+def test_a_checkpoint_file_that_holds_no_object_stops_the_import(old, records, text):
+    """Catches one that has "path" in it taken for a record of the older layout, and left out without a word."""
+    put, _, storage = old
+    put("checkpoints/m/weights--c.json", text)
+
+    async def main():
+        with pytest.raises(json_records.RecordsUnreadable, match="weights--c.json"):
+            await json_records.take_over(records, storage, "e")
+    asyncio.run(main())
+
+
 @pytest.mark.parametrize("change", [{"created_at": None}, {"created_at": "soon"}, {"model_id": None}, {"kind": "odd"},
                                     {"kind": None}, {"name": None}, dict.fromkeys(record("c")), {"status": "odd"}, {"expires_at": "2026-01-01"}], ids=str)
 def test_a_checkpoint_no_list_could_show_stops_the_import(old, records, change):
