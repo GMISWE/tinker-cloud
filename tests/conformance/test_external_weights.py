@@ -88,7 +88,7 @@ def test_full_finetune_fails_clearly_not_silently(service_client, server):
     assert not any((server.checkpoint_base / tc.model_id).glob("saves/*/full/**/*"))
     r = requests.get(f"{server.base_url}/api/v1/training_runs/{tc.model_id}/checkpoints/external_weights/full/external_weights_urls",
                      headers={"X-API-Key": API_KEY}, timeout=30)
-    assert r.status_code == 500 and "failed" in r.json()["error"]   # the store's verdict on a failed save
+    assert r.status_code == 400 and "failed" in r.json()["error"]   # the store's verdict on a failed save
 
 
 def test_unknown_model_and_wrong_kind(service_client, server):

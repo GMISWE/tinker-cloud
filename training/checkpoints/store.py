@@ -84,6 +84,13 @@ class CheckpointPending(CheckpointError):
 
 
 class CheckpointFailed(CheckpointError):
+    """A use of a checkpoint whose save failed."""
+    # not 5xx: the SDK sends a 5xx again, for minutes, and the answer stays the same
+    status_code = 400
+
+
+class CheckpointFilesMissing(CheckpointError):
+    """The server lost what it had saved."""
     status_code = 500
 
 
@@ -284,7 +291,7 @@ class CheckpointReader:
 
         def walk() -> Dict[str, Path]:
             if not root.is_dir():
-                raise CheckpointFailed(f"Checkpoint is recorded as complete but its files are missing: {ref.uri}")
+                raise CheckpointFilesMissing(f"Checkpoint is recorded as complete but its files are missing: {ref.uri}")
             return {str(p.relative_to(root)): p for p in sorted(root.rglob("*")) if p.is_file()}
         return await asyncio.to_thread(walk)
 
