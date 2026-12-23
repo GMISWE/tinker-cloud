@@ -196,7 +196,8 @@ slurm_enroot_ref() {
 # credentials there by a step's stdin, so they never enter Slurm's copy of this script), imports the image into
 # the squash cache under a lock when the cache lacks it, removes this deployment's containers of earlier jobs
 # (pyxis kept a named container after its job ended: `enroot list` on h1's node, 2026-12-02), and starts the
-# launcher in the container. The cache is keyed by the image reference: a tag pushed again needs its .sqsh
+# launcher in the container. Of two deploys of one POD started together, `singleton` runs the second job after the
+# first ends: two state servers on the deployment's one data directory would destroy the data. The cache is keyed by the image reference: a tag pushed again needs its .sqsh
 # deleted.
 slurm_batch() {
   local env_lines="" kv squash mounts
@@ -207,6 +208,7 @@ slurm_batch() {
   cat <<EOF
 #!/bin/bash
 #SBATCH --job-name=$POD
+#SBATCH --dependency=singleton
 #SBATCH --nodes=1 --ntasks=1 --exclusive --mem=0
 #SBATCH --gres=gpu:$GPUS
 #SBATCH --time=$SLURM_TIME_LIMIT

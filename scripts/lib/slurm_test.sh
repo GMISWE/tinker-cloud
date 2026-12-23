@@ -247,6 +247,9 @@ expect batch-holds-no-credentials "$([ $rc = 0 ] && [ -s "$T/sbatch.in" ] && ! g
 expect sbatch-export-none "$(grep -qx 'sbatch --parsable --export=NONE' "$T/sl.log" \
   && grep -qx 'export SLURM_EXPORT_ENV=ALL' "$T/sbatch.in"; echo $?)" "$(grep sbatch "$T/sl.log")"
 
+# catches: two deploys of one POD started together, whose jobs run at once with two state servers on one directory
+expect batch-runs-one-job-of-a-name "$(grep -qx '#SBATCH --dependency=singleton' "$T/sbatch.in" && grep -qx "#SBATCH --job-name=$POD" "$T/sbatch.in"; echo $?)" "$(grep SBATCH "$T/sbatch.in")"
+
 # catches: a job that failed before it ran read as still pending for 10 min, and left in the queue
 STUB_UP=1 submit PENDING FAILED
 polls=$(grep -c 'squeue -h -j' "$T/sl.log")

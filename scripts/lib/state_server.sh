@@ -15,6 +15,7 @@ set -euo pipefail
 VERSION=9.2.2
 SHA256=b6c293fe97ca05fc189258ae5ebe8ff3efddfb68d4060305b2be024884ec7c73   # of the x86_64 build for glibc 2.35 and later
 WAIT_S=20   # for a server to answer, and to stop
+MAX_MEMORY=1gb   # a record of a run or a checkpoint takes less than 1 KiB
 die() { echo "state_server: $*" >&2; exit 1; }
 
 case "$(uname -sm)" in
@@ -117,11 +118,12 @@ if gone; then
     "Could not connect"*) ;;
     *) die "a server that is no process of this machine or container serves $dir" ;;
   esac
-  # noeviction: under a memory limit a full server refuses a write; an evicting one would drop records. No limit is
-  # set here
+  # noeviction: a full server refuses a write; an evicting one would drop records
   "$bin/valkey-server" --daemonize yes --port 0 --unixsocket "$dir/valkey.sock" --unixsocketperm 700 --dir "$dir" \
     --logfile "$dir/valkey.log" --appendonly yes --appendfsync everysec --save "" --maxmemory-policy noeviction \
     > /dev/null || die "the server did not start; its log: $dir/valkey.log"
   wait_for_answer "the server of $dir is not ready"
 fi
+# here, not at the server's start: one that runs already may be from a script that set no limit
+reply=$(ask CONFIG SET maxmemory "$MAX_MEMORY") && [ "$reply" = OK ] || die "the server of $dir takes no memory limit: $reply"
 echo "redis+unix://$dir/valkey.sock"
