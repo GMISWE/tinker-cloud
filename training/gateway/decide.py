@@ -145,12 +145,16 @@ class Decider:
 
     def engine_of_model(self, model_id: str, for_checkpoint: bool = False) -> Union[EngineRow, Reject]:
         """The UP engine that holds `model_id`; `for_checkpoint` as in `_model_engine`."""
+        checkpoints_of = model_id if for_checkpoint else None
         name = self.model_engine_name(model_id)
         if name is None:
             if one_engine(self._engines):   # the table is unset and no engine is registered
-                return Reject(503, "no engine registered")
-            return Reject(404, f"model {model_id!r} names no engine and is not recorded")
-        return self._model_engine(name, model_id, for_checkpoint)
+                return Reject(503, "no engine registered", checkpoints_of)
+            return Reject(404, f"model {model_id!r} names no engine and is not recorded", checkpoints_of)
+        engine = self._model_engine(name, model_id, for_checkpoint)
+        if isinstance(engine, Reject) and not self._registry.rows():   # the name may be the table's one engine, a guess
+            return Reject(503, "no engine registered", checkpoints_of)
+        return engine
 
     def _only_engine_name(self) -> Optional[str]:
         """The one engine's name: the table's entry, or with the table unset the one UP (registration admits one
@@ -173,23 +177,23 @@ class Decider:
 
     def _model_engine(self, name: str, id_: str, for_checkpoint: bool) -> Union[EngineRow, Reject]:
         """The UP engine `name`. A model or a future went with its engine's process: 404 while it is not up. A
-        checkpoint did not (`for_checkpoint`): `Reject.checkpoints_of`, since the records say who has it now. While no
-        engine is registered at all, 503: one that is up registers again when the gateway lost its row."""
+        checkpoint did not (`for_checkpoint`): `Reject.checkpoints_of`, since the records say who has it now. A
+        model's op is 503 while no engine is registered at all: one that is up registers again when its row was lost."""
         engine = self.current_row(name)   # read again before a 404, which is final for the SDK
         if engine is not None and engine.up:
             return engine
         checkpoints_of = id_ if for_checkpoint else None
-        if not self._registry.rows():
-            return Reject(503, "no engine registered", checkpoints_of)
+        if not for_checkpoint and not self._registry.rows():
+            return Reject(503, "no engine registered")
         if engine is None:
             return Reject(404, f"no engine named {name!r} is registered for id {id_!r}", checkpoints_of)
         return Reject(404, f"engine {name!r} is down: {id_!r} went with it", checkpoints_of)
 
     def _kept_by(self, keeper: Keeper, run_id: str, creates: bool, named: Optional[str]) -> Union[EngineRow, Reject]:
-        """The engine for an op on a checkpoint of `run_id`, whose id names engine `named`: the one that keeps it, and
-        503, which the SDK retries, until that one is up. A load that `creates` a model from one that was taken over
-        needs an engine that serves the base model; any engine reads the files."""
-        if creates and keeper.engine != named and keeper.base_model is not None:   # None: the keeper refuses the load
+        """The engine for an op on a checkpoint of `run_id`, whose id or session names engine `named`: the one that keeps
+        it, and 503, which the SDK retries, until that one is up. A load that `creates` a model from one that was taken
+        over needs an engine that serves the base model; any engine reads the files."""
+        if creates and named is not None and keeper.engine != named and keeper.base_model is not None:   # None: the keeper refuses the load
             return self.base_model_engine(keeper.base_model)
         engine = self.current_row(keeper.engine)
         if engine is None or not engine.up:

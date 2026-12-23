@@ -74,7 +74,6 @@ class DurableRecords:
             raise RecordsNotTakenOver("the records of an earlier release are not taken over yet; retry")
 
     async def _run(self, run_id: str) -> Dict[str, Any]:
-        await self._ready()
         run = await self._records.run(run_id)
         if run is None:
             raise RunNotFound(run_id)
@@ -108,6 +107,7 @@ class DurableRecords:
         return TrainingRunResponse(**shown)
 
     async def training_run(self, run_id: str) -> TrainingRunResponse:
+        await self._ready()
         return await self._shown_run(await self._run(run_id))
 
     async def training_runs(self, limit: int, offset: int) -> Tuple[List[TrainingRunResponse], int]:
@@ -119,6 +119,7 @@ class DurableRecords:
 
     async def checkpoints_of(self, run_id: str) -> bytes:
         """The JSON of a CheckpointsListResponse, made in a thread: this list has no pages."""
+        await self._ready()
         run = await self._run(run_id)
         recs = await self._checkpoints.list(run_id)
 

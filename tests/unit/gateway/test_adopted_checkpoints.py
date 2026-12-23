@@ -55,6 +55,46 @@ async def _load(h, sid=None, **more):
                                                       "path": f"tinker://{MB}/weights/wb", "optimizer": False, **more})
 
 
+@pytest.mark.parametrize("engines", [None, _table(a=["fake/a"], b=["fake/b"])], ids=["no-table", "two"])
+def test_the_records_name_the_engine_of_a_run_whose_id_and_session_do_not(tmp_path, engines):
+    """A model made from a checkpoint has an id with no engine in it; its session is gone. Catches a final 404, or a
+    503 that names no engine, for its listed checkpoint."""
+    async def main():
+        loaded = "s0:train:3"
+        b = Written(tmp_path, "b")
+        await b.run(loaded, "2026-01-01T00:00:00")
+        await b.save(loaded, "w")
+        h = Harness(str(tmp_path), engines=engines, storage=storage(tmp_path))
+        delete = f"/api/v1/training_runs/{loaded}/checkpoints/weights/w"
+        try:
+            for others in ([], ["a"]) if engines else ([],):
+                for name in others:
+                    assert (await h.register(name, os.path.join(str(tmp_path), f"{name}.1.sock"))).status_code == 200
+                for r in (await h.sdk.delete(delete, headers={"X-API-Key": API_KEY}),
+                          await _load(h, path=f"tinker://{loaded}/weights/w")):
+                    assert r.status_code == 503 and "'b'" in r.json()["error"], (others, r.text)
+            served, socket = RecordingEngine(), os.path.join(str(tmp_path), "b.1.sock")
+            async with serve_uds(served, socket):
+                assert (await h.register("b", socket)).status_code == 200
+                assert (await h.sdk.delete(delete, headers={"X-API-Key": API_KEY})).status_code == 200
+                assert (await _load(h, path=f"tinker://{loaded}/weights/w")).status_code == 200
+                assert len(served.requests) == 2
+        finally:
+            await h.close()
+    run(main())
+
+
+def test_a_run_with_no_checkpoint_left_is_404_while_no_engine_is_registered(tmp_path):
+    """Catches a resent delete, whose first answer was lost, retried until some engine registers."""
+    async def main():
+        h = Harness(str(tmp_path), engines=_table(a=["fake/a"], b=["fake/b"]), storage=storage(tmp_path))
+        try:
+            assert await _change(h) == [404] * 3 and (await _load(h)).status_code == 404
+        finally:
+            await h.close()
+    run(main())
+
+
 @pytest.mark.parametrize("engines", [None, _table(a=None), _table(a=["fake/a"], c=["fake/b"])], ids=["no-table", "one", "two"])
 def test_the_engine_that_keeps_them_now_deletes_and_expires_them(tmp_path, engines):
     """Catches a checkpoint that is listed and answers its delete 503 or 404 for ever."""

@@ -146,8 +146,9 @@ async def take_over_retired(records: Records, storage: StorageConfig, own: str, 
 
 async def waiting(records: Records, storage: StorageConfig) -> List[Path]:
     """The directories whose records are not taken over yet; at METADATA_DIR itself, an engine's start moves them first."""
-    found = [storage.metadata_dir] if _has_records(storage.metadata_dir) else []
-    for name in _engines(storage):
-        if _has_records(storage.engine_dir(name)) and await records.taken_over(name) is None:
-            found.append(storage.engine_dir(name))
-    return found
+    def with_records() -> Tuple[bool, List[str]]:
+        return _has_records(storage.metadata_dir), [n for n in _engines(storage) if _has_records(storage.engine_dir(n))]
+    moves_first, engines = await asyncio.to_thread(with_records)   # the directory may be on a network volume
+    taken = await asyncio.gather(*(records.taken_over(name) for name in engines))
+    return [*([storage.metadata_dir] if moves_first else []),
+            *(storage.engine_dir(name) for name, at in zip(engines, taken) if at is None)]
