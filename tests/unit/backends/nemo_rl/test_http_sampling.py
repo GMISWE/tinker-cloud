@@ -83,6 +83,17 @@ def test_one_request_per_sample_with_every_parameter_and_the_version_salt(leader
     assert res["prompt_logprobs"] is None
 
 
+@pytest.mark.parametrize("seed", [2**64 - 1, 2**63, 2**63 - 1])
+def test_a_wire_seed_past_vllms_int64_reaches_it_in_range_for_every_sample(leaders, seed):
+    """Catches a uint64 seed sent as it is: vLLM writes seed + i to an int64 array for sample i, and the
+    OverflowError ends the engine process, which fails the model."""
+    seen = []
+    run(HttpClientPool(transport=vllm_transport(seen)), handle(), num_samples=3,
+        sampling_params={"temperature": 1.0, "top_p": 1.0, "max_tokens": 8, "seed": seed})
+    sent = seen[0][2]["sampling_params"]["seed"]
+    assert 0 <= sent and sent + 2 < 2**63
+
+
 def test_sampling_without_stop_strings_does_not_detokenize(leaders):
     """vLLM only needs text to match stop strings; TinkerCloud decodes text itself, and a
     tokenizer on the request makes vLLM decode a string per logprob entry per step."""

@@ -29,6 +29,12 @@ from .eos import ignores_eos
 CLAMPED_LOGPROB = -9999.0
 
 
+def vllm_seed(seed: int) -> int:
+    """The seed vLLM draws with for a wire seed. vLLM keeps it in an int64 array, and one past that range
+    ends the engine process; sample i of a request adds i. A seed below 2**62 stays as it is."""
+    return seed % 2**62
+
+
 def _unclamp(value: float) -> float:
     return -math.inf if value <= CLAMPED_LOGPROB else float(value)
 
@@ -101,7 +107,7 @@ class VllmGenerateClient:
         if sampling_params.get("top_k") is not None and int(sampling_params["top_k"]) > 0:
             sp["top_k"] = int(sampling_params["top_k"])
         if sampling_params.get("seed") is not None:
-            sp["seed"] = int(sampling_params["seed"])   # child i is seeded seed + i by vLLM
+            sp["seed"] = vllm_seed(int(sampling_params["seed"]))   # child i is seeded seed + i by vLLM
         if sampling_params.get("stop_token_ids"):
             sp["stop_token_ids"] = [int(t) for t in sampling_params["stop_token_ids"]]
         if score_prompt:
