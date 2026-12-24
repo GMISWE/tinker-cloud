@@ -44,6 +44,40 @@ def test_retry_with_same_seq_id_is_idempotent(service_client, server):
     assert op.metrics["fake_w"] == 0.5  # exactly one pending microbatch was applied
 
 
+def _sampler_save(server, model_id, seq_id, sampling_session_seq_id, **fields):
+    return server.post("/api/v1/save_weights_for_sampler", {
+        "model_id": model_id, "seq_id": seq_id, "sampling_session_seq_id": sampling_session_seq_id,
+        "kind": "snapshot", **fields})
+
+
+def test_a_resent_unnamed_sampler_save_is_the_request_it_resends(service_client, server):
+    """Regression guarded: a resend of save_weights_and_get_sampling_client's save refused as a reused seq_id.
+    The SDK takes the next sampling_session_seq_id on every attempt of an unnamed save (training_client.py,
+    `_save_weights_for_sampler_impl`'s `_send_request`), so after a lost reply the resend differs from the
+    request the engine filed only there."""
+    tc = service_client.create_lora_training_client(base_model="fake/tiny", rank=2)
+    r1 = _sampler_save(server, tc.model_id, 1001, 0)
+    r2 = _sampler_save(server, tc.model_id, 1001, 1)
+    assert r1.status_code == 200 and r2.status_code == 200, r2.text
+    assert r1.json()["request_id"] == r2.json()["request_id"]
+    # the first attempt's sampler: the server names it {model_id}_{sampling_session_seq_id}_{8 hex digits}
+    assert _wait(server, r1.json()["request_id"])["sampling_session_id"].startswith(f"{tc.model_id}_0_")
+    saves = [t for t in server.trace() if t["op"] == "save_checkpoint" and t["model_id"] == tc.model_id]
+    assert len(saves) == 1  # the resend ran nothing
+
+
+def test_a_reused_seq_id_on_an_unnamed_sampler_save_with_another_request_is_400(service_client, server):
+    """Regression guarded: an unnamed save's identity that leaves out more than the sampling_session_seq_id
+    the SDK draws per attempt, so another request under a reused seq_id gets the first one's sampler."""
+    tc = service_client.create_lora_training_client(base_model="fake/tiny", rank=2)
+    assert _sampler_save(server, tc.model_id, 1001, 0).status_code == 200
+    for other in ({"kind": "inflight"}, {"user_metadata": {"run": "b"}}):
+        r = _sampler_save(server, tc.model_id, 1001, 1, **other)
+        assert r.status_code == 400, (other, r.text)
+        assert r.json()["error"] == (f"Training request sequence number 1001 was reused for {tc.model_id} "
+                                     "with a different payload"), other
+
+
 def test_program_order_is_kept_under_concurrent_submission(service_client, server):
     tc = service_client.create_lora_training_client(base_model="fake/tiny", rank=2)
     m = tc.model_id
