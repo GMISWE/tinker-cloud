@@ -78,6 +78,18 @@ def test_a_reused_seq_id_on_an_unnamed_sampler_save_with_another_request_is_400(
                                      "with a different payload"), other
 
 
+def test_a_reused_seq_id_on_a_durable_and_an_ephemeral_unnamed_save_is_400(service_client, server):
+    """Regression guarded: the two kinds of unnamed save filed as one request. The second then gets the first one's
+    result: a path and no sampler, or a sampler and no path."""
+    tc = service_client.create_lora_training_client(base_model="fake/tiny", rank=2)
+    for seq_id, numbers in ((1001, (None, 0)), (1002, (0, None))):   # no sampling_session_seq_id: durable
+        first, second = [_sampler_save(server, tc.model_id, seq_id, number) for number in numbers]
+        assert first.status_code == 200, first.text
+        assert second.status_code == 400, (numbers, second.text)
+        assert second.json()["error"] == (f"Training request sequence number {seq_id} was reused for {tc.model_id} "
+                                          "with a different payload"), numbers
+
+
 def test_program_order_is_kept_under_concurrent_submission(service_client, server):
     tc = service_client.create_lora_training_client(base_model="fake/tiny", rank=2)
     m = tc.model_id
