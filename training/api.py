@@ -24,7 +24,7 @@ from tinkercloud_state_client import StateRefused, StateUnavailable
 from .state.json_records import take_over, take_over_retired
 from .state.records import Records
 from .storage import FuturesStorage, SampleFutureStore
-from .checkpoints import CheckpointError, CheckpointStore
+from .checkpoints.store import CheckpointError, CheckpointStore
 from .storage.futures import DuplicateSeqId
 from .config import EngineConfig, TrainingConfig
 from .utils import APIKeyAuth

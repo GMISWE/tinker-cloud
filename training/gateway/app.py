@@ -58,7 +58,7 @@ from ..models.responses import (
     str_metadata,
 )
 from ..utils.helpers import BASE_MODEL_SAMPLING_UNSUPPORTED, CREATE_NOT_SUBMITTED_HEADER, valid_engine_name
-from ..checkpoints import CheckpointError
+from ..checkpoints.store import CheckpointError
 from ..state.sessions import LISTEN_EVERY_S, CreateOutcome, Sampler, SessionGone, SessionStore
 from ..utils.refusals import state_refusal, validation_refusal
 from . import routing

@@ -16,7 +16,8 @@ from tinkercloud_state_client import StateRefused, StateUnavailable
 
 from ..backends.base import TrainingBackend
 from ..core.model_state import ModelNotFound
-from ..checkpoints import CheckpointKind, CheckpointRef, CheckpointSaveOptions, CheckpointStore
+from ..checkpoints.kinds import CheckpointKind
+from ..checkpoints.store import CheckpointRef, CheckpointSaveOptions, CheckpointStore
 from ..checkpoints.store import Record
 from ..models.requests import OptimizerConfig
 

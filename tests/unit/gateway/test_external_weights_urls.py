@@ -12,7 +12,8 @@ from urllib.parse import quote
 import pytest
 import uvicorn
 
-from tinkercloud.training.checkpoints import CheckpointKind, CheckpointSaveOptions
+from tinkercloud.training.checkpoints.kinds import CheckpointKind
+from tinkercloud.training.checkpoints.store import CheckpointSaveOptions
 from training.gateway.app import build_faces
 from training.gateway.registry import Registry
 

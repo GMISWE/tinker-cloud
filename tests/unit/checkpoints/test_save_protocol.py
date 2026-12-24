@@ -5,9 +5,15 @@ import shutil
 import pytest
 from tinkercloud_state_client import StateRefused, StateUnavailable
 
-from tinkercloud.training.checkpoints import (
-    CheckpointExists, CheckpointFailed, CheckpointKind, CheckpointNotFound, CheckpointPending, CheckpointSaveOptions,
-    CheckpointStore)
+from tinkercloud.training.checkpoints.kinds import CheckpointKind
+from tinkercloud.training.checkpoints.store import (
+    CheckpointExists,
+    CheckpointFailed,
+    CheckpointNotFound,
+    CheckpointPending,
+    CheckpointSaveOptions,
+    CheckpointStore,
+)
 from tinkercloud.training.state.records import Records
 
 from ..conftest import raw_command

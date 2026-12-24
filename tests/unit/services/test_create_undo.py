@@ -6,7 +6,7 @@ import pytest
 from tinkercloud_state_client import StateUnavailable
 
 from tinkercloud.training.backends.fake.backend import FakeBackend
-from tinkercloud.training.checkpoints import CheckpointStore
+from tinkercloud.training.checkpoints.store import CheckpointStore
 from tinkercloud.training.models.requests import OptimizerConfig
 from tinkercloud.training.services.model_service import ModelService
 from tinkercloud.training.state.records import Records

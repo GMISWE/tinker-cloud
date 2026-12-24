@@ -6,7 +6,8 @@ import time
 import httpx
 from fastapi import FastAPI
 
-from tinkercloud.training.checkpoints import CheckpointKind, CheckpointRef
+from tinkercloud.training.checkpoints.kinds import CheckpointKind
+from tinkercloud.training.checkpoints.store import CheckpointRef
 from tinkercloud.training.checkpoints.store import entry_text
 from tinkercloud.training.config import ExternalWeightsConfig, StorageConfig
 from tinkercloud.training.gateway.record_routes import add_record_routes

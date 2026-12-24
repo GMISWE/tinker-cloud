@@ -8,7 +8,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from ..checkpoints import CheckpointKind, CheckpointReader, CheckpointRef, CheckpointStatus
+from ..checkpoints.kinds import CheckpointKind, CheckpointStatus
+from ..checkpoints.store import CheckpointReader, CheckpointRef
 from ..config import StorageConfig
 from ..models.requests import CheckpointSearchCursor, CheckpointSearchRequest, owner_is_local, require_known_projects
 from ..models.responses import (

@@ -83,13 +83,13 @@ class SyncStore:
 
 def restarted(store):
     """The store of a new process over the same directory and records."""
-    from tinkercloud.training.checkpoints import CheckpointStore
+    from tinkercloud.training.checkpoints.store import CheckpointStore
     return SyncStore(CheckpointStore(store.base, store.record_store, store.engine))
 
 
 @pytest.fixture
 def store(tmp_path, records):
-    from tinkercloud.training.checkpoints import CheckpointStore
+    from tinkercloud.training.checkpoints.store import CheckpointStore
     return SyncStore(CheckpointStore(tmp_path / "ckpt", records, "e"))
 
 

@@ -10,7 +10,7 @@ from fastapi import Depends, HTTPException, Request
 
 from .runtime_state import TrainingRuntimeState
 from .task_manager import TaskManager
-from ..checkpoints import CheckpointStore
+from ..checkpoints.store import CheckpointStore
 from ..config import TrainingConfig
 from ..models.requests import UnknownProject, require_known_projects
 from ..services.checkpoint_service import CheckpointService

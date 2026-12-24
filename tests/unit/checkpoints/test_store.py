@@ -7,10 +7,10 @@ import shutil
 import pytest
 from tinkercloud_state_client import StateUnavailable
 
-from tinkercloud.training.checkpoints import (
+from tinkercloud.training.checkpoints.kinds import CheckpointKind
+from tinkercloud.training.checkpoints.store import (
     CheckpointExists,
     CheckpointFailed,
-    CheckpointKind,
     CheckpointKindMismatch,
     CheckpointNotFound,
     CheckpointPending,

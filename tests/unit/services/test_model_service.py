@@ -11,7 +11,7 @@ from tinkercloud_state_client import StateRefused, StateUnavailable
 
 from tinkercloud.training.backends.base import BackendError
 from tinkercloud.training.backends.fake.backend import FakeBackend
-from tinkercloud.training.checkpoints import CheckpointStore
+from tinkercloud.training.checkpoints.store import CheckpointStore
 from tinkercloud.training.core.model_state import ModelNotFound
 from tinkercloud.training.models.requests import OptimizerConfig
 from tinkercloud.training.services.model_service import CreateInProgress, ModelService

@@ -17,7 +17,7 @@ import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 
 from ..storage.futures import DuplicateSeqId
-from ..checkpoints import CheckpointStore
+from ..checkpoints.store import CheckpointStore
 from ..services.model_service import CreateInProgress, DeleteInProgress, ModelService
 from ..core.model_state import ModelNotFound
 from ..core.task_manager import TaskManager
