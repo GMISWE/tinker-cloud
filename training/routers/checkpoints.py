@@ -170,12 +170,14 @@ async def save_weights_for_sampler(
 
         return SaveWeightsForSamplerResult(**result)
 
-    # Create async task
+    # Create async task. A resend after a lost reply is the same request although its sampling_session_seq_id is
+    # not: the SDK takes the next one on every attempt of an unnamed save (tinker training_client.py,
+    # `_save_weights_for_sampler_impl`) and reads the sampler from the result, which the resend shares.
     request_id = task_manager.create_task(
         request_id=request_id,
         operation="save_weights_for_sampler",
         model_id=request.model_id,
-        payload=request.dict(),
+        payload=request.model_dump(exclude={"sampling_session_seq_id"}),
         seq_id=request.seq_id,
         task_func=execute
     )

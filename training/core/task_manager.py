@@ -90,7 +90,8 @@ class TaskManager:
             request_id: Unique identifier for this request
             operation: Operation name (e.g., "forward_backward", "optim_step")
             model_id: Associated model ID
-            payload: The request; a resend under the same seq_id is compared by its digest
+            payload: The request, less any field the SDK changes between attempts of one request; a resend
+                     under the same seq_id is compared by its digest
             task_func: Async function that performs the actual work.
                       Must return Dict[str, Any] on success.
             size: What a pass request carried. With it the finished request gets its
