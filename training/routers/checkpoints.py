@@ -171,14 +171,15 @@ async def save_weights_for_sampler(
 
         return SaveWeightsForSamplerResult(**result)
 
-    # Create async task. A resend after a lost reply is the same request although its sampling_session_seq_id is
-    # not: the SDK takes the next one on every attempt of an unnamed save (tinker training_client.py,
-    # `_save_weights_for_sampler_impl`) and reads the sampler from the result, which the resend shares.
+    # Create async task. A resend of an ephemeral save after a lost reply is the same request although its
+    # sampling_session_seq_id is not: the SDK takes the next one on every attempt (tinker training_client.py,
+    # `_save_weights_for_sampler_impl`) and reads the sampler from the result, which the resend shares. A durable save
+    # keeps the field: it is what tells one without a name from an ephemeral save.
     request_id = task_manager.create_task(
         request_id=request_id,
         operation="save_weights_for_sampler",
         model_id=request.model_id,
-        payload=request.model_dump(exclude={"sampling_session_seq_id"}),
+        payload=request.model_dump(exclude={"sampling_session_seq_id"} if request.ephemeral else None),
         seq_id=request.seq_id,
         task_func=execute
     )
