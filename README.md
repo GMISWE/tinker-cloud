@@ -9,12 +9,12 @@ tinker SDK / tinker-cookbook ──HTTP──▶ TinkerCloud ──▶ one backe
                                                         Miles · NeMo RL · Automodel · verl · Megatron-Bridge · TorchTitan · MLX
 ```
 
-## Highlight: one training run across three backends
+## One training run across three backends
 
 <p align="center"><img src="docs/relay-across-backends.png" alt="Train NLL of one Qwen3-8B LoRA run whose three epochs run on Miles, NeMo RL and verl in turn" width="900"></p>
 
 One LoRA training program on Qwen3-8B ran its three epochs on three backends in turn: Miles, then NeMo RL, then
-verl, each on four GPUs. Only the adapter crossed each switch: one backend saved it in the PEFT layout and the next
+verl, each on four GPUs. **Note that each backend can converge to the same target independently, the sequence of backend is selected in random**. Only the adapter crossed each switch: one backend saved it in the PEFT layout and the next
 loaded it (`training/checkpoints/interchange.py`); the optimizer state did not cross. The bottom strip is the
 per-step difference against the runs that stayed on NeMo RL or verl: the relay ends 0.0062 nats per token below
 them, averaged over the last epoch. The NeMo RL leg is dashed: that backend reports its loss at the optimizer step,
