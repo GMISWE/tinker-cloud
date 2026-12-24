@@ -28,8 +28,6 @@ git clean -qfd -- nemo_rl
 git submodule sync -q --recursive
 git submodule update -q --init --recursive --force --depth 1
 git submodule foreach -q --recursive 'git clean -qfd'
-# as the Dockerfile does: Megatron-LM ships a megatron.bridge too, and Megatron-Bridge must be the only provider
-rm -rf 3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM/megatron/bridge
 echo "NeMo RL at $(git log -1 --format='%h %s')"
 
 python3 tools/generate_fingerprint.py > /tmp/nemo_rl_fingerprint

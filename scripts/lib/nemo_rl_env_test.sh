@@ -121,7 +121,7 @@ case_is "  and one that has it installs no driver package" "0 0" "$? $(grep -c a
 # an RL commit from before the files the install reads: the setup failed on it after the server had stopped
 mono=$T/mono; mkdir -p "$mono/tinker-cloud" "$mono/RL/nemo_rl" "$T/kubectl"
 cp -r "$here/../../"{scripts,training,tests,gates,pyproject.toml} "$mono/tinker-cloud/"
-mkdir -p "$mono"/{tinker_gmi/src,tinker-cookbook/tinker_cookbook} "$mono/RL/3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/src/megatron/bridge"
+mkdir -p "$mono"/{tinker_gmi/src,tinker-cookbook/tinker_cookbook} "$mono/RL/3rdparty/Megatron-LM/megatron"
 touch "$mono"/{tinker_gmi,tinker-cookbook}/{pyproject.toml,README.md} "$mono/RL/nemo_rl/__init__.py"
 rl_commit() { git -C "$mono/RL" add -A && git -C "$mono/RL" -c user.name=t -c user.email=t@t commit -qm c; }
 git init -q "$mono/RL" && rl_commit
@@ -144,5 +144,14 @@ server_stop=$(KUBECONFIG=/k NS=ns DEFAULT_NODE=n bash -c '. "$1/cluster.sh"; pri
 case_is "a deploy of an RL commit the install cannot serve leaves the server" "kept 1" \
   "$(redeploy) $(grep -c '^ERROR: RL commit .* has no docker/install_mooncake.sh' "$T/out")"
 mkdir "$mono/RL/docker"; touch "$mono/RL/docker/install_mooncake.sh"; rl_commit
+# with the old layout the setup ends with two providers of megatron.bridge
+case_is "  and of one without the Megatron-LM submodule leaves it" "kept 1" \
+  "$(redeploy) $(grep -c '^ERROR: RL commit .* has no 3rdparty/Megatron-LM submodule' "$T/out")"
+mlm=$mono/RL/3rdparty/Megatron-LM
+mlm_commit() { git -C "$mlm" -c user.name=t -c user.email=t@t commit -q --allow-empty -m c; }
+git init -q "$mlm" && mlm_commit && rl_commit 2> /dev/null
 case_is "  and of one that it can stops it" "stopped 0" "$(redeploy) $(grep -c 'has no docker/install_mooncake.sh' "$T/out")"
+mlm_commit
+case_is "a dev deploy whose Megatron-LM is at another commit than the pin leaves the server" "kept 1" \
+  "$(redeploy) $(grep -c '^ERROR: RL/3rdparty/Megatron-LM is not at' "$T/out")"
 exit "$fails"

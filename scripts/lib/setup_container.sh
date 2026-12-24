@@ -96,13 +96,13 @@ if [ "$PROFILE" = nemo_rl ]; then
   bash /app/scripts/lib/nemo_rl_env.sh /opt/nemo-rl "$RL_REPO" "$RL_COMMIT"
   PKG=$(python3 -c 'import nemo_rl, os; print(os.path.dirname(nemo_rl.__file__))')
   cp -r /tmp/RL/nemo_rl/. "$PKG/"
-  # the RL checkout's Megatron-Bridge package (PEFT carries) over the image's,
-  # which every worker venv imports from source; only dev deploys bundle it
-  MBSRC=/tmp/RL/3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/src/megatron/bridge
-  if [ -d "$MBSRC" ]; then
-    MBPKG="$(dirname "$PKG")/3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/src/megatron/bridge"
-    [ -d "$MBPKG" ] || { echo "ERROR: the image's Megatron-Bridge is not at $MBPKG"; exit 1; }
-    cp -r "$MBSRC/." "$MBPKG/"
+  # the megatron package of the RL checkout's Megatron-LM over the commit's, which the
+  # Megatron worker's venv imports from source; only dev deploys bundle it
+  MLMSRC=/tmp/RL/3rdparty/Megatron-LM/megatron
+  if [ -d "$MLMSRC" ]; then
+    MLMPKG="$(dirname "$PKG")/3rdparty/Megatron-LM/megatron"
+    [ -d "$MLMPKG" ] || { echo "ERROR: the RL commit's Megatron-LM is not at $MLMPKG"; exit 1; }
+    cp -r "$MLMSRC/." "$MLMPKG/"
   fi
   # the overlaid checkout must import on this image's packages (an older image's transformers
   # lacks names the checkout imports): fail the deploy here, not the first test or create_model

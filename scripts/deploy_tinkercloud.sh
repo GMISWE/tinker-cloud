@@ -508,10 +508,10 @@ fi
 # in-container). dev/monorepo only (submodule); git mode not supported for it.
 EXTRA_TAR_PATHS=""
 [ "$PROFILE" = megatron_bridge ] && EXTRA_TAR_PATHS="bionemo-recipes/recipes/evo2_megatron"
-# nemo_rl dev deploys carry the RL checkout's Megatron-Bridge package (its PEFT
-# carries); setup_container overlays it on the image's. A git deploy carries none.
+# nemo_rl dev deploys carry the megatron package of the RL checkout's Megatron-LM, with its uncommitted
+# changes; setup_container overlays it on the commit's. A git deploy carries none.
 [ "$PROFILE" = nemo_rl ] && [ "$SOURCE" = dev ] && \
-  EXTRA_TAR_PATHS="RL/3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/src/megatron/bridge"
+  EXTRA_TAR_PATHS="RL/3rdparty/Megatron-LM/megatron"
 # The Mac has no image to bring the server's packages: setup_mac.sh installs the Mac list, so the bundle carries it.
 MAC_TAR_PATHS=""
 [ "$TARGET" = mac ] && MAC_TAR_PATHS="tinker-cloud/.github/server-requirements-macos.txt"
@@ -525,7 +525,7 @@ if [ "$SOURCE" = dev ]; then
     [ -d "$MONOREPO/$d" ] || { echo "ERROR: $MONOREPO/$d missing (dev mode needs the monorepo)"; exit 1; }
   done
   if [ -n "$EXTRA_TAR_PATHS" ] && [ ! -d "$MONOREPO/$EXTRA_TAR_PATHS" ]; then
-    echo "ERROR: $MONOREPO/$EXTRA_TAR_PATHS missing (a submodule not checked out: git submodule update --init --recursive)"; exit 1
+    echo "ERROR: $MONOREPO/$EXTRA_TAR_PATHS missing (a submodule not checked out: git submodule update --init --recursive; or a checkout from before it)"; exit 1
   fi
   SRC="$MONOREPO"
 elif [ "$SOURCE" = git ]; then
@@ -608,6 +608,13 @@ if [ "$PROFILE" = nemo_rl ]; then
   # the newest of the RL files the install reads (scripts/lib/nemo_rl_env.sh): a commit without it fails half way
   git -C "$SRC/RL" cat-file -e "$RL_COMMIT:docker/install_mooncake.sh" 2> /dev/null || {
     echo "ERROR: RL commit $RL_COMMIT has no docker/install_mooncake.sh, which the package install runs; deploy a later one"; exit 1; }
+  # Before the submodule, NeMo RL took the bridge from Megatron-Bridge, and the setup had to delete Megatron-LM's copy.
+  MLM_COMMIT=$(git -C "$SRC/RL" rev-parse -q --verify "$RL_COMMIT:3rdparty/Megatron-LM") || {
+    echo "ERROR: RL commit $RL_COMMIT has no 3rdparty/Megatron-LM submodule, which the Megatron workers run on; deploy a later one"; exit 1; }
+  # a dev deploy lays the local megatron package over the pinned one: uncommitted edits, not another version
+  if [ "$SOURCE" = dev ] && [ "$(git -C "$SRC/RL/3rdparty/Megatron-LM" rev-parse HEAD)" != "$MLM_COMMIT" ]; then
+    echo "ERROR: RL/3rdparty/Megatron-LM is not at $MLM_COMMIT, which RL commit $RL_COMMIT pins; run git submodule update there, or commit and push the new pin"; exit 1
+  fi
   # the setup fetches this commit in the target: a commit that was never pushed must fail before the server stops
   EX "d=\$(mktemp -d) && git init -q --bare \$d && git -C \$d fetch -q --depth 1 --filter=tree:0 '$RL_REPO' $RL_COMMIT; rc=\$?; rm -rf \$d; exit \$rc" || {
     echo "ERROR: the target could not fetch RL commit $RL_COMMIT from $RL_REPO; push it, or name its repository in RL_REPO"; exit 1; }
