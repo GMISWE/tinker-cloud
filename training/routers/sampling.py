@@ -23,7 +23,7 @@ from ..core.dependencies import (
     get_task_manager,
     get_training_clients,
 )
-from ..checkpoints import CheckpointRef, CheckpointStore
+from ..checkpoints.store import CheckpointRef, CheckpointStore
 from ..storage import SampleFutureStore
 from ..models.requests import (
     ASampleRequest,

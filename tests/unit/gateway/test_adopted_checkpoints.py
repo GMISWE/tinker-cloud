@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-from training.checkpoints import CheckpointRef
+from training.checkpoints.store import CheckpointRef
 from training.config import EngineEntry, EnginesTable
 from training.state import json_records
 from training.state.records import Records

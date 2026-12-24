@@ -9,7 +9,8 @@ import time
 
 import pytest
 
-from tinkercloud.training.checkpoints import CheckpointKind, CheckpointRef, CheckpointSaveOptions, CheckpointStore
+from tinkercloud.training.checkpoints.kinds import CheckpointKind
+from tinkercloud.training.checkpoints.store import CheckpointRef, CheckpointSaveOptions, CheckpointStore
 from tinkercloud.training.config import StorageConfig
 from tinkercloud.training.config import EngineEntry, EnginesTable
 from tinkercloud.training.state import json_records

@@ -9,7 +9,8 @@ import pytest
 from tinkercloud_state_client import StateRefused, StateUnavailable
 
 from tinkercloud.training.backends.fake.backend import FakeBackend
-from tinkercloud.training.checkpoints import CheckpointKind, CheckpointRef, CheckpointSaveOptions
+from tinkercloud.training.checkpoints.kinds import CheckpointKind
+from tinkercloud.training.checkpoints.store import CheckpointRef, CheckpointSaveOptions
 from tinkercloud.training.checkpoints.store import CheckpointNotFound
 from tinkercloud.training.checkpoints import store as store_module
 from tinkercloud.training.services.checkpoint_service import CheckpointService

@@ -14,7 +14,8 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from tinkercloud_state_client import StateRefused
 
-from ..checkpoints.store import REPLACED_DIRNAME, CheckpointRef, CheckpointStatus, entry_text, is_expired, size_of
+from ..checkpoints.kinds import CheckpointStatus
+from ..checkpoints.store import REPLACED_DIRNAME, CheckpointRef, entry_text, is_expired, size_of
 from ..config import EnginesTable, StorageConfig, is_engine_name
 from ..models.responses import TrainingRunResponse
 from ..storage.engine_dir import EngineDirRefused, held_for_a_stopped_engine

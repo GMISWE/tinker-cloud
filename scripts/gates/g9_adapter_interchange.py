@@ -171,7 +171,7 @@ def _offline_adapter_logprobs(adapter_dir: str, probe: list[list[int]]) -> list[
 
 def _resolve_local(path: str) -> str:
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
-    from training.checkpoints import CheckpointReader, CheckpointRef
+    from training.checkpoints.store import CheckpointReader, CheckpointRef
     from training.checkpoints.interchange import find_hf_adapter
     from training.config import TrainingConfig
     from training.state.records import Records

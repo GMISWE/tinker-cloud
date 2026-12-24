@@ -1,27 +1,6 @@
-"""Checkpoint identity, location and records (store) and the cross-backend
-adapter interchange format. Backends receive resolved directories from the
-store and never parse a tinker:// URI themselves."""
-from .store import (
-    CheckpointError,
-    CheckpointExists,
-    CheckpointFailed,
-    CheckpointKind,
-    CheckpointKindMismatch,
-    CheckpointNotFound,
-    CheckpointPending,
-    CheckpointReader,
-    CheckpointRef,
-    CheckpointSaveOptions,
-    CheckpointStatus,
-    CheckpointStore,
-    InvalidCheckpointPath,
-    SaveTicket,
-    is_expired,
-)
+"""Checkpoint kinds (`kinds`), identity, location and records (`store`), and the cross-backend adapter interchange
+format (`interchange`). Backends receive resolved directories and never parse a tinker:// URI themselves.
 
-__all__ = [
-    "CheckpointError", "CheckpointExists", "CheckpointFailed",
-    "CheckpointKind", "CheckpointKindMismatch", "CheckpointNotFound", "CheckpointPending",
-    "CheckpointReader", "CheckpointRef", "CheckpointSaveOptions", "CheckpointStatus", "CheckpointStore",
-    "InvalidCheckpointPath", "SaveTicket", "is_expired",
-]
+This file imports nothing: a backend's worker imports `interchange` in an environment without the state client that
+`store` needs.
+"""

@@ -53,7 +53,7 @@ def test_wire_check_on_the_config():
 
 
 def test_load_refuses_a_family_the_backend_lacks_naming_both(monkeypatch):
-    from tinkercloud.training.checkpoints import CheckpointRef
+    from tinkercloud.training.checkpoints.store import CheckpointRef
     from tinkercloud.training.services.checkpoint_service import CheckpointService
     monkeypatch.setattr(FakeBackend, "SUPPORTED_OPTIMIZERS", frozenset({"adamw"}))
     service = CheckpointService(backend=FakeBackend(), store=None)

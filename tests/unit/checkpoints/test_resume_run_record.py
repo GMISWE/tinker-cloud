@@ -1,7 +1,8 @@
 """A training load of a sampler checkpoint reads the record of the run that saved it."""
 import pytest
 
-from tinkercloud.training.checkpoints import CheckpointKind, CheckpointKindMismatch, CheckpointNotFound, CheckpointSaveOptions
+from tinkercloud.training.checkpoints.kinds import CheckpointKind
+from tinkercloud.training.checkpoints.store import CheckpointKindMismatch, CheckpointNotFound, CheckpointSaveOptions
 
 SAVE_OPTIONS = CheckpointSaveOptions(ttl_seconds=None, overwrite=True, user_metadata=None)
 

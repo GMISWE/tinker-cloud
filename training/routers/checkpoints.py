@@ -30,7 +30,8 @@ from ..core.dependencies import (
     get_task_manager,
     get_training_clients,
 )
-from ..checkpoints import CheckpointKind, CheckpointRef, CheckpointSaveOptions, CheckpointStore
+from ..checkpoints.kinds import CheckpointKind
+from ..checkpoints.store import CheckpointRef, CheckpointSaveOptions, CheckpointStore
 from ..storage import FuturesStorage
 from ..storage.futures import DuplicateSeqId
 from ..models.requests import (

@@ -28,7 +28,6 @@ import shutil
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from enum import Enum
 from functools import partial
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
@@ -36,6 +35,7 @@ from typing import Any, Awaitable, Callable, Dict, Iterable, List, NamedTuple, O
 from tinkercloud_state_client import StateRefused, StateUnavailable
 
 from ..state.records import Records
+from .kinds import CheckpointKind, CheckpointStatus
 
 logger = logging.getLogger(__name__)
 
@@ -48,21 +48,7 @@ REPLACED_DIRNAME = ".replaced"
 EXPIRED_SWEEP_INTERVAL_S = 60.0
 REMOVE_AFTER_S = 5.0
 MAX_RECORD_NAME_BYTES = 255
-
-
-class CheckpointKind(str, Enum):
-    WEIGHTS = "weights"
-    SAMPLER_WEIGHTS = "sampler_weights"
-    EXTERNAL_WEIGHTS = "external_weights"
-
-
 KINDS_HELP = "|".join(k.value for k in CheckpointKind)
-
-
-class CheckpointStatus(str, Enum):
-    PENDING = "pending"
-    COMPLETED = "completed"
-    FAILED = "failed"
 
 
 # --- errors: routers map these to status codes in one place (api.py) ---------

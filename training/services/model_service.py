@@ -17,7 +17,7 @@ from ..backends.base import BackendHandle, TrainingBackend
 from ..models.requests import OptimizerConfig
 from tinkercloud_state_client import StateRefused, StateUnavailable
 
-from ..checkpoints import CheckpointStore
+from ..checkpoints.store import CheckpointStore
 from ..core import routing
 from ..core.model_state import ModelNotFound
 from ..storage.sample_futures import SampleFutureStore

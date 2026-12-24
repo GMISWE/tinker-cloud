@@ -9,8 +9,8 @@ import pytest
 
 from tinkercloud.training.backends.base import BackendError
 from tinkercloud.training.backends.fake.backend import FakeBackend
-from tinkercloud.training.checkpoints import (
-    CheckpointKind,
+from tinkercloud.training.checkpoints.kinds import CheckpointKind
+from tinkercloud.training.checkpoints.store import (
     CheckpointNotFound,
     CheckpointRef,
     CheckpointSaveOptions,

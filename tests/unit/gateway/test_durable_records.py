@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from training.checkpoints import CheckpointKind, CheckpointSaveOptions, CheckpointStore
+from training.checkpoints.kinds import CheckpointKind
+from training.checkpoints.store import CheckpointSaveOptions, CheckpointStore
 from training.gateway.app import build_faces
 from training.gateway.registry import Registry
 from training.config import StorageConfig
