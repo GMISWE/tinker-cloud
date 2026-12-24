@@ -13,8 +13,7 @@ Endpoints:
 import logging
 from typing import Dict, Optional
 
-import httpx
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Response
 
 from ..storage.futures import DuplicateSeqId
 from ..checkpoints.store import CheckpointStore
@@ -45,7 +44,7 @@ from ..models.responses import (
     SpecialTokens,
 )
 from ..utils import generate_request_id
-from ..utils.helpers import CREATE_NOT_SUBMITTED_HEADER, MODEL_ID_HEADER, engine_name, engine_name_of
+from ..utils.helpers import CREATE_FAILED_HEADER, CREATE_NOT_SUBMITTED_HEADER, MODEL_ID_HEADER, engine_name, engine_name_of
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +58,7 @@ router = APIRouter()
 @router.post("/api/v1/create_model", response_model=AsyncOperationResponse)
 async def create_model(
     request: CreateModelRequest,
-    http_request: Request,
+    response: Response,
     _: None = Depends(verify_api_key_dep),
     service: ModelService = Depends(get_model_service),
     task_manager: TaskManager = Depends(get_task_manager),
@@ -90,8 +89,7 @@ async def create_model(
         raise HTTPException(status_code=409, detail=str(e)) from e
     if first is not None:
         if first.create_failed:
-            # The resend may have recorded the failed model at the gateway again.
-            await report_create_failed(http_request, model_id)
+            response.headers[CREATE_FAILED_HEADER] = model_id   # the resend may have recorded the model at the gateway again
             return AsyncOperationResponse(request_id=first.request_id, model_id=model_id)
         if first.status == "pending":
             return AsyncOperationResponse(request_id=first.request_id, model_id=model_id)
@@ -129,9 +127,7 @@ async def create_model(
                 user_metadata=request.user_metadata,
             )
         except Exception:
-            # A resend can arrive while the report is still on its way.
             futures_storage.mark_create_failed(request_id)
-            await report_create_failed(http_request, model_id)
             raise
 
     # Do not await between looking up the first future and filing a new one.
@@ -148,18 +144,6 @@ async def create_model(
         request_id=request_id,
         model_id=model_id
     )
-
-
-async def report_create_failed(http_request: Request, model_id: str) -> None:
-    """Tell the gateway, which recorded `model_id` at submit, that no such model is coming: its row
-    goes now, not at the next delete. A gateway that does not answer is logged beside the create's
-    own error, which is the one the request reports."""
-    gateway = http_request.app.state.gateway_client
-    if gateway is not None:   # None: an engine with no gateway
-        try:
-            await gateway.model_failed(model_id)
-        except httpx.HTTPError:
-            logger.exception("Gateway did not drop the failed model %s", model_id)
 
 
 @router.post("/api/v1/delete_model", response_model=DeleteModelResponse)

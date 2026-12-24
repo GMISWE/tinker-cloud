@@ -65,6 +65,11 @@ PINNED_VERSION_HEADER = "X-Pinned-Version"
 BASE_MODEL_HEADER = "X-Base-Model"
 
 CREATE_NOT_SUBMITTED_HEADER = "X-Create-Not-Submitted"
+# engine -> gateway, on the answer to a poll: the JSON of SamplerCreated, recorded before the SDK reads that answer
+SAMPLER_CREATED_HEADER = "X-Sampler-Created"
+# engine -> gateway, on the answer to a poll or a resent create: the id of a model whose create failed. Its row goes, in the
+# background when the state server does not take that at once
+CREATE_FAILED_HEADER = "X-Create-Failed"
 
 
 _CREATE_VIA_LOAD_ID = re.compile(r"^.+:train:[0-9]+$")

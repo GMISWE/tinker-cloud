@@ -471,6 +471,15 @@ class CreateSamplingClientResult(_Result):
     status: str = Field(default="ready", description="Client status")
 
 
+class SamplerCreated(BaseModel):
+    """What an engine tells the gateway of an ephemeral sampler it minted (SAMPLER_CREATED_HEADER)."""
+    sampler_id: str
+    model_id: str
+    pinned_version: Optional[int]
+    model_path: str
+    base_model: str   # a sampler without a base model is no sampler
+
+
 class SaveWeightsForSamplerResult(_Result):
     """Save weights for sampler result."""
     type: str = Field(default="save_weights_for_sampler", description="Response type")
@@ -480,6 +489,7 @@ class SaveWeightsForSamplerResult(_Result):
     step: Optional[int] = Field(default=None, description="The store's per-model save counter (None for ephemeral)")
     name: Optional[str] = Field(default=None, description="Checkpoint name")
     status: str = Field(default="completed", description="Operation status")
+    sampler_created: Optional[SamplerCreated] = Field(default=None, description="Ephemeral saves only. For the gateway: no poll's body holds it")
 
 
 # ============= Other Responses =============

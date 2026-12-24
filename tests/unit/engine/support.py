@@ -1,63 +1,20 @@
 """One fake-backend engine process for the engine tests: started on its own socket with the backend's
 trace and gate under a temp dir, a source model created and saved, stopped with SIGTERM."""
 import contextlib
-import http.server
 import json
 import os
 import signal
-import socketserver
 import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
-from typing import Iterator, Optional, Tuple
+from typing import Iterator, Tuple
 
 import httpx
 
 REPO = Path(__file__).resolve().parents[3]
 KEY = {"X-API-Key": "k"}
 SOURCE = "model_t_0123456789abcdef"
-
-
-class GatewayStub(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    """Record failed-create callbacks and optionally delay the first one's response."""
-    daemon_threads = True
-
-    def __init__(self, path: str, report_status: int = 200) -> None:
-        self.reports: list = []
-        self.hold = threading.Event()
-        self.released = threading.Event()
-        self.report_status = report_status
-        super().__init__(path, _GatewayHandler)
-
-
-class _GatewayHandler(http.server.BaseHTTPRequestHandler):
-    server: GatewayStub
-
-    def _answer(self) -> None:
-        length = int(self.headers.get("content-length") or 0)
-        self.rfile.read(length)
-        status = 200
-        if self.command == "DELETE" and "/models/" in self.path:
-            self.server.reports.append(self.path.rsplit("/", 1)[1])
-            if len(self.server.reports) == 1 and self.server.hold.is_set():
-                self.server.released.wait(timeout=30)
-            status = self.server.report_status
-        body = b"{}"
-        self.send_response(status)
-        self.send_header("content-type", "application/json")
-        self.send_header("content-length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    do_GET = do_POST = do_DELETE = _answer
-
-    def address_string(self) -> str:
-        return "engine"
-
-    def log_message(self, format, *args) -> None:
-        pass
 
 
 def env(tmp: Path) -> dict:
@@ -103,14 +60,13 @@ def client(sock: Path) -> httpx.Client:
 
 
 @contextlib.contextmanager
-def started(tmp: Path, control_socket: Optional[Path] = None) -> Iterator[httpx.Client]:
+def started(tmp: Path) -> Iterator[httpx.Client]:
     """A healthy engine `t` on a socket under `tmp`, stopped with SIGTERM (status 0) after the block.
     The backend's gate dir `tmp/gate` exists."""
     (tmp / "gate").mkdir(exist_ok=True)
-    args = ["--control-socket", str(control_socket)] if control_socket is not None else []
     earlier = frozenset(tmp.glob("t.*.sock"))
     proc = subprocess.Popen([sys.executable, "-m", "training.engine", "--name", "t", "--backend", "fake",
-                             "--socket-dir", str(tmp), *args],
+                             "--socket-dir", str(tmp)],
                             cwd=str(REPO), env=env(tmp), stdout=open(tmp / "engine.log", "w"), stderr=subprocess.STDOUT)
     try:
         with client(engine_socket(tmp, "t", earlier=earlier)) as c:
@@ -132,9 +88,9 @@ def started(tmp: Path, control_socket: Optional[Path] = None) -> Iterator[httpx.
 
 
 @contextlib.contextmanager
-def engine(tmp: Path, control_socket: Optional[Path] = None) -> Iterator[Tuple[httpx.Client, str]]:
+def engine(tmp: Path) -> Iterator[Tuple[httpx.Client, str]]:
     """`started`, with SOURCE created and saved; yields a client and SOURCE's checkpoint path."""
-    with started(tmp, control_socket) as c:
+    with started(tmp) as c:
         create = {"session_id": "s", "model_seq_id": 0, "base_model": "fake/tiny", "lora_config": {"rank": 2}, "optimizer_config": {"type": "adamw"}}
         done(c, c.post("/api/v1/create_model", json=create, headers={"X-Model-Id": SOURCE}))
         yield c, done(c, c.post("/api/v1/save_weights", json={"model_id": SOURCE, "seq_id": 1, "path": "w"}))["path"]

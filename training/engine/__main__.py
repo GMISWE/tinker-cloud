@@ -61,7 +61,6 @@ async def serve(config: TrainingConfig, sock, also_stop: Optional["GatewayServer
     register: Optional[RegisterClient] = None
     if config.engine.control_socket:
         register = RegisterClient(config.engine, config.auth, config.backend.backend_type)
-    app.state.gateway_client = register   # the routers announce the samplers they mint through it
     server = signal_free_server(app, config, "on")
     serving = asyncio.create_task(server.serve(sockets=[sock]))
     stopping = False

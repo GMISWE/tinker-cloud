@@ -345,7 +345,7 @@ def one_engine(engines: Optional[EnginesTable]) -> bool:
     return engines is None or len(engines.entries) == 1
 
 
-# The gateway's control socket: the gateway listens on it, an engine registers and reports on it.
+# The gateway's control socket: the gateway listens on it, an engine registers on it.
 CONTROL_SOCKET_ENV = "TINKERCLOUD_CONTROL_SOCKET"
 
 
@@ -400,7 +400,7 @@ class GatewayConfig(EnvConfig):
     """The gateway's control socket and its forwarder."""
 
     control_socket: str = Field(default="/run/tinkercloud/control.sock",
-                                description="unix socket engines register and report on")
+                                description="unix socket engines register on")
     # Engine connections per gateway worker: below the in-flight count, requests queue in the gateway.
     pool_size: Optional[int] = Field(default=None, ge=1, description="max connections to one engine, per worker; unset: "
                                      "as many as the engine socket's queue holds (somaxconn) less one, shared by the workers")

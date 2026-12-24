@@ -100,12 +100,6 @@ def test_the_model_is_recorded_before_the_engine_answers_and_dropped_on_its_404(
                 r = await h.post_json("/api/v1/delete_model", {"model_id": r2.json()["model_id"]})
                 assert r.status_code == 200
                 assert (await h.get(f"/api/v1/sessions/{sid}")).json()["training_run_ids"] == []
-                # a create that fails inside the engine's task: the engine reports it and the row goes at once
-                r3 = (await h.post_json("/api/v1/create_model", {**_create(sid), "model_seq_id": 2})).json()["model_id"]
-                assert (await h.get(f"/api/v1/sessions/{sid}")).json()["training_run_ids"] == [r3]
-                assert (await h.control.delete(f"/engines/fake/models/{r3}")).status_code == 204
-                assert (await h.control.delete(f"/engines/fake/models/{r3}")).status_code == 404
-                assert (await h.get(f"/api/v1/sessions/{sid}")).json()["training_run_ids"] == []
         finally:
             await h.close()
     run(main())

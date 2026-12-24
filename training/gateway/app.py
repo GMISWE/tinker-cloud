@@ -1,11 +1,12 @@
-"""The gateway: the SDK's face on the TCP listener, the control face (engines register and report) on the unix control socket.
+"""The gateway: the SDK's face on the TCP listener, the control face (engines register) on the unix control socket.
 
 The SDK face is a FastAPI app. It answers the session, sampler and health routes itself and
 forwards everything else: `Decider.decide` picks the engine and the headers (the decision),
 `forward.forward` moves the bytes. The control face is a second FastAPI app, with a pydantic
-request model for each route with a body, and takes register, heartbeat, unregister and the
-samplers an engine mints. Both faces share one `Gateway`; each is served on its own listener
-(`serve.py`), so the control face does not exist on TCP.
+request model for each route with a body, and takes register, heartbeat and unregister. Both faces
+share one `Gateway`; each is served on its own listener (`serve.py`), so the control face does not
+exist on TCP. An engine tells of a new sampler or a failed create in a header of an answer that a
+gateway forwards (`Gateway._record_news`), so it needs no gateway of its own for either.
 """
 import asyncio
 import logging
@@ -51,13 +52,16 @@ from ..models.responses import (
     ListSessionsResponse,
     ModelInfo,
     ResolveSamplerTargetResponse,
+    SamplerCreated,
     ServerCapabilities,
     SessionHeartbeatResponse,
     SessionSearchResponse,
     SessionSummary,
     str_metadata,
 )
-from ..utils.helpers import BASE_MODEL_SAMPLING_UNSUPPORTED, CREATE_NOT_SUBMITTED_HEADER, valid_engine_name
+from ..utils.helpers import (
+    BASE_MODEL_SAMPLING_UNSUPPORTED, CREATE_FAILED_HEADER, CREATE_NOT_SUBMITTED_HEADER, SAMPLER_CREATED_HEADER, valid_engine_name,
+)
 from ..checkpoints.store import CheckpointError
 from ..state.sessions import LISTEN_EVERY_S, CreateOutcome, Sampler, SessionGone, SessionStore
 from ..utils.refusals import state_refusal, validation_refusal
@@ -76,10 +80,22 @@ logger = logging.getLogger(__name__)
 
 HEALTH_TIMEOUT_S = 1.5   # an engine that hangs is listed with an error inside the 2 s /health promises
 _CREATE_NOT_SUBMITTED_HEADER = CREATE_NOT_SUBMITTED_HEADER.lower().encode()
+_SAMPLER_CREATED_HEADER = SAMPLER_CREATED_HEADER.lower().encode()
+_CREATE_FAILED_HEADER = CREATE_FAILED_HEADER.lower().encode()
+# a poll waits this long for the state server to take a sampler: the SDK polls again at once after a 5xx, and an engine's
+# 30 s hold plus this stays under the SDK's 45 s timeout
+SAMPLER_RECORD_S = 10.0
+FAILED_CREATE_WAIT_S = 0.5       # a create's error waits no longer for its row to go
+FAILED_CREATE_RECORD_S = 60.0   # then the row stays: a drop hours late could take a newer model of the id
+_POLL_PATH = "/api/v1/retrieve_future"   # with the request id in its body or behind it
 
 
 class EngineUnhealthy(Exception):
     """The engine did not answer its /health with 200 in time; the message names the engine and why."""
+
+
+class ModelNotRecorded(LookupError):
+    """No row names the model a new sampler reads."""
 
 
 class _Everything:
@@ -169,9 +185,12 @@ class Gateway:
                 pass
         self._tasks.clear()
         await self.reaper.shutdown([])   # live models keep training through a gateway restart; pending reaps stay queued
-        if self._owed:   # what still finds no state server is dropped: a request of a worker that is gone holds nothing
+        if self._owed:
             await asyncio.wait(self._owed, timeout=1.0)
+        # what still finds no state server is dropped. The open create of a worker that is gone holds nothing; the row of a
+        # deleted model or of a failed create stays until its session ends
         for write in self._owed:
+            logger.error("The gateway stops, and %s is not recorded", write.get_name())
             write.cancel()
         await self.pool.aclose()
 
@@ -183,10 +202,10 @@ class Gateway:
                 logger.warning("No heartbeat can be recorded: %s", exc)
             await asyncio.sleep(LISTEN_EVERY_S)
 
-    async def _record(self, what: str, write: Callable[[], Awaitable[Any]]) -> None:
+    async def _record(self, what: str, write: Callable[[], Awaitable[Any]], give_up_s: Optional[float] = None) -> None:
         """Record what the engine has already done. The engine's answer stands whatever the state server says, so a write it
-        does not take is made again every second in the background; a caller that is cancelled leaves it running. Any other
-        error is the caller's."""
+        does not take is made again every second in the background; a caller that is cancelled leaves it running. After
+        `give_up_s` it is dropped, also while a try waits for an answer. Any other error is the caller's."""
         tried = asyncio.Event()
 
         async def until_taken() -> None:
@@ -199,7 +218,14 @@ class Gateway:
                 finally:
                     tried.set()
                 await asyncio.sleep(1.0)
-        task = asyncio.create_task(until_taken())
+
+        async def until_given_up() -> None:
+            try:
+                async with asyncio.timeout(give_up_s):
+                    await until_taken()
+            except TimeoutError:
+                logger.error("%s is not recorded, and is given up after %s s", what, give_up_s)
+        task = asyncio.create_task(until_given_up(), name=what)
         self._owed.add(task)
         task.add_done_callback(self._owed.discard)
         await tried.wait()
@@ -271,13 +297,16 @@ class Gateway:
                            decision.add_headers, body)
         try:
             if decision.record is not None:
-                resp = await self._create(decision.record, decision.engine, path, send, client_left)
+                resp = await self._record_news(
+                    await self._create(decision.record, decision.engine, path, send, client_left), decision.engine, path)
             elif decision.drop_model is not None:
                 if await self.store.create_pending(decision.drop_model):
                     return _create_in_progress(decision.drop_model, path)
                 resp = await self._delete(decision.drop_model, path, send)
             else:
                 resp = await send()
+                if path.startswith(_POLL_PATH):
+                    resp = await self._record_news(resp, decision.engine, path)
         except EngineUnreachable as exc:
             if _caused_by(exc, ClientDisconnect):
                 raise                 # the SDK left mid-body: the engine is fine and nobody is left to answer
@@ -295,6 +324,63 @@ class Gateway:
             self.registry.refresh()   # a replaced or departed engine is seen now, not at the next period
             return _error(503, f"engine {decision.engine.name} unreachable: {exc}", path)
         return resp if isinstance(resp, Reply) else Reply(resp.status, resp.headers, resp.body)
+
+    async def _record_news(self, resp: Union[EngineResponse, Reply], engine: EngineRow, path: str) -> Union[EngineResponse, Reply]:
+        """Record the sampler or the failed create that an engine's answer names in a header, and take the header out. Two
+        gateways may forward the same answer: the second record changes nothing."""
+        news = {k.lower(): v for k, v in resp.headers if k.lower() in (_SAMPLER_CREATED_HEADER, _CREATE_FAILED_HEADER)}
+        if not news:
+            return resp
+        resp.headers = [(k, v) for k, v in resp.headers if k.lower() not in news]
+        failed = news.get(_CREATE_FAILED_HEADER)
+        if failed is not None:   # the row of a create that made no model; the client gets the create's own error
+            model_id = failed.decode()
+            try:
+                async with asyncio.timeout(FAILED_CREATE_WAIT_S):   # the record goes on without us
+                    await self._record(f"the failed create of {model_id}", lambda: self._drop_failed(model_id, engine),
+                                       FAILED_CREATE_RECORD_S)
+            except TimeoutError:
+                logger.warning("The state server is slow to drop the failed create of %s; its error goes to the client first", model_id)
+        created = news.get(_SAMPLER_CREATED_HEADER)
+        if created is not None:
+            sampler = SamplerCreated.model_validate_json(created)
+            try:
+                await self._add_sampler(sampler, engine)
+            except (SessionGone, ModelNotRecorded) as exc:   # a 5xx would make the SDK poll for good
+                return _error(404, str(exc), path)
+        return resp
+
+    async def _drop_failed(self, model_id: str, engine: EngineRow) -> None:
+        """Drop the row of a create that failed on this start of the engine. A later start knows nothing of that create, and a
+        resend may have made the model there under the same id."""
+        self.registry.refresh()
+        now = self.registry.get(engine.name)
+        if now is not None and now.start != engine.start:
+            logger.warning("Engine %s started again: the row of the failed create of %s stays", engine.name, model_id)
+            return
+        await self.store.remove_failed(model_id, engine.name)
+
+    async def _add_sampler(self, created: SamplerCreated, engine: EngineRow) -> None:
+        """Record an ephemeral sampler before the SDK learns its id. The save is done, so a state server that is away costs the
+        client a wait, never the save: past SAMPLER_RECORD_S its last error is raised, and the SDK polls again."""
+        last: Exception = StateUnavailable("no answer")
+        try:
+            async with asyncio.timeout(SAMPLER_RECORD_S):   # one call to a server that hangs may outlast it alone
+                while True:
+                    try:
+                        session_id = await self.store.session_of_model(created.model_id)
+                        if session_id is None:
+                            raise ModelNotRecorded(f"Model {created.model_id} is gone, and its sampler {created.sampler_id} with it")
+                        await self.store.add_sampler(Sampler(
+                            created.sampler_id, session_id, created.model_id, created.base_model, created.model_path,
+                            created.pinned_version, engine.start))
+                        return
+                    except (StateUnavailable, StateRefused) as exc:
+                        last = exc
+                        logger.warning("Sampler %s is not recorded yet: %s", created.sampler_id, exc)
+                    await asyncio.sleep(1.0)
+        except TimeoutError:
+            raise last from None
 
     async def _create(self, r: ModelRecord, engine: EngineRow, path: str,
                       send: Callable[[], Awaitable[EngineResponse]], client_left: ClientLeft) -> Union[EngineResponse, Reply]:
@@ -735,15 +821,6 @@ class EngineRegistration(BaseModel):
         return valid_engine_name(name)
 
 
-class SamplerCreated(BaseModel):
-    """POST /engines/<name>/samplers: an ephemeral sampler an engine minted (`RegisterClient.sampler_created`)."""
-    sampler_id: str
-    model_id: str
-    pinned_version: Optional[StrictInt]
-    model_path: Optional[str]
-    base_model: str   # a sampler without a base model is no sampler
-
-
 async def _send_reply(send, reply: Reply) -> None:
     await send({"type": "http.response.start", "status": reply.status, "headers": reply.headers})
     await send({"type": "http.response.body", "body": reply.body})
@@ -811,54 +888,12 @@ def control_face(registry: Registry, engines: Optional[EnginesTable]) -> FastAPI
 
 
 def gateway_control_face(registry: Registry, gateway: Gateway):
-    """The control listener: the registration routes, and the two that write the gateway's store:
-    `samplers` (an engine's ephemeral sampler, recorded before its future completes) and
-    `models/<id>` (a create that failed: the row goes)."""
+    """The control listener: the registration routes, for a caller that holds the API key."""
     app = control_face(registry, gateway.engines)
-
-    @app.exception_handler(StateUnavailable)
-    @app.exception_handler(StateRefused)
-    async def state_error(request: Request, exc: Exception):
-        return state_refusal(exc, request.scope["path"])
-
-    @app.exception_handler(SessionGone)
-    async def session_gone(request: Request, exc: SessionGone):
-        return _engine_error(request, 404, str(exc))
-
-    def registered(engine: str) -> bool:
-        """Whether `engine` is registered, re-reading the shared file on a miss: the engine may have
-        registered through another worker since this one's last refresh."""
-        if gateway.registry.get(engine) is None:
-            gateway.registry.refresh()
-        return gateway.registry.get(engine) is not None
-
-    @app.post("/engines/{engine}/samplers")
-    async def sampler_created(engine: str, sampler: SamplerCreated, request: Request):
-        """The gateway records the sampler under its model's session so sampling requests can name it."""
-        gateway.registry.refresh()   # this worker may still hold the row of the engine's last start
-        maker = gateway.registry.get(engine)
-        if maker is None:
-            return _engine_error(request, 404, f"engine {engine!r} is not registered")
-        session_id = await gateway.store.session_of_model(sampler.model_id)
-        if session_id is None:
-            return _engine_error(request, 404, f"model {sampler.model_id!r} is not recorded under any session")
-        row = Sampler(sampler.sampler_id, session_id, sampler.model_id, sampler.base_model, sampler.model_path,
-                      sampler.pinned_version, maker.start)
-        await gateway.store.add_sampler(row)
-        gateway.samplers.put(row)
-        return {"session_id": session_id}
-
-    @app.delete("/engines/{engine}/models/{model_id}")
-    async def model_failed(engine: str, model_id: str, request: Request):
-        """A create the gateway recorded for this engine failed there: the row goes. Only the engine
-        the row names drops it, also one this gateway holds no registration of. 404: no row names the model on that engine."""
-        if not await gateway.store.remove_failed(model_id, engine):
-            return _engine_error(request, 404, f"model {model_id!r} is not recorded on engine {engine!r}")
-        return Response(status_code=204)
 
     async def keyed(scope, receive, send) -> None:
         # an engine holds the same API key as its SDK clients; without it nobody registers,
-        # unregisters or records anything here, whatever the socket's permissions
+        # or unregisters anything here, whatever the socket's permissions
         if not gateway.decider.key_valid(scope["headers"]):
             await _send_reply(send, _error(401, "an engine request needs the API key", scope["path"]))
             return

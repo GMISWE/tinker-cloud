@@ -7,6 +7,7 @@ Thin HTTP layer for:
 3. No business logic - just storage access
 """
 import asyncio
+import json
 import logging
 import time
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -30,6 +31,7 @@ from ..core.dependencies import (
     get_sample_futures,
 )
 from ..core.task_manager import TaskManager
+from ..utils.helpers import CREATE_FAILED_HEADER, SAMPLER_CREATED_HEADER
 from ..proto import PROTO_CONTENT_TYPE
 from ..proto.response_conv import (
     FORWARD_BACKWARD_OPERATIONS, PROTO_RESULT_OPERATIONS, forward_backward_json,
@@ -142,7 +144,8 @@ async def retrieve_future(
         raise HTTPException(status_code=404, detail=f"Future {request_id} not found")
 
     async def _respond(fut: Dict[str, Any]):
-        """Terminal-status dispatch (completed -> 200, failed -> 400)."""
+        """Terminal-status dispatch (completed -> 200, failed -> 400), with what the gateway records on the way in a header."""
+        news = {CREATE_FAILED_HEADER: fut["model_id"]} if fut["create_failed"] else {}
         if fut["status"] == "completed":
             if request_id in poll_tracking:
                 stats = poll_tracking.pop(request_id)
@@ -151,6 +154,9 @@ async def retrieve_future(
                     f"[retrieve_future] {request_id} completed: "
                     f"{stats['count']} polls over {duration:.2f}s"
                 )
+            if fut["operation"] == "save_weights_for_sampler" and "sampler_created" in fut["result"]:
+                body = {key: value for key, value in fut["result"].items() if key != "sampler_created"}
+                return JSONResponse(body, headers={SAMPLER_CREATED_HEADER: json.dumps(fut["result"]["sampler_created"])})
             return await _completed_response(fut, accept)
 
         if request_id in poll_tracking:
@@ -163,7 +169,7 @@ async def retrieve_future(
         result = fut.get("result")
         if isinstance(result, dict) and "category" in result:
             # a failed model's request (core/model_state.py): Tinker's RequestFailedResponse with 200
-            return JSONResponse(content=result)
+            return JSONResponse(content=result, headers=news)
         # Extract error message
         error = None
         if result and isinstance(result, dict) and "error" in result:
@@ -173,7 +179,7 @@ async def retrieve_future(
         # Terminal failure -> 4xx: the SDK treats 408 and all 5xx as
         # retryable, so 500 here turns a dead op into an infinite client
         # poll loop (observed 2026-07-31, G6 blocker probe).
-        raise HTTPException(status_code=400, detail=error or "Operation failed")
+        raise HTTPException(status_code=400, detail=error or "Operation failed", headers=news)
 
     if future["status"] != "pending":
         return await _respond(future)

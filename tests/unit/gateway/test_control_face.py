@@ -1,17 +1,14 @@
-"""The control face at its boundary: the registered name is one an id can hold; a failed create's row goes
-only at its own engine's report, and a sampler is recorded, whichever worker hears it; a registry file another
-worker holds is 503, not 500; `open_shared` leaves no file half open."""
+"""The control face at its boundary: the registered name is one an id can hold; a registry file another worker
+holds is 503, not 500; `open_shared` leaves no file half open."""
 import sqlite3
 
 import httpx
 
-from training.gateway.app import build_faces, control_face
-from .sync_store import SessionStore
+from training.gateway.app import control_face
 from training.gateway.registry import Registry
 
-from .support import API_KEY, Harness, config, run, serve_uds
+from .support import run
 from .test_registry import GONE, ROW, TABLE
-from .test_registry_models import _create
 
 
 def _engines(registry: Registry) -> httpx.AsyncClient:
@@ -27,29 +24,6 @@ def test_a_name_an_id_cannot_hold_is_refused_at_registration():
                 assert (await c.post("/engines/register", json={**ROW, "name": name})).status_code == 422, name
             assert registry.rows() == []
             assert (await c.post("/engines/register", json=ROW)).status_code == 200
-    run(main())
-
-
-def test_a_failed_create_is_dropped_only_by_the_engine_its_row_names(tmp_path):
-    """Catches `model_failed` deleting any model for any caller: an unregistered engine, or a registered one
-    that is not the row's, gets 404 and the row stays."""
-    async def main():
-        h = Harness(str(tmp_path))
-        try:
-            async with serve_uds(h.engine, h.engine_socket):
-                await h.register()
-                sid = await h.create_session()
-                model_id = (await h.post_json("/api/v1/create_model", _create(sid))).json()["model_id"]
-                assert (await h.control.delete(f"/engines/other/models/{model_id}")).status_code == 404
-                h.store.add_model(sid, "model_other_0123456789abcdef", 1, "fake/tiny", "other")   # another engine's row
-                assert (await h.control.delete("/engines/fake/models/model_other_0123456789abcdef")).status_code == 404
-                runs = (await h.get(f"/api/v1/sessions/{sid}")).json()["training_run_ids"]
-                assert runs == [model_id, "model_other_0123456789abcdef"]
-                assert (await h.control.delete(f"/engines/fake/models/{model_id}")).status_code == 204
-                runs = (await h.get(f"/api/v1/sessions/{sid}")).json()["training_run_ids"]
-                assert runs == ["model_other_0123456789abcdef"]
-        finally:
-            await h.close()
     run(main())
 
 
@@ -74,40 +48,3 @@ def test_a_registry_file_another_worker_holds_is_503(tmp_path):
             assert (await c.post("/engines/fake/heartbeat")).status_code == 200
         registry.close()
     run(main())
-
-
-def test_a_failed_create_reported_to_a_worker_that_has_not_refreshed_is_dropped(tmp_path):
-    """Catches `model_failed` answering from a stale cache: the engine registered through worker A and
-    reports to worker B before B's next refresh; B's 404 reads as "already dropped" to the engine, so the
-    row would stay."""
-    async def main():
-        stale = Registry(tmp_path / "engines.db")   # worker B: read the file before the registration
-        Registry(tmp_path / "engines.db").register(**ROW)   # worker A
-        faces = build_faces(config(), stale)
-        sid = SessionStore().create_session([], {}, "test", None)
-        SessionStore().add_model(sid, "model_fake_0123456789abcdef", 0, "fake/tiny", "fake")
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=faces.control), base_url="http://gateway",
-                                     headers={"X-API-Key": API_KEY}) as c:
-            assert (await c.delete("/engines/fake/models/model_fake_0123456789abcdef")).status_code == 204
-        assert SessionStore().session_of_model("model_fake_0123456789abcdef") is None
-    run(main())
-
-
-def test_a_sampler_reported_to_a_worker_that_has_not_refreshed_is_recorded(tmp_path):
-    """Catches `sampler_created` answering from a stale cache: the engine registered through worker A and
-    reports its sampler to worker B before B's next refresh; B's 404 fails the engine's sampler creation."""
-    async def main():
-        stale = Registry(tmp_path / "engines.db")   # worker B: read the file before the registration
-        Registry(tmp_path / "engines.db").register(**ROW)   # worker A
-        faces = build_faces(config(), stale)
-        sid = SessionStore().create_session([], {}, "test", None)
-        SessionStore().add_model(sid, "model_fake_0123456789abcdef", 0, "fake/tiny", "fake")
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=faces.control), base_url="http://gateway",
-                                     headers={"X-API-Key": API_KEY}) as c:
-            r = await c.post("/engines/fake/samplers", json={
-                "sampler_id": "sampler_fake_0123456789abcdef", "model_id": "model_fake_0123456789abcdef",
-                "pinned_version": None, "model_path": None, "base_model": "fake/tiny"})
-        assert (r.status_code, r.json()) == (200, {"session_id": sid}), r.text
-    run(main())
-
-

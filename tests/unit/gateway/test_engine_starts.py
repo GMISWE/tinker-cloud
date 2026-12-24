@@ -27,21 +27,6 @@ def test_a_request_on_a_replaced_row_does_not_keep_later_ones_from_the_new_start
     run(main())
 
 
-def test_a_failed_create_is_dropped_by_a_gateway_that_lost_its_registry(tmp_path):
-    """Catches a 404 for "engine is not registered": the engine reads it as "no such row", and the row stays."""
-    async def main():
-        h = Harness(str(tmp_path))
-        try:
-            sid = await h.create_session()
-            h.store.add_model(sid, "model_fake_0123456789abcdef", 0, "fake/tiny", "fake")
-            assert h.registry.rows() == []
-            assert (await h.control.delete("/engines/fake/models/model_fake_0123456789abcdef")).status_code == 204
-            assert h.store.session_of_model("model_fake_0123456789abcdef") is None
-        finally:
-            await h.close()
-    run(main())
-
-
 def test_a_load_an_engine_refused_does_not_name_it_the_models(tmp_path):
     """Catches the row of a model whose engine died moved to one that refuses it: the engine that makes it next is up, and
     its requests go to the other."""

@@ -25,7 +25,6 @@ def test_the_engines_listener_refuses_a_request_without_the_api_key():
                 assert (await c.get("/engines", headers=headers)).status_code == 401
                 assert (await c.post("/engines/fake/heartbeat", headers=headers)).status_code == 401
                 assert (await c.delete("/engines/fake", headers=headers)).status_code == 401
-                assert (await c.delete("/engines/fake/models/m", headers=headers)).status_code == 401
             ok = {"X-API-Key": API_KEY}
             r = await c.post("/engines/register", json=ROW, headers=ok)
             assert r.status_code == 200, r.text

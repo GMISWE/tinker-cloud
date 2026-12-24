@@ -43,8 +43,6 @@ def create_app(config: TrainingConfig) -> FastAPI:
     # Store config/runtime scaffolding for later use
     application.state.config = config
     application.state.runtime = TrainingRuntimeState()
-    # the engine's client to its gateway (register, heartbeat, samplers); None until the entry point sets it
-    application.state.gateway_client = None
     # ids carry the engine name; the single process is the engine named after its backend
     cfg: TrainingConfig = application.state.config
     set_engine_name(cfg.engine.name if cfg.engine.name is not None else cfg.backend.backend_type)
