@@ -3,7 +3,7 @@
 `backend_overrides` keys that are not fields here are deep-merged into the
 NeMo RL MasterConfig dict by the argument builder (raw config overrides).
 """
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Literal, Optional, Tuple
 
 from pydantic import Field, model_validator
 
@@ -29,6 +29,8 @@ class NemoRLConfig(EnvConfig):
     refit_buffer_memory_ratio: float = Field(0.3, description="Share of free GPU memory for the IPC refit buffer")
     vllm_max_connections: Optional[int] = Field(None, description="Concurrent connections per vLLM worker server; None = unbounded (engine queue)")
     vllm_max_logprobs: int = Field(20, ge=1, description="vLLM max_logprobs: cap on topk_sample_logprobs / topk_prompt_logprobs per request")
+    sampler: Literal["vllm", "megatron"] = Field("vllm", description="Engine that samples. megatron: Megatron's own, on the trainer's GPUs in batch-invariant mode, so at temperature 1 without top-p or top-k a sampled logprob has the trainer's bits; serves no stop strings and no top-k logprobs; needs megatron=True")
+    megatron_kv_cache_gb: int = Field(10, ge=1, description="KV cache of the megatron sampler on each GPU, in GiB")
     # specs/021: vLLM either shares the training GPUs (sleeps during training,
     # IPC refit) or owns `inference_gpus` of create_model's num_gpus (NCCL refit).
     colocated: bool = Field(True, description="vLLM shares the training GPUs; False = separate inference GPUs")
@@ -54,6 +56,8 @@ class NemoRLConfig(EnvConfig):
         "refit_buffer_memory_ratio": "NRL_REFIT_BUFFER_MEMORY_RATIO",
         "vllm_max_connections": "TINKERCLOUD_VLLM_MAX_CONNECTIONS",
         "vllm_max_logprobs": "NEMORL_VLLM_MAX_LOGPROBS",
+        "sampler": "NEMORL_SAMPLER",
+        "megatron_kv_cache_gb": "NEMORL_MEGATRON_KV_CACHE_GB",
         "colocated": "NEMORL_COLOCATED",
         "inference_gpus": "NEMORL_INFERENCE_GPUS",
         "inference_tp": "NEMORL_INFERENCE_TP",
@@ -93,6 +97,20 @@ class NemoRLConfig(EnvConfig):
             raise ValueError(
                 f"inference_gpus={self.inference_gpus} is not a multiple of inference_tp={self.split_inference_tp}"
             )
+        return self
+
+    @model_validator(mode="after")
+    def _check_sampler(self) -> "NemoRLConfig":
+        if self.sampler == "megatron":
+            wrong = [text for bad, text in (
+                (not self.megatron, "megatron=True"),
+                (not self.colocated, "colocated=True"),
+                (self.staleness_k > 0, "staleness_k=0 (it samples the trainer's own weights)"),
+                (self.inference_tp is not None, "inference_tp unset (it has the trainer's layout)"),
+                (self.megatron_logprob_chunk_size is not None, "megatron_logprob_chunk_size unset"),
+            ) if bad]
+            if wrong:
+                raise ValueError(f"sampler=megatron needs {', '.join(wrong)}")
         return self
 
     @classmethod

@@ -14,6 +14,7 @@ stop_reason "length"; max_tokens 8192 accepted (the old 4096 cap is gone); missi
 -> 422; prompt + max_tokens past the context -> 400 with the typed message;
 len(tokens) == len(logprobs) everywhere; the stop string is completed by the last token
 (S4); compute_logprobs is complete, also for a prompt sharing a prefix with an earlier one (S9).
+On a server whose sampler takes no stop strings, --stop-strings-refused checks for a 400 in place of the string stop.
 """
 import argparse
 import json
@@ -28,7 +29,7 @@ from tinker import types
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from gates.drivers.sdk import SDKDriver  # noqa: E402
 
-OUT = {"checks": [], "backend": None, "model_id": None}
+OUT = {"checks": [], "ran_to_the_end": False, "backend": None, "model_id": None}
 
 
 def check(name, ok, detail=""):
@@ -41,6 +42,7 @@ def main():
     ap.add_argument("--base-model", required=True)
     ap.add_argument("--rank", type=int, default=32)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--stop-strings-refused", action="store_true", help="the sampler answers a stop string with a 400")
     a = ap.parse_args()
 
     drv = SDKDriver()
@@ -55,7 +57,7 @@ def main():
     OUT["backend"] = requests.get(drv.base_url + "/health", timeout=10).json()
     print(f"model {tc.model_id} booted in {time.time() - t0:.0f}s", flush=True)
     try:
-        sc = tc.save_weights_and_get_sampling_client()
+        sc = tc.save_weights_and_get_sampling_client().result()
 
         def sample(on=prompt, **kw):
             return sc.sample(prompt=on, num_samples=1, sampling_params=types.SamplingParams(**kw)).result()
@@ -81,7 +83,13 @@ def main():
         text = tok.decode(base.tokens)
         mid = len(text) // 2
         ss = text[mid:mid + 5]
-        if ss.strip() and ss in text:
+        if a.stop_strings_refused:
+            try:
+                sample(max_tokens=40, seed=7, temperature=0.0, stop=["."])
+                check("string stop -> 400", False, "request accepted")
+            except Exception as e:  # noqa: BLE001
+                check("string stop -> 400", "400" in str(e) and "stop sequences" in str(e), str(e)[:220])
+        elif ss.strip() and ss in text:
             sst = sample(max_tokens=40, seed=7, temperature=0.0, stop=[ss]).sequences[0]
             dec = tok.decode(sst.tokens)
             check("string stop: stop_reason", sst.stop_reason == "stop", f"stop_reason={sst.stop_reason} stop={ss!r}")
@@ -160,11 +168,12 @@ def main():
                 fit = sample(max_tokens=ctx - len(prompt_ids), seed=1, temperature=1.0,
                              stop=[stop_id] if len(f.tokens) >= 6 else None).sequences[0]
                 check("context-exact fit accepted", True, f"returned {len(fit.tokens)} tokens, stop={fit.stop_reason}")
+        OUT["ran_to_the_end"] = True
     finally:
         ok = drv.delete_model(tc.model_id)
         OUT["deleted"] = ok
         print(f"delete_model {tc.model_id}: {ok}", flush=True)
-        OUT["all_ok"] = all(c["ok"] for c in OUT["checks"])
+        OUT["all_ok"] = OUT["ran_to_the_end"] and all(c["ok"] for c in OUT["checks"])
         with open(a.out, "w") as fh:
             json.dump(OUT, fh, indent=2)
         print(f"ALL_OK={OUT['all_ok']} -> {a.out}", flush=True)

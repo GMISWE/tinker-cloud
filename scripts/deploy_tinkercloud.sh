@@ -617,7 +617,7 @@ if [ "$PROFILE" = nemo_rl ]; then
   fi
   # the setup fetches this commit in the target: a commit that was never pushed must fail before the server stops
   EX "d=\$(mktemp -d) && git init -q --bare \$d && git -C \$d fetch -q --depth 1 --filter=tree:0 '$RL_REPO' $RL_COMMIT; rc=\$?; rm -rf \$d; exit \$rc" || {
-    echo "ERROR: the target could not fetch RL commit $RL_COMMIT from $RL_REPO; push it, or name its repository in RL_REPO"; exit 1; }
+    echo "ERROR: the target could not fetch RL commit $RL_COMMIT from $RL_REPO; push it, name its repository in RL_REPO, or leave the change uncommitted: a dev deploy carries it"; exit 1; }
 fi
 
 # --- 4. in-container setup ---------------------------------------------------

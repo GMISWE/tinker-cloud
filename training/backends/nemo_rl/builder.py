@@ -311,9 +311,9 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
         # Megatron path — LoRA attaches to the FUSED linear_qkv/linear_fc1
         # modules, the other side of the lowering partition. Explicit opt-in
         # (NEMORL_MEGATRON=1); default path is unchanged. The client's lr
-        # reaches the optimizer per step through the worker's set_learning_rate,
-        # which pins each group's max/min lr: the scheduler is constant with no
-        # warmup and its lr is a placeholder, as on the DTensor path.
+        # reaches the optimizer before every step through the worker's
+        # set_learning_rate, which holds for that step: the scheduler is constant
+        # with no warmup and its lr is a placeholder, as on the DTensor path.
         num_experts = _num_experts(raw_config)
         if self.cfg.megatron_ep > 1:
             if not self.cfg.megatron:
@@ -398,8 +398,8 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
                 "apply_rope_fusion": True,
                 "bias_activation_fusion": True,
                 "defer_fp32_logits": self.cfg.megatron_logprob_chunk_size is not None,
-                # Megatron-Bridge's scheduler takes its decay horizon from it when
-                # lr_decay_iters is None (training/config.py:1502) and needs it > 0;
+                # Megatron-LM's scheduler takes its decay horizon from it when
+                # lr_decay_iters is None (training/config/container.py) and needs it > 0;
                 # the constant schedule here makes the value itself inert
                 "train_iters": 1_000_000,
                 "peft": meg_peft,
@@ -442,7 +442,16 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
                 },
             }
 
-        if num_experts:
+        if self.cfg.sampler == "megatron":
+            if is_vlm:   # it needs an inference wrapper of its own, and positions no test has compared
+                raise ValueError(f"sampler=megatron serves text models only, and {base_model!r} is a "
+                                 "vision-language model")
+            uncounted = [] if num_experts else [k for k, v in {**raw_config, **text_config(raw_config)}.items() if "expert" in k and v]
+            if uncounted:
+                raise ValueError(f"sampler=megatron cannot set up {base_model!r}: its config.json declares experts "
+                                 f"({', '.join(uncounted)}) but no top-level num_experts or num_local_experts")
+            _sample_on_megatron(policy_config, max_seq_len, num_experts, self.cfg.megatron_kv_cache_gb)
+        elif num_experts:
             # vLLM 0.20's default MoE backend does not take a refit
             # (NeMo RL recipes/llm/grpo-gptoss-20b-8n8g-megatron.yaml)
             policy_config["generation"]["vllm_kwargs"]["moe_backend"] = "triton"
@@ -501,6 +510,44 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
         )
 
         return config_dict, hf_path
+
+
+def _sample_on_megatron(policy_config: Dict[str, Any], max_seq_len: int, num_experts: int, kv_cache_gb: int) -> None:
+    """Megatron's engine samples, and training and sampling run the same batch-invariant kernels, so a sampled
+    logprob has the bits the trainer computes. A dense model samples on the trainer's own weights. A model with
+    experts gets a second copy for inference: the training model's expert dispatcher cannot run in a CUDA graph."""
+    megatron = policy_config["megatron_cfg"]
+    if num_experts and megatron["tensor_model_parallel_size"] > 1:
+        raise ValueError("sampler=megatron serves a model with experts at tensor_parallel_size=1 only: "
+                         "the expert layers for inference take no LoRA above it")
+    megatron.update(
+        batch_invariant_mode=True, batch_invariant_backend="te_native", batch_invariant_collective="ordered",
+        attention_backend="flash", flash_attention_version=4, moe_permute_fusion=False)
+    megatron["env_vars"] = {**megatron["env_vars"], "CUBLASLT_WORKSPACE_SIZE": "0"}
+    policy_config["make_sequence_length_divisible_by"] = 64
+    generation = policy_config["generation"]
+    del generation["vllm_cfg"], generation["vllm_kwargs"]
+    generation.update(backend="megatron", ignore_eos=False, refit_transport="mcore" if num_experts else None)
+    generation["mcore_generation_config"] = {
+        "expose_http_server": True, "parsers": [], "max_model_len": max_seq_len,
+        "buffer_size_gb": kv_cache_gb, "block_size_tokens": 256, "max_tokens": 2048 if num_experts else 8192,
+        "max_requests": 1024,   # unset, it grows with the KV cache and may not pass max_tokens
+        # a prompt, or an evicted request's prompt and tokens, may be longer than one step's max_tokens
+        "kv_cache_management_mode": "recompute", "enable_chunked_prefill": True, "enable_prefix_caching": False,
+        "num_cuda_graphs": -1, "cuda_graph_impl": "local", "inference_cuda_graph_scope": "block",
+        "use_cuda_graphs_for_non_decode_steps": True, "async_sched_mode": "async",
+        # every logit: a request may ask for its prompt's logprobs
+        "materialize_only_last_token_logits": False,
+        # at temperature T the logprob is the tempered distribution's
+        "logprobs_mode": "processed_logprobs",
+        "sampling_backend": "torch",   # flashinfer refuses a request with a seed
+        "num_speculative_tokens": 0, "refit_backend": None, "refit_execution_batch_bytes": None,
+    }
+    if num_experts:
+        megatron["moe_router_dtype"] = "fp32"   # the inference kernels route in fp32
+        generation["mcore_generation_config"].update(
+            transformer_impl="inference_optimized", moe_router_dtype="fp32",
+            inference_grouped_gemm_backend="torch", refit_backend="nccl")
 
 
 def _num_experts(raw_config: Dict[str, Any]) -> int:

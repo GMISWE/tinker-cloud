@@ -35,12 +35,12 @@ def vllm_seed(seed: int) -> int:
     return seed % 2**62
 
 
-def _unclamp(value: float) -> float:
+def unclamp(value: float) -> float:
     return -math.inf if value <= CLAMPED_LOGPROB else float(value)
 
 
 def _topk_row(entries: List[Dict[str, Any]]) -> List[Tuple[int, float]]:
-    return [(int(e["token"]), _unclamp(e["logprob"])) for e in entries]
+    return [(int(e["token"]), unclamp(e["logprob"])) for e in entries]
 
 class VllmGenerateClient:
     """The generate codec for one worker URL; `backend` names the caller in errors."""
@@ -147,7 +147,7 @@ class VllmGenerateClient:
                     backend=self.backend, operation="sample",
                 )
             content = choice["logprobs"]["content"]
-            logprobs = [_unclamp(e["logprob"]) for e in content]
+            logprobs = [unclamp(e["logprob"]) for e in content]
             if len(logprobs) != len(tokens):
                 raise BackendError(
                     f"vLLM worker {self.base_url} returned {len(tokens)} tokens but "
@@ -173,7 +173,7 @@ class VllmGenerateClient:
                     f"{None if entries is None else len(entries)} of {len(token_ids)} prompt tokens",
                     backend=self.backend, operation="compute_logprobs",
                 )
-            prompt_lp = [None] + [_unclamp(v) for v in entries[1:]]
+            prompt_lp = [None] + [unclamp(v) for v in entries[1:]]
         prompt_topk: Optional[List[Optional[List[Tuple[int, float]]]]] = None
         if topk_prompt_logprobs:
             top_entries = body["prompt_top_logprobs"] if "prompt_top_logprobs" in body else None
