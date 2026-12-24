@@ -95,7 +95,9 @@ if redis.call('EXISTS', KEYS[1]) == 1 and redis.call('HEXISTS', KEYS[1], 'finish
 end
 """
 
+# the first call for a sampler stands: a repeated one changes neither its place in the session nor the engine it follows
 _ADD_SAMPLER = _NOW + """
+if redis.call('EXISTS', KEYS[1]) == 1 then return 1 end
 if redis.call('EXISTS', 'session:{' .. ARGV[1] .. '}') == 0 then return 0 end
 redis.call('HSET', KEYS[1], unpack(ARGV, 3))
 redis.call('ZADD', 'session_samplers:{' .. ARGV[1] .. '}', now_text, ARGV[2])

@@ -29,7 +29,9 @@ deploy starts beside it with `scripts/lib/state_server.sh`: data and unix socket
 `MAC_DIR/data/state`). A redeploy and `scripts/pod_rotate_server.sh` leave it running, and restart it only when another
 version of Valkey is installed; its data stays. The first release that keeps the
 sessions here starts with none: restart every engine with the gateway, or the models of the old sessions keep their GPU
-memory. It holds at most 1 GiB and refuses a write past that. Two state servers
+memory. An engine and a gateway of different releases do not work together: `save_weights_and_get_sampling_client` fails
+or returns a sampler the gateway does not know, so an upgrade restarts both.
+It holds at most 1 GiB and refuses a write past that. Two state servers
 on one directory destroy the data. On Slurm the directory is in `data_dir`, which nodes may share: the deploy refuses a
 `POD` that has a job, and of two deploys of one `POD` started together the second's job waits for the first's to end;
 its deploy gives up after 10 minutes. A job's state server ends with the job. A Linux target must be x86_64: Valkey and the client package have no Linux arm64 build.

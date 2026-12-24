@@ -2,17 +2,15 @@
 answered with the first one's future, while that create is held in the queue and after it has run, and the
 backend creates the model once; another load naming the model is refused."""
 import sqlite3
-import threading
-import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from tests.datums import ce_datum
+from training.utils.helpers import CREATE_FAILED_HEADER
 
 from .support import SOURCE, done as _done, engine as _engine, own_dir, traced
-from .support import GatewayStub
 
 
 def _creates(tmp):
@@ -49,35 +47,18 @@ def test_a_retried_create_via_load_is_the_first_requests_future(tmp_path):
     assert _creates(tmp_path) == [SOURCE, "s:train:1"]
 
 
-def test_a_resend_with_the_failed_create_report_in_flight_reports_too(tmp_path):
-    """The failed create is marked on its future before it is reported. A resend that arrives while the
-    first report's answer is still on its way (the gateway already dropped the row, the resend recorded
-    it again, the future is still pending) reports too, so the row goes again."""
-    gw_sock = tmp_path / "gw.sock"
-    gateway = GatewayStub(str(gw_sock))
-    threading.Thread(target=gateway.serve_forever, daemon=True).start()
-    try:
-        with _engine(tmp_path, gw_sock) as (c, path):
-            load = {"session_id": "s", "model_seq_id": 1, "path": path, "optimizer": False}
-            (tmp_path / "gate" / "s:train:1.fail").touch()
-            gateway.hold.set()
-            first = c.post("/api/v1/load_weights", json=load)
-            assert first.status_code == 200, first.text
-            deadline = time.time() + 30
-            while not gateway.reports and time.time() < deadline:
-                time.sleep(0.02)
-            assert gateway.reports == ["s:train:1"]   # reported; its answer held
-            retry = c.post("/api/v1/load_weights", json=load)
-            assert retry.status_code == 200 and retry.json() == first.json(), retry.text
-            assert gateway.reports == ["s:train:1", "s:train:1"]
-            gateway.released.set()
-            rid = first.json()["request_id"]
-            failed = c.post(f"/api/v1/retrieve_future/{rid}", json={"request_id": rid})
-            assert failed.status_code == 400 and "failed by" in failed.text, failed.text   # the create's own error
-    finally:
-        gateway.released.set()
-        gateway.shutdown()
-        gateway.server_close()
+def test_a_failed_create_via_load_is_named_to_the_gateway_on_its_poll_and_on_a_resend(tmp_path):
+    """Catches a row the resend recorded again and nothing drops."""
+    with _engine(tmp_path) as (c, path):
+        load = {"session_id": "s", "model_seq_id": 1, "path": path, "optimizer": False}
+        (tmp_path / "gate" / "s:train:1.fail").touch()
+        first = c.post("/api/v1/load_weights", json=load)
+        rid = first.json()["request_id"]
+        failed = c.post(f"/api/v1/retrieve_future/{rid}", json={"request_id": rid})
+        assert failed.status_code == 400 and "failed by" in failed.text, failed.text   # the create's own error
+        retry = c.post("/api/v1/load_weights", json=load)
+        assert retry.status_code == 200 and retry.json() == first.json(), retry.text
+        assert failed.headers[CREATE_FAILED_HEADER] == retry.headers[CREATE_FAILED_HEADER] == "s:train:1"
 
 
 def test_a_resend_after_a_cleanup_of_futures_is_still_the_first_request(tmp_path):

@@ -14,11 +14,10 @@ The gateway answers every read of a checkpoint (gateway/record_routes.py).
 import logging
 from typing import Dict, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Response
 
 from ..services.checkpoint_service import CheckpointService
 from ..services.model_service import ModelService
-from .models import report_create_failed
 from ..core.task_manager import TaskManager
 from ..core.dependencies import (
     verify_api_key_dep, 
@@ -45,11 +44,11 @@ from ..models.requests import (
 from ..models.responses import (
     CHECKPOINT_TYPES,
     AsyncOperationResponse,
+    SamplerCreated,
     SaveWeightsForSamplerResult,
 )
-from fastapi import Response
 from ..utils import generate_request_id
-from ..utils.helpers import create_via_load_id
+from ..utils.helpers import CREATE_FAILED_HEADER, create_via_load_id
 from ..core.model_state import serving_model
 
 logger = logging.getLogger(__name__)
@@ -111,7 +110,6 @@ async def save_weights(
 @router.post("/api/v1/save_weights_for_sampler", response_model=AsyncOperationResponse)
 async def save_weights_for_sampler(
     request: SaveWeightsForSamplerRequest,
-    http_request: Request,
     _: None = Depends(verify_api_key_dep),
     service: CheckpointService = Depends(get_checkpoint_service),
     task_manager: TaskManager = Depends(get_task_manager),
@@ -136,9 +134,7 @@ async def save_weights_for_sampler(
     if request.ephemeral and request.ttl_seconds is not None:
         raise HTTPException(status_code=400, detail="ttl_seconds is not valid for an ephemeral sampler save")
 
-    # Get base_model from training client (use None if missing, not empty string)
     client_info = training_clients[request.model_id]
-    base_model = client_info.get("base_model") or None
     options = CheckpointSaveOptions(
         ttl_seconds=request.ttl_seconds,
         overwrite=True,  # the sampler API has no overwrite control
@@ -152,23 +148,16 @@ async def save_weights_for_sampler(
                 model_id=request.model_id, request_id=request_id,
                 sampling_session_seq_id=request.sampling_session_seq_id,
                 options=options, training_clients=training_clients)
+            # A snapshot's weight version is pinned at save time so pinned logprob reads are not
+            # served from the live (refit-every-step) engine; an inflight one follows the live weights.
+            result["sampler_created"] = SamplerCreated(
+                sampler_id=result["sampling_session_id"], model_id=request.model_id, model_path=result["uri"],
+                pinned_version=None if inflight else client_info["backend_handle"].weight_version,
+                base_model=client_info["base_model"])
         else:
             result = await service.save_weights_for_sampler(
                 model_id=request.model_id, request_id=request_id, name=request.path or request.name,
                 options=options, training_clients=training_clients)
-
-        # An ephemeral sampler is the gateway's to route: it learns of it before the SDK does.
-        # A snapshot's weight version is pinned at save time so pinned logprob reads are not
-        # served from the live (refit-every-step) engine; an inflight one follows the live weights.
-        sampling_session_id = result.get("sampling_session_id")
-        gateway = http_request.app.state.gateway_client
-        if sampling_session_id and gateway is not None:   # None: an engine with no gateway, whose samplers nothing routes to
-            await gateway.sampler_created(
-                sampling_session_id, request.model_id,
-                None if inflight else client_info["backend_handle"].weight_version,
-                result["uri"], base_model,
-            )
-
         return SaveWeightsForSamplerResult(**result)
 
     # Create async task. A resend of an ephemeral save after a lost reply is the same request although its
@@ -233,7 +222,7 @@ async def save_weights_external(
 @router.post("/api/v1/load_weights", response_model=AsyncOperationResponse)
 async def load_weights(
     request: LoadWeightsRequest,
-    http_request: Request,
+    response: Response,
     _: None = Depends(verify_api_key_dep),
     service: CheckpointService = Depends(get_checkpoint_service),
     model_service: ModelService = Depends(get_model_service),
@@ -258,7 +247,7 @@ async def load_weights(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     if creates:
-        return await _create_via_load(request, http_request, service, model_service, task_manager, futures_storage,
+        return await _create_via_load(request, response, service, model_service, task_manager, futures_storage,
                                       training_clients, training_runs_metadata, store)
     assert request.model_id is not None  # creates() is False only with model_id set
     serving_model(training_clients, request.model_id)
@@ -304,7 +293,7 @@ CREATE_VIA_LOAD_SEQ_ID = 0
 
 async def _create_via_load(
     request: LoadWeightsRequest,
-    http_request: Request,
+    response: Response,
     service: CheckpointService,
     model_service: ModelService,
     task_manager: TaskManager,
@@ -333,8 +322,7 @@ async def _create_via_load(
         if model_id in training_clients or (first.status == "pending" and not first.create_failed):
             return AsyncOperationResponse(request_id=first.request_id, model_id=model_id)   # made, or on its way
         if first.create_failed:
-            # this resend recorded the model at the gateway again, so the row goes again
-            await report_create_failed(http_request, model_id)
+            response.headers[CREATE_FAILED_HEADER] = model_id   # this resend recorded the model at the gateway again
             return AsyncOperationResponse(request_id=first.request_id, model_id=model_id)
     if model_id in training_clients:
         raise HTTPException(status_code=400, detail=f"Model {model_id} already exists: create-via-load creates it")
@@ -379,10 +367,8 @@ async def _create_via_load(
                 user_metadata=request.user_metadata,
             )
         except Exception:
-            # the gateway recorded the model at submit; a create that fails is reported before the future
-            # is, and marked first, so a resend that arrives while the report is on its way reports too
+            # the gateway recorded the model at submit: the answer to a poll of this future tells it to drop the row
             futures_storage.mark_create_failed(request_id)
-            await report_create_failed(http_request, model_id)
             raise
         return await service.load_weights(
             model_id=model_id, request_id=request_id, ref=ref, optimizer=request.optimizer,
