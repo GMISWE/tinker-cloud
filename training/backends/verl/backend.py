@@ -43,6 +43,7 @@ from ..common.errors import NonFiniteGradNorm
 from ..common.importance_ratio import CLAMPED_POSITIONS
 from ..common.scheduler import GroupScheduler, PassKey, one_at_a_time, pass_key
 from ..common.sampling.eos import ignores_eos
+from ..common.sampling.vllm_client import vllm_seed
 from ..base import BackendError, BackendHandle, SampleRequestError, TrainingBackend, UnsupportedFeatureError
 from ...utils.model_config import read_raw_hf_config
 from ..objectives import classification_spec
@@ -960,7 +961,7 @@ def _to_vllm_sampling_params(sampling_params: Optional[Dict[str, Any]]) -> Dict[
     if sp.get("stop_token_ids"):
         out["stop_token_ids"] = [int(t) for t in sp["stop_token_ids"]]
     if sp.get("seed") is not None:
-        out["seed"] = int(sp["seed"])
+        out["seed"] = vllm_seed(int(sp["seed"]))
     return out
 
 
