@@ -89,8 +89,9 @@ Releases older than 0.37.0 were not run for this reading.
 | `optim_step`, AdamW | ✅ at the server's clip, betas, eps and weight decay only | ✅ | ✅ | ✅ | ✅ | ✅ |
 | `optim_step`, Dimuon | ⛔ | ⛔ | ⛔ | ✅ a stand-in: the algorithm is unpublished | ⛔ | ✅ |
 
-`stable_reinforce` is refused because Tinker has not published its objective. `custom` runs client-side: the
-server tells the SDK so.
+`stable_reinforce` is refused because Tinker has not published its objective, and so is the
+`record_stability_info=true` its sampling needs. A recipe that trains with it by default, such as `math_rl`, needs
+another loss: `loss_fn=importance_sampling`. `custom` runs client-side: the server tells the SDK so.
 
 ### Sampling
 
