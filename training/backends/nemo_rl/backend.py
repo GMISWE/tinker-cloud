@@ -9,17 +9,19 @@ import asyncio
 import enum
 import logging
 import math
+import time
 import weakref
 from contextlib import asynccontextmanager
 from pathlib import Path
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Coroutine, Dict, List, Optional, Union
 
 import httpx
 
 from ..base import BackendError, BackendHandle, ModelFailed, SampleRequestError, TrainingBackend
 from ..common.errors import NonFiniteGradNorm
+from ..common.lora import text_config
 from ..common.scheduler import GroupScheduler, PassKey, one_at_a_time, pass_key
 from ...utils.model_config import is_vlm_config, read_raw_hf_config
 from ..objectives import classification_spec
@@ -60,6 +62,11 @@ class NemoRLHandle(BackendHandle):
     cluster: Any = None              # RayVirtualCluster the trainer runs on
     inference_cluster: Any = None    # RayVirtualCluster vLLM runs on when not colocated (specs/021)
     train_dp: int = 1                # trainer data-parallel size, read back from the Policy
+    sampler: str = "vllm"            # NEMORL_SAMPLER at create: the engine behind policy_generation
+    vocab_size: Optional[int] = None  # the model's, set for the megatron sampler: a prompt's ids stay below it
+    engine_dead: bool = False        # Megatron's engine was seen dead; the model's failure is on its way
+    engine_failure: Optional["asyncio.Future[Any]"] = None   # the queued failure of a model whose engine died
+    engine_checked_at: float = 0.0   # time.monotonic() of the last look at it from a sample
     http_pool: Any = None            # the backend's HttpClientPool (refit routes on the split, D16)
     config: Dict = field(default_factory=dict)   # Full config dict
     tokenizer: Any = None            # HuggingFace tokenizer
@@ -94,7 +101,7 @@ class NemoRLHandle(BackendHandle):
     @property
     def admits_samples(self) -> bool:
         """The engine is up and serves: a sample may go to it at once."""
-        if self.failure is not None or self.draining:
+        if self.failure is not None or self.draining or self.engine_dead:
             return False
         return not self.colocated_inference or self.gpus is GpuHolder.ENGINE
 
@@ -204,6 +211,8 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
                     # vLLM max_model_len equals the policy's max_total_sequence_length
                     context_length=config_dict["policy"]["max_total_sequence_length"],
                     max_topk_logprobs=self.config.vllm_max_logprobs,
+                    sampler=self.config.sampler,
+                    vocab_size=text_config(raw_config)["vocab_size"] if self.config.sampler == "megatron" else None,
                     policy=policy,
                     policy_generation=policy_generation,
                     cluster=cluster,
@@ -620,6 +629,8 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
         reference) are served from NeMo RL's built-in frozen reference model.
         """
         from ..common.sampling.generation import sample_over_http
+        from ..common.sampling.megatron_client import MegatronGenerateClient
+        from ..common.sampling.vllm_client import VllmGenerateClient
 
         # BUG-015 routing: version-pinned logprob reads
         if prompt_logprobs and pinned_version is not None and pinned_version != handle.weight_version:
@@ -641,6 +652,11 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
                 "generation engine not initialized (debug_train_only mode?)",
                 backend="nemo_rl", operation="sample",
             )
+        if handle.sampler == "megatron":
+            assert handle.vocab_size is not None   # create_model sets it for this sampler
+            MegatronGenerateClient.refuse_unserved(
+                prompt_tokens, sampling_params or {}, handle.vocab_size,
+                topk_logprobs=max(topk_sample_logprobs, topk_prompt_logprobs), backend="nemo_rl")
         # Admitted to a ready engine and counted while it runs; a colocated
         # training op waits for the count to drain before it takes the engine.
         async with _sampling_slot(handle):
@@ -649,12 +665,14 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
             # exact; on the split layout a refit may land mid-sequence, so it
             # is a lower bound (tokens come from this version or newer).
             served_v = handle.generation_synced_version
-            result = await sample_over_http(
+            request = sample_over_http(
                 handle, self._http_pool, request_id, prompt_tokens, num_samples,
                 sampling_params or {}, prompt_logprobs,
                 topk_sample_logprobs=topk_sample_logprobs,
                 topk_prompt_logprobs=topk_prompt_logprobs,
+                client_class=MegatronGenerateClient if handle.sampler == "megatron" else VllmGenerateClient,
             )
+            result = await (_while_engine_lives(handle, request) if handle.sampler == "megatron" else request)
         latest_v = handle.weight_version
         # ver(S) monitor (A4): colocated, certify the served version against
         # the declared bound. On the split layout the span is the client's to
@@ -1083,6 +1101,104 @@ async def _drain_samples(handle: NemoRLHandle) -> None:
     await handle._samples_drained.wait()
 
 
+MEGATRON_ENGINE_CHECK_S = 10.0   # how long a dead engine can go unseen by the samples in flight
+# For an engine that dies inside a handover. A handover copies the weights between the CPU and the GPU at most; no
+# large model was timed (hypothesis).
+MEGATRON_ENGINE_TIMEOUT_S = 300.0
+
+
+ENGINE_DIED = "Megatron's engine has died; the log of its worker has the error that ended it"
+
+
+def _dead_engine_ranks(policy) -> List[int]:
+    """The policy workers whose Megatron engine has died: an error in it ends the thread it runs in, and leaves the
+    worker alive. Rank 0's engine also owns the process that routes every request. The worker offers no method that tells. It answers between two of its calls, so not in a pass.
+    `fn` goes by keyword: this process cannot import the worker's class, and Ray then gives a handle whose methods
+    take keywords only."""
+    import ray
+
+    def lives(worker) -> bool:
+        router = worker.dynamic_inference_engine.inference_coordinator_process   # None but on rank 0
+        return worker._inference_thread.is_alive() and (router is None or router.is_alive())
+
+    alive = ray.get([w.__ray_call__.remote(fn=lives)
+                     for w in policy.worker_group.workers], timeout=MEGATRON_ENGINE_TIMEOUT_S)
+    return [rank for rank, up in enumerate(alive) if not up]
+
+
+async def _check_engine(handle: NemoRLHandle) -> None:
+    """Raise when Megatron's engine has died on a worker, or a worker with it. The engine holds the GPUs, so no
+    pass runs."""
+    from ray.exceptions import RayError
+    if not handle.engine_dead:
+        try:
+            dead = await asyncio.to_thread(_dead_engine_ranks, handle.policy)
+        except RayError as e:   # a worker that is gone or does not answer
+            dead = _last_line(e)
+        if not dead:
+            return
+        logger.error("Megatron's engine of model %s died (ranks, or a worker's error): %s", handle.model_id, dead)
+        handle.engine_dead = True
+    raise RuntimeError(ENGINE_DIED)
+
+
+def _fail_behind_the_queue(handle: NemoRLHandle) -> None:
+    """Fail the model of a dead engine, in turn on its scheduler, once. The sample that calls this does not wait: a
+    pass ahead in the queue may wait for that sample to return, and it then fails the model itself."""
+    if handle.engine_failure is not None:
+        return
+
+    async def fail() -> None:
+        raise await _fail_model(handle, ENGINE_DIED, "sample")
+
+    handle.engine_failure = asyncio.ensure_future(handle.scheduler.submit_barrier(fail))
+    handle.engine_failure.add_done_callback(lambda done: done.cancelled() or done.exception())   # raised by design
+
+
+async def _check_engine_for_sample(handle: NemoRLHandle) -> None:
+    try:
+        await _check_engine(handle)
+    except RuntimeError as e:
+        _fail_behind_the_queue(handle)
+        raise BackendError(str(e), backend="nemo_rl", operation="sample") from e
+
+
+async def _while_engine_lives(handle: NemoRLHandle, request: Coroutine[Any, Any, Dict[str, Any]]) -> Dict[str, Any]:
+    """The answer to `request`, a sample in flight on Megatron's engine. The engine's HTTP server outlives the
+    engine and then never answers, so the wait looks at the engine too, once per interval for all samples."""
+    task = asyncio.ensure_future(request)
+    try:
+        while not (await asyncio.wait({task}, timeout=MEGATRON_ENGINE_CHECK_S))[0]:
+            if handle.engine_dead or time.monotonic() - handle.engine_checked_at >= MEGATRON_ENGINE_CHECK_S:
+                handle.engine_checked_at = time.monotonic()
+                await _check_engine_for_sample(handle)
+        try:
+            return task.result()
+        except SampleRequestError:
+            raise
+        except BackendError:   # a server that went with its worker refuses the connection at once
+            await _check_engine_for_sample(handle)
+            raise
+    finally:
+        if not task.done():   # the request is closed, so its generation aborted, before the sample stops counting
+            task.cancel()
+            await asyncio.wait({task})
+
+
+async def _call_engine(handle: NemoRLHandle, call, *args) -> None:
+    """Run a blocking sleep or wake of a colocated engine. Sent to a Megatron engine that has died it never returns.
+    This raises instead, and the caller fails the model, whose release kills the workers a call still waits for."""
+    if handle.sampler != "megatron":
+        await asyncio.to_thread(call, *args)
+        return
+    await _check_engine(handle)
+    try:
+        await asyncio.wait_for(asyncio.to_thread(call, *args), MEGATRON_ENGINE_TIMEOUT_S)
+    except TimeoutError as e:
+        raise RuntimeError(f"Megatron's engine did not answer within {MEGATRON_ENGINE_TIMEOUT_S:g} s; the log of its "
+                           "worker may have the error that ended it") from e
+
+
 async def _gpus_to_trainer(handle: NemoRLHandle, operation: str, reloaded: bool = False) -> None:
     """Give the GPUs to the trainer for an operation on the workers. Colocated: drain the samples, sleep the
     engine (vLLM neither queues nor rejects a request that arrives while it sleeps: it schedules it against
@@ -1103,7 +1219,7 @@ async def _gpus_to_trainer(handle: NemoRLHandle, operation: str, reloaded: bool 
                        and handle.policy_generation is not None)
         if take_engine:
             await _drain_samples(handle)
-            await asyncio.to_thread(_sleep, handle.policy_generation)
+            await _call_engine(handle, _sleep, handle.policy_generation)
         await asyncio.to_thread(handle.policy.prepare_for_training)
     except Exception as e:
         raise await _fail_model(handle, f"the trainer could not take the GPUs: {_last_line(e)}", operation) from e
@@ -1126,8 +1242,8 @@ async def _gpus_to_engine(handle: NemoRLHandle, operation: str, refit_to: Option
             await _refit(handle)
         elif handle.colocated_inference and handle.gpus is GpuHolder.TRAINER:
             pause = isinstance(handle.step, OpenStep) and handle.config["policy"]["megatron_cfg"]["enabled"]
-            await asyncio.to_thread(_pause_megatron_step if pause else _wake_generation_stale,
-                                    handle.policy, handle.policy_generation)
+            await _call_engine(handle, _pause_megatron_step if pause else _wake_generation_stale,
+                               handle.policy, handle.policy_generation)
     except Exception as e:
         raise await _fail_model(handle, f"the engine could not take the GPUs: {_last_line(e)}", operation) from e
     if refit_to is not None:
@@ -1144,6 +1260,9 @@ async def _refit(handle: NemoRLHandle) -> None:
     and the two racing on the engine core's ZMQ socket corrupted a frame and
     killed the core's input reader (D16)."""
     if handle.colocated_inference:
+        if handle.sampler == "megatron":
+            await _call_engine(handle, _wake_on_trained_weights, handle.policy, handle.policy_generation)
+            return
         await asyncio.to_thread(
             _refit_policy_generation,
             handle.policy,
@@ -1223,6 +1342,12 @@ def _init_nemo_rl_components(
     """
     import ray
     from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
+
+    if not debug_train_only and config_dict["policy"]["generation"]["backend"] == "megatron":
+        from nemo_rl.models.megatron.zero_train_gen_mismatch import validate_zero_train_gen_kl
+
+        # the workers check this too, once the GPUs are taken; here a layout it refuses fails at once, by name
+        validate_zero_train_gen_kl(config_dict["policy"], check_environment=False)
 
     cluster_config = config_dict["cluster"]
 
@@ -1406,8 +1531,13 @@ def _build_components(
     # The one number sharding and padding agree on (specs/021).
     train_dp = policy.sharding_annotations.get_axis_size("data_parallel")
 
+    if not debug_train_only and policy_config["generation"]["backend"] == "megatron":
+        from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
+
+        # The engine runs in the policy's workers and starts here, awake, with the policy's weights.
+        policy_generation = MegatronGeneration(config=policy_config, tokenizer=tokenizer, policy=policy)
     # Prepare refit info — needed for weight sync between policy and generation
-    if policy_generation is not None:
+    elif policy_generation is not None:
         if not colocated_inference:
             if inference_cluster is None:
                 raise RuntimeError("split layout requested but the config carries no inference cluster")
@@ -1507,7 +1637,13 @@ def _sleep(policy_generation) -> None:
 
 def _wake(policy_generation, **tags) -> None:
     if not policy_generation.prepare_for_generation(**tags):
-        raise RuntimeError("the vLLM engine did not wake (its workers' log has the cause)")
+        raise RuntimeError("the engine did not wake (its workers' log has the cause)")
+
+
+def _wake_on_trained_weights(policy, policy_generation) -> None:
+    """The Megatron engine serves the policy's own parameters, or copies them as it wakes."""
+    policy.offload_before_refit()
+    _wake(policy_generation)
 
 
 def _wake_generation_stale(policy, policy_generation) -> None:

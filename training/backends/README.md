@@ -35,6 +35,21 @@ rank, a single row:
 | `weights`       | `weights`, 0 on padding; the loss is `sum(weights * -logprob)`          |
 | (computed)      | `positions` restart at 0 at each datum; `padding_mask`; `used` tokens  |
 
+## Samplers (nemo_rl)
+
+`NEMORL_SAMPLER` picks the engine that samples:
+
+| | `vllm` (default) | `megatron` (needs `NEMORL_MEGATRON=1`) |
+|---|---|---|
+| weights | its own copy, refit after a step | the trainer's own parameters; a model with experts has a second copy |
+| kernels | its own | the trainer's, batch-invariant on both sides |
+| sampled logprob against `forward` | close | the same bits, at temperature 1 without top-p or top-k |
+| stop strings, top-k logprobs | served | refused with a 400 |
+| layout | colocated or split | colocated |
+| vision-language models | accepted | refused at create |
+
+`tests/gpu/test_nemo_rl_megatron_sampler.py` and `test_nemo_rl_megatron_sampler_moe.py` hold these.
+
 ## Optimizer state files (automodel)
 
 A training checkpoint root holds the interchange adapter (`hf_adapter/`) and the

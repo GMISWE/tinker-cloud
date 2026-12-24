@@ -52,10 +52,11 @@ async def sample_over_http(
     topk_sample_logprobs: int = 0,
     topk_prompt_logprobs: int = 0,
     model: Optional[str] = None,
+    client_class: Any = VllmGenerateClient,
 ) -> Dict[str, Any]:
     """`model`: the name the server knows the weights by, when it holds several (R14)."""
     url = next_leader_url(handle)
-    client = VllmGenerateClient(url, pool.for_url(url), handle.backend_type)
+    client = client_class(url, pool.for_url(url), handle.backend_type)
     out = await client.generate(
         token_ids=prompt_tokens,
         sampling_params=sampling_params,
