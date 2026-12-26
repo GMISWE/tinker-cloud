@@ -169,6 +169,7 @@ The tables below are generated from the config models: change a field's descript
 | `NRL_REFIT_BUFFER_MEMORY_RATIO` | `refit_buffer_memory_ratio` | `0.3` | Share of free GPU memory for the IPC refit buffer |
 | `TINKERCLOUD_VLLM_MAX_CONNECTIONS` | `vllm_max_connections` | unset | Concurrent connections per vLLM worker server; None = unbounded (engine queue) |
 | `NEMORL_VLLM_MAX_LOGPROBS` | `vllm_max_logprobs` | `20` | vLLM max_logprobs: cap on topk_sample_logprobs / topk_prompt_logprobs per request |
+| `NEMORL_VLLM_GPU_MEMORY_UTILIZATION` | `vllm_gpu_memory_utilization` | `0.6` | Share of each GPU's memory vLLM takes for weights and KV cache; colocated, the Megatron worker's frozen weights stay on the GPU beside it |
 | `NEMORL_SAMPLER` | `sampler` | `vllm` | Engine that samples. megatron: Megatron's own, on the trainer's GPUs in batch-invariant mode, so at temperature 1 without top-p or top-k a sampled logprob has the trainer's bits; serves no stop strings and no top-k logprobs; needs megatron=True |
 | `NEMORL_MEGATRON_KV_CACHE_GB` | `megatron_kv_cache_gb` | `10` | KV cache of the megatron sampler on each GPU, in GiB |
 | `NEMORL_COLOCATED` | `colocated` | `true` | vLLM shares the training GPUs; False = separate inference GPUs |
