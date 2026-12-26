@@ -36,11 +36,19 @@ def _post_proto(server, model_id: str, targets: np.ndarray, dtype: int):
 
 
 @pytest.mark.parametrize("path", ["forward_backward", "forward"])
-@pytest.mark.parametrize("bad", [-4, 2.5])
+@pytest.mark.parametrize("bad", [-4, 2.5, None])
 def test_a_json_target_that_is_not_a_token_id_is_400_naming_it(server, model, path, bad):
     r = _post_json(server, model, [4, bad, 6], path)
     assert r.status_code == 400, (r.status_code, r.text)
     assert f"loss_fn_inputs['target_tokens'] of datum 0 holds {bad!r}, not a token id" in r.json()["error"]
+
+
+@pytest.mark.parametrize("path", ["forward_backward", "forward"])
+def test_a_json_null_target_does_not_mask_a_later_bad_value(server, model, path):
+    """Returning None from _not_a_token_id to mean 'clean' returned 200 for null and stopped checking before -1."""
+    r = _post_json(server, model, [None, -1], path)
+    assert r.status_code == 400, (r.status_code, r.text)
+    assert r.json()["error"] == "loss_fn_inputs['target_tokens'] of datum 0 holds None, not a token id (an int >= 0)"
 
 
 @pytest.mark.parametrize("targets,dtype,named", [

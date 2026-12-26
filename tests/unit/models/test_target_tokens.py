@@ -32,12 +32,22 @@ def _proto_datums(targets: np.ndarray, dtype: int):
     return data
 
 
-@pytest.mark.parametrize("bad", [-4, 2.5, 7.0, True, "7"])
+@pytest.mark.parametrize("bad", [-4, 2.5, 7.0, True, "7", None])
 def test_a_json_target_that_is_not_a_token_id_is_refused_naming_it(bad):
     """torch.long took 2.5 and 7.0 as tokens 2 and 7 and True as token 1, and -4 failed the pass's gather;
-    a check for negatives alone passes the floats, and one for floats alone passes -4."""
+    a check for negatives alone passes the floats, one for floats alone passes -4, and a None sentinel
+    passed None."""
     with pytest.raises(ValueError, match=rf"loss_fn_inputs\['target_tokens'\] of datum 0 holds {bad!r}, not a token id"):
         refuse_non_token_targets(_json_datums([2, bad, 3]))
+
+
+def test_a_json_null_target_does_not_mask_a_later_bad_value():
+    """Returning None from _not_a_token_id to mean 'clean' accepted null and stopped checking before -1."""
+    with pytest.raises(
+        ValueError,
+        match=r"loss_fn_inputs\['target_tokens'\] of datum 0 holds None, not a token id \(an int >= 0\)",
+    ):
+        refuse_non_token_targets(_json_datums([None, -1]))
 
 
 def test_a_proto_target_below_0_is_refused_naming_it():

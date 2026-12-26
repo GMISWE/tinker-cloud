@@ -447,16 +447,19 @@ def refuse_misshapen_inputs(data: Sequence[Datum]) -> None:
                                  f"{math.prod(tensor.shape)} values; data carries {len(tensor.values)}")
 
 
+_NO_BAD_TARGET: object = object()
+
+
 def _not_a_token_id(values: Any) -> Any:
-    """The first value of `values` (a list or an array) that is not a token id, an int at or above 0, else None.
-    A list's values are not typed at the boundary, so `True`, `"7"` and `7.0` reach here; an array's dtype
-    is the proto tensor's, so one that is not an integer dtype holds no token id."""
+    """The first value of `values` (a list or an array) that is not a token id, an int at or above 0, else
+    `_NO_BAD_TARGET`. A list's values are not typed at the boundary, so `True`, `"7"`, `7.0` and `None` reach
+    here; an array's dtype is the proto tensor's, so one that is not an integer dtype holds no token id."""
     if is_array(values):
         if values.dtype.kind not in "iu":
             return f"a {values.dtype} tensor"
         negative = values[values < 0]
-        return int(negative[0]) if negative.size else None
-    return next((v for v in values if type(v) is not int or v < 0), None)
+        return int(negative[0]) if negative.size else _NO_BAD_TARGET
+    return next((v for v in values if type(v) is not int or v < 0), _NO_BAD_TARGET)
 
 
 def refuse_non_token_targets(data: Sequence[Datum]) -> None:
@@ -469,7 +472,7 @@ def refuse_non_token_targets(data: Sequence[Datum]) -> None:
         if target is None:
             continue
         bad = _not_a_token_id(target.values)
-        if bad is not None:
+        if bad is not _NO_BAD_TARGET:
             raise ValueError(f"loss_fn_inputs['target_tokens'] of datum {i} holds {bad!r}, not a token id (an int >= 0)")
 
 
