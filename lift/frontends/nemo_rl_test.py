@@ -2,8 +2,11 @@
 copy of RL/examples/configs/sft.yaml)."""
 
 import os
+import subprocess
+import sys
 
 import pytest
+import yaml
 
 from lift import ir
 from lift.frontends.nemo_rl import LiftError, elaborate_sft, load_config, resolve
@@ -11,6 +14,49 @@ from lift.passes import DEFAULT_PIPELINE, default_registry
 from lift.pass_manager import EquivalenceLevel, PassManager
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "..", "testdata", "nemo_rl_sft.yaml")
+
+
+@pytest.mark.parametrize("defaults", [5, ["base.yaml", 1], {"base.yaml": None}], ids=["scalar", "list-entry", "mapping"])
+def test_defaults_requires_a_file_name_or_a_list_of_file_names(tmp_path, defaults):
+    """Reject non-lists, every non-string list entry, and mappings rather than iterating their keys."""
+    (tmp_path / "base.yaml").write_text("policy: {seed: 1}\n")
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text(yaml.safe_dump({"defaults": defaults}))
+
+    with pytest.raises(LiftError) as error:
+        load_config(str(recipe))
+    assert str(error.value) == f"{recipe}: defaults is {defaults!r}; expected a file name or a list of file names"
+
+
+@pytest.mark.parametrize("defaults", [None, []], ids=["null", "empty-list"])
+def test_defaults_without_includes_keeps_the_config(tmp_path, defaults):
+    """Null is no inheritance; an empty list merges no bases."""
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text(yaml.safe_dump({"defaults": defaults, "policy": {"seed": 1}}))
+
+    assert load_config(str(recipe)) == {"policy": {"seed": 1}}
+
+
+def test_a_missing_defaults_file_keeps_its_path_error(tmp_path):
+    """A valid file-name entry still reaches the filesystem."""
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text("defaults: missing.yaml\n")
+
+    with pytest.raises(FileNotFoundError, match="missing.yaml"):
+        load_config(str(recipe))
+
+
+def test_coverage_reports_invalid_defaults_and_continues(tmp_path):
+    """The actual CLI keeps both a load-error row and the following good file."""
+    (tmp_path / "aa_bad.yaml").write_text("defaults: [1]\n")
+    (tmp_path / "zz_good.yaml").write_text(yaml.safe_dump(load_config(FIXTURE)))
+
+    result = subprocess.run(
+        [sys.executable, "-m", "lift.coverage", str(tmp_path)], capture_output=True, text=True, check=True
+    )
+
+    assert "| aa_bad.yaml | load-error:LiftError | unsupported-class |" in result.stdout
+    assert "| zz_good.yaml | sft | lifted |" in result.stdout
 
 
 def test_defaults_cycle_reports_the_include_chain(tmp_path):
