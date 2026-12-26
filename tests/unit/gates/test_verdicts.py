@@ -1,4 +1,4 @@
-"""Offline tests for the gate suite's pure layers: comparators, seg-sweep
+"""Offline tests for the gate suite's pure layers: comparators, gradient-trace
 verdict logic, arm parsing, runner verdict-JSON shape. No server/GPU.
 
 Fidelity tests replay the recorded g1b results JSONs from specs/008 and
@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from gates import comparators, invariants, runner
+from gates.traces import order_perm, seed_repro
 from gates.traces.seg_sweep import (
     DEFAULT_ARMS,
     SegSweep,
@@ -57,6 +58,25 @@ class TestComparators:
     def test_e2_envelope(self):
         assert comparators.e2_envelope(2.30, 2.25, 2.35).passed
         assert not comparators.e2_envelope(2.40, 2.25, 2.35).passed
+
+
+@pytest.mark.parametrize("unmeasured", [None, float("nan"), float("inf")],
+                         ids=["missing", "nan", "infinity"])
+@pytest.mark.parametrize("trace,arms,arm", [
+    pytest.param(trace, [name for name, _ in arms], index, id=f"{trace.__name__.rsplit('.', 1)[-1]}-{name}")
+    for trace, arms in ((order_perm, order_perm.default_arms(8)), (seed_repro, seed_repro.default_arms()))
+    for index, (name, _) in enumerate(arms)
+])
+def test_an_arm_without_a_gradient_fails(trace, arms, arm, unmeasured):
+    """Unmeasured order and seed contrasts cannot demonstrate sensitivity."""
+    rows = [{"arm": name, "grad_norm": 3.0} for name in arms]
+    rows[arm]["grad_norm"] = unmeasured
+    v = trace.verdict(rows, E0)
+    assert (v["outcome"], v["passed"]) == ("NO_GRADIENT", False)
+    assert rows[arm]["arm"] in v["verdict"]
+    assert rows[arm]["grad_norm"] is unmeasured
+    if arm and unmeasured is None:
+        assert rows[arm]["rel_diff"] == float("inf")
 
 
 class TestSegSweepVerdict:
