@@ -165,9 +165,11 @@ class SamplingService:
         handle = await self._target_handle(training_clients, model_id, base_model)
         logger.info(f"[{request_id}] Sampling {num_samples} sequences")
 
-        all_sequences = []
         for prompt_tokens in prompts:
             _check_sample_request(handle, prompt_tokens, sampling_params)
+
+        all_sequences = []
+        for prompt_tokens in prompts:
             result = await self.backend.sample(
                 handle=handle,
                 request_id=request_id,
