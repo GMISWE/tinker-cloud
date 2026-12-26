@@ -136,3 +136,14 @@ def test_a_load_the_state_server_does_not_record_is_done(store, monkeypatch):
     done = asyncio.run(CheckpointService(backend, store.real).load_weights(
         "n", "r", saved.ref, {"n": {"backend_handle": object()}}))
     assert done["path"] == saved.ref.uri and backend.load_checkpoint.await_count == 1
+
+
+def test_a_loaded_run_records_utc_on_a_non_utc_host(store, utc_run_clock):
+    """Catches load stamping local time, independently of create and delete."""
+    store.save_run("n", {"last_request_time": "2000-01-01T00:00:00"})
+    saved = store.begin_save("m", W, "w", options=SAVE_OPTIONS, optimizer_config=ADAMW)
+    store.complete(saved)
+    backend = SimpleNamespace(load_checkpoint=AsyncMock())
+    asyncio.run(CheckpointService(backend, store.real).load_weights(
+        "n", "r", saved.ref, {"n": {"backend_handle": object()}}))
+    assert asyncio.run(store.record_store.run("n"))["last_request_time"] == utc_run_clock

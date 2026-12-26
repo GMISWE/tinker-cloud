@@ -162,13 +162,13 @@ class ModelService:
                 "optimizer_config": optimizer_record,
                 "objective": handle.objective,
                 "num_labels": handle.num_labels,
-                "created_at": datetime.now().isoformat(),
+                "created_at": datetime.utcnow().isoformat(),
                 "model_owner": "kgateway-user",
                 "user_metadata": user_metadata,
                 "is_lora": bool(lora_config and lora_config.get("rank", 0) > 0),
                 "lora_rank": lora_config.get("rank", 0) if lora_config else 0,
                 "corrupted": False,
-                "last_request_time": datetime.now().isoformat(),
+                "last_request_time": datetime.utcnow().isoformat(),
                 "last_checkpoint": None,
                 "last_sampler_checkpoint": None,
             }
@@ -268,7 +268,7 @@ class ModelService:
         # and the native area stay for a later resume
         try:
             await self.store.release_model(model_id)
-            await self.store.record_store.update_run(model_id, {"last_request_time": datetime.now().isoformat()})
+            await self.store.record_store.update_run(model_id, {"last_request_time": datetime.utcnow().isoformat()})
         except (StateUnavailable, StateRefused):   # the model is gone whatever its records say: the delete is done
             logger.exception("Deleted model %s, but its ephemeral checkpoint records stay", model_id)
 

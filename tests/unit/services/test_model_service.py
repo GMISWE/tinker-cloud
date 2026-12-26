@@ -144,6 +144,27 @@ def test_a_create_that_works_registers_the_model(make_service, tmp_path):
     assert _run(service) is not None
 
 
+@pytest.mark.parametrize("field", ["created_at", "last_request_time"])
+def test_a_created_run_records_utc_on_a_non_utc_host(make_service, utc_run_clock, field):
+    """Each field catches its own writer still using the host's local clock."""
+    service, clients, runs = make_service(), {}, {}
+    asyncio.run(_create(service, clients, runs))
+    assert _run(service)[field] == utc_run_clock
+
+
+def test_a_deleted_run_records_utc_on_a_non_utc_host(make_service, utc_run_clock):
+    """Catches delete stamping local time, or leaving the create's timestamp unchanged."""
+    service, clients, runs = make_service(), {}, {}
+
+    async def scenario():
+        await _create(service, clients, runs)
+        await service.store.record_store.update_run("m", {"last_request_time": "2000-01-01T00:00:00"})
+        await service.delete_model("m", clients)
+
+    asyncio.run(scenario())
+    assert _run(service)["last_request_time"] == utc_run_clock
+
+
 def test_the_creation_time_is_utc_and_taken_when_accepted(make_service, tmp_path, monkeypatch):
     """The gateway compares this time with its store's birth, in UTC: stamped when the create ends, a
     create that a lost store forwarded and that ends after the new store's birth reads as the new
