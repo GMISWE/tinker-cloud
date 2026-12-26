@@ -5,6 +5,7 @@ create_model args to NeMo RL PolicyConfig dict.
 Returns (config_dict, hf_path) similar to MilesArgumentBuilder.
 """
 import logging
+import os
 from typing import Any, Dict, Optional
 
 from ..base import ArgumentBuilder
@@ -495,6 +496,15 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
             # (backend._train_microbatch) and reads one row output per row it sent
             raise ValueError("sequence_packing cannot be enabled: a forward_backward is sharded "
                              "for static or dynamic batching only")
+        if not debug_train_only and config_dict["policy"]["generation"]["backend"] == "megatron":
+            # a worker whose env_vars lack the key gets this process's value (NeMo RL worker_groups.py); one that only
+            # the raylet has is not seen here, and fails in the workers
+            alloc_conf = config_dict["policy"]["megatron_cfg"]["env_vars"].get(
+                "PYTORCH_CUDA_ALLOC_CONF", os.environ.get("PYTORCH_CUDA_ALLOC_CONF", ""))
+            if "expandable_segments:true" in alloc_conf.lower():
+                raise ValueError(f"sampler=megatron does not run under PYTORCH_CUDA_ALLOC_CONF={alloc_conf} "
+                                 "(megatron_alloc_conf, else the server's environment): torch_memory_saver, which "
+                                 "holds the engine's KV cache, refuses expandable segments")
         # Read from the built config: the overrides may set either key. A policy with no
         # seed key is unseeded (no seed requested), which every worker serves.
         seed = config_dict["policy"].get("seed")

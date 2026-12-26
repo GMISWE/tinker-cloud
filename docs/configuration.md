@@ -163,14 +163,14 @@ The tables below are generated from the config models: change a field's descript
 | `NEMORL_MEGATRON_PRECISION_AWARE` | `megatron_precision_aware` | `true` | use_precision_aware_optimizer |
 | `NEMORL_MEGATRON_EP` | `megatron_ep` | `1` | Megatron expert_model_parallel_size; > 1 needs a model with experts |
 | `NEMORL_MEGATRON_RECOMPUTE` | `megatron_recompute` | `false` | Megatron full activation recompute, one layer at a time (NeMo RL's uniform method) |
-| `NEMORL_MEGATRON_ALLOC_CONF` | `megatron_alloc_conf` | unset | PYTORCH_CUDA_ALLOC_CONF for the Megatron workers (e.g. expandable_segments:True); None = the raylet's |
+| `NEMORL_MEGATRON_ALLOC_CONF` | `megatron_alloc_conf` | unset | PYTORCH_CUDA_ALLOC_CONF for the Megatron workers (e.g. expandable_segments:True); None = the server's environment, else the raylet's; sampler=megatron refuses expandable_segments:True |
 | `NEMORL_MEGATRON_LOGPROB_CHUNK_SIZE` | `megatron_logprob_chunk_size` | unset | Megatron logprobs over sequence chunks of this many tokens, fp32 per chunk; None = the whole sequence at once |
 | `NEMORL_STEP_ROW_CAP` | `step_row_cap` | `1048576` | Most rows one optimizer step trains (the split train API's gbs), rounded down to DP x MBS; a forward_backward past it is refused |
 | `NRL_REFIT_BUFFER_MEMORY_RATIO` | `refit_buffer_memory_ratio` | `0.3` | Share of free GPU memory for the IPC refit buffer |
 | `TINKERCLOUD_VLLM_MAX_CONNECTIONS` | `vllm_max_connections` | unset | Concurrent connections per vLLM worker server; None = unbounded (engine queue) |
 | `NEMORL_VLLM_MAX_LOGPROBS` | `vllm_max_logprobs` | `20` | vLLM max_logprobs: cap on topk_sample_logprobs / topk_prompt_logprobs per request |
 | `NEMORL_SAMPLER` | `sampler` | `vllm` | Engine that samples. megatron: Megatron's own, on the trainer's GPUs in batch-invariant mode, so at temperature 1 without top-p or top-k a sampled logprob has the trainer's bits; serves no stop strings and no top-k logprobs; needs megatron=True |
-| `NEMORL_MEGATRON_KV_CACHE_GB` | `megatron_kv_cache_gb` | `10` | KV cache of the megatron sampler on each GPU, in GiB |
+| `NEMORL_MEGATRON_KV_CACHE_GB` | `megatron_kv_cache_gb` | `10` | KV cache of the megatron sampler on each GPU, in GiB; a large model needs less: Qwen3-30B-A3B on four 80 GB GPUs ran out of memory at 10, and in one of three long runs at 6 |
 | `NEMORL_COLOCATED` | `colocated` | `true` | vLLM shares the training GPUs; False = separate inference GPUs |
 | `NEMORL_INFERENCE_GPUS` | `inference_gpus` | unset | GPUs vLLM owns when colocated=False, taken from num_gpus |
 | `NEMORL_INFERENCE_TP` | `inference_tp` | unset | vLLM tensor parallel size (pipeline 1); None = the trainer's TP and PP when colocated, 1 when colocated=False; split leaders = inference_gpus / TP |
