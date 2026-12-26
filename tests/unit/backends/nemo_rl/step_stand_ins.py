@@ -225,6 +225,7 @@ def make_rig(monkeypatch, megatron: bool, colocated: bool = True, dp: int = 1, m
     monkeypatch.setattr(nb, "_step_loss_fn", lambda h, loss_fn, config: loss_fn)
     monkeypatch.setattr(nb, "_refit", refit)
     monkeypatch.setattr(nb, "_pause_megatron_step", pause_megatron_step)
+    monkeypatch.setattr(nb, "_held_by_rank", lambda policy: [])
     monkeypatch.setattr(nb, "export_hf_adapter", lambda *a: None)
     backend = NemoRLBackend()
     backend._converter = Converter()
