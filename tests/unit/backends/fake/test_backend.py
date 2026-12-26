@@ -8,7 +8,7 @@ import pytest
 from tinkercloud.training.backends.base import BackendError
 from tinkercloud.training.backends.common.scheduler import pass_key
 from tinkercloud.training.backends.fake.backend import FAKE_MAX_TOPK, FakeBackend, logprobs_for, topk_for
-from tinkercloud.training.models.requests import AdamParams
+from tinkercloud.training.models.requests import AdamParams, ModelInput
 from tinkercloud.training.models.responses import validate_result
 from tests.datums import ce_datum
 
@@ -48,6 +48,27 @@ def test_fake_topk_has_distinct_token_ids():
     for token, row in enumerate(topk_for(list(range(1001)), FAKE_MAX_TOPK)):
         assert row[0][0] == token
         assert len({token_id for token_id, _ in row}) == FAKE_MAX_TOPK
+
+
+@pytest.mark.parametrize("model_input,tokens", [
+    ({"chunks": [{"tokens": [1, 2]}, {"type": "image", "tokens": [5]}, {"tokens": [3]}],
+      "tokens": [4], "input_ids": [6]}, [1, 2, 3]),
+    ({"chunks": [{"type": "image", "tokens": [5]}, {"tokens": [0]}]}, [0]),
+    ({"chunks": [], "tokens": [2, 3], "input_ids": [4]}, [2, 3]),
+    ({"input_ids": [3, 4]}, [3, 4]),
+])
+def test_forward_reads_the_same_input_form_as_validation(model_input, tokens):
+    """Flat tokens must not override text chunks, and image tokens are not text tokens."""
+    async def main():
+        backend = FakeBackend()
+        handle = await backend.create_model("m", "r", "fake/tiny", 0, optimizer="adamw")
+        try:
+            datum = ce_datum(tokens).model_copy(update={"model_input": ModelInput.model_validate(model_input)})
+            result = await backend.forward(handle, [datum], "cross_entropy")
+            assert result["loss_fn_outputs"][0]["logprobs"]["data"] == logprobs_for(tokens)
+        finally:
+            await backend.close()
+    asyncio.run(main())
 
 
 def test_a_models_training_operations_run_one_at_a_time_in_arrival_order(tmp_path, monkeypatch):
