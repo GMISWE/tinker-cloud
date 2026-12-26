@@ -148,3 +148,18 @@ def test_an_adapter_without_slices_exports_rank_r(tmp_path):
     weights = load_file(str(tmp_path / "hf_adapter" / ci.ADAPTER_WEIGHTS_FILE))
     assert all(torch.equal(weights[am.peft_key(n)], t) for n, t in state.items())
     assert {am.peft_key(n): t for n, t in state.items()}.keys() == am.from_peft(weights, _shapes(state), plain).keys()
+
+
+def test_an_adapter_alpha_past_float_range_is_a_mismatch():
+    """A valid JSON integer must be reported by field, not overflow while comparing it."""
+    alpha = int("1" * 400)
+    config = json.loads(json.dumps({"r": LORA.export_rank, "lora_alpha": alpha,
+                                    "target_modules": list(LORA.target_modules)}))
+    assert spec_mismatch(config, LORA) == f"lora_alpha: {alpha} vs {LORA.export_alpha}"
+
+
+def test_an_adapter_alpha_equal_as_a_float_still_fits():
+    """Comparing numeric values must not reject a float spelling of the exported integer alpha."""
+    config = {"r": LORA.export_rank, "lora_alpha": float(LORA.export_alpha),
+              "target_modules": list(LORA.target_modules)}
+    assert spec_mismatch(config, LORA) is None
