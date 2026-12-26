@@ -103,7 +103,7 @@ def spec_mismatch(adapter_config: dict, lora: LoraSpec) -> Optional[str]:
     r, alpha, targets = adapter_config["r"], adapter_config["lora_alpha"], adapter_config["target_modules"]
     if not _is_int(r) or r != lora.export_rank:
         return f"r: {r!r} vs {lora.export_rank}"
-    if not (_is_int(alpha) or isinstance(alpha, float)) or float(alpha) != float(lora.export_alpha):
+    if not (_is_int(alpha) or isinstance(alpha, float)) or alpha != lora.export_alpha:
         return f"lora_alpha: {alpha!r} vs {lora.export_alpha}"
     if not (isinstance(targets, list) and all(isinstance(t, str) for t in targets)) \
             or set(targets) != set(lora.target_modules):
