@@ -71,7 +71,8 @@
 #           server MAC_DIR/server.pid names is stopped; a deploy is refused while another process answers
 #           on the port (lib/mac.sh).
 #
-# --code-only  Skip pod/container creation; redeploy code + restart server.
+# --code-only  Skip pod/container creation; redeploy code + restart server. Refused while another server runs in the
+#              target on a port of its own (somebody's run); STOP_OTHER_SERVERS=1 stops that one too.
 #
 # HF token: HF_TOKEN_FILE=<path>, written into the target as HF_TOKEN_POD_FILE, owner-only (lib/cluster.sh).
 # Unset, it is huggingface_hub's own token file when one exists; otherwise the
@@ -426,6 +427,9 @@ EOF
         esac
         exit 1
       }
+      # the apply restarts the container of a running pod when the image differs, and its servers with it
+      phase=$(kx get pod "$POD" -o jsonpath='{.status.phase}') || exit 1
+      [ "$phase" != Running ] || refuse_other_servers
     fi
     # after the check above: a deploy that stops there leaves no claim behind
     if [ -n "$DATA_PVC_SIZE" ]; then
@@ -578,6 +582,7 @@ start_server() {
 }
 
 # --- 3. copy in --------------------------------------------------------------
+[ "$RUN_SERVER" = 0 ] || refuse_other_servers   # step 4 stops every server; no file is written yet
 if [ "$TARGET" = mac ]; then echo "==> [3/6] copying code into target"; else echo "==> [3/6] copying code + token into target"; fi
 [ "$TARGET" != k8s ] || ex_long_idle "$SETUP_RUN"   # an earlier deploy's setup may still read the files below
 CP "$TMP/code.tar.gz" /tmp/code.tar.gz
