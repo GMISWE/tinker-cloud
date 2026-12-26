@@ -62,6 +62,22 @@ def test_a_vision_language_model_is_refused_at_create(monkeypatch):
         policy_config(monkeypatch, {**DENSE, "vision_config": {"depth": 1}}, ON)
 
 
+def test_expandable_segments_are_refused_at_create(monkeypatch):
+    """Catches a create that fails in the workers, with the GPUs taken, on the allocator setting that a Megatron
+    trainer without the sampler may run with."""
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    segments = {"megatron": True, "megatron_alloc_conf": "max_split_size_mb:128,expandable_segments:True"}
+    with pytest.raises(ValueError, match="megatron_alloc_conf"):
+        policy_config(monkeypatch, DENSE, {**ON, **segments})
+    policy_config(monkeypatch, DENSE, segments)
+    policy_config(monkeypatch, DENSE, {**ON, **segments, "debug_train_only": True})
+    # a worker without its own value gets the server's
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    with pytest.raises(ValueError, match="the server's environment"):
+        policy_config(monkeypatch, DENSE, ON)
+    policy_config(monkeypatch, DENSE, {**ON, "megatron_alloc_conf": "expandable_segments:False"})
+
+
 @pytest.mark.parametrize("experts", [{"n_routed_experts": 64}, {"text_config": {"num_experts": 16, "vocab_size": 9}}])
 def test_a_model_whose_expert_count_is_not_found_is_refused_at_create(monkeypatch, experts):
     """Catches a model with experts set up as a dense one: it would sample on the training model's dispatcher."""

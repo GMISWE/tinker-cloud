@@ -616,14 +616,14 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
         topk_sample_logprobs: int = 0,
         topk_prompt_logprobs: int = 0,
     ) -> Dict[str, Any]:
-        """Sample over the vLLM workers' HTTP servers, one request per call.
+        """Sample over the engine's HTTP servers, vLLM's or Megatron's, one request per call.
 
         specs/019: rows complete independently of other samples, a cancelled
         sample aborts its own generation, and an engine error fails only its
         own sample.
 
         BUG-015: `pinned_version` is the weight version a snapshot sampler was
-        created at. The live vLLM engine is refit to the current policy every
+        created at. The live engine is refit to the current policy every
         optim step, so a pinned sampler's compute_logprobs must NOT be served
         from it once versions diverge. v0-pinned samplers (DPO's frozen
         reference) are served from NeMo RL's built-in frozen reference model.
@@ -1102,8 +1102,9 @@ async def _drain_samples(handle: NemoRLHandle) -> None:
 
 
 MEGATRON_ENGINE_CHECK_S = 10.0   # how long a dead engine can go unseen by the samples in flight
-# For an engine that dies inside a handover. A handover copies the weights between the CPU and the GPU at most; no
-# large model was timed (hypothesis).
+# For an engine that dies inside a handover, which moves weights, gradients and optimizer state between the CPU and the
+# GPU and, for a model with experts, refits the engine's copy. Not timed alone: in two runs of 180 steps of Qwen3-30B-A3B
+# on four H100 (2026-12-25), no sampling or training phase, each with a handover in it, took more than 59 s.
 MEGATRON_ENGINE_TIMEOUT_S = 300.0
 
 
