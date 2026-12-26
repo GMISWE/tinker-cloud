@@ -1,11 +1,12 @@
 """Answers the gateway and an engine give alike: a request that does not validate, and a state server that cannot serve."""
+import json
 import logging
 import math
 from typing import Any
 
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from tinkercloud_state_client import StateUnavailable
 
 logger = logging.getLogger(__name__)
@@ -22,10 +23,12 @@ def _name_non_finite(value: Any) -> Any:
     return value
 
 
-def validation_refusal(exc: RequestValidationError) -> JSONResponse:
-    """FastAPI's own 422 body, with each float that is not finite written as its name: the body echoes the
-    input it refused, JSON has no NaN or Infinity, and the server's parser reads both."""
-    return JSONResponse(status_code=422, content={"detail": _name_non_finite(jsonable_encoder(exc.errors()))})
+def validation_refusal(exc: RequestValidationError) -> Response:
+    """FastAPI's 422 body, with non-finite floats named and invalid UTF-8 bytes escaped.
+    JSON Unicode escapes preserve lone surrogates in the refused input, including dictionary keys."""
+    errors = jsonable_encoder(exc.errors(), custom_encoder={bytes: lambda value: value.decode("utf-8", "backslashreplace")})
+    body = json.dumps({"detail": _name_non_finite(errors)}, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+    return Response(status_code=422, content=body, media_type="application/json")
 
 
 def state_refusal(exc: Exception, path: str) -> JSONResponse:
