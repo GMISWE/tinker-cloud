@@ -5,9 +5,12 @@ Byte-comparing yaml would be the wrong test; program identity is the claim."""
 import os
 from dataclasses import replace
 
+import pytest
+import yaml
+
 from lift import ir
 from lift.emit_native.nemo_rl import EmitNativeNemoRLPass, NativeEmission
-from lift.frontends.nemo_rl import elaborate_sft
+from lift.frontends.nemo_rl import elaborate_sft, load_config
 from lift.passes import default_registry
 from lift.pass_manager import PassManager
 
@@ -74,3 +77,48 @@ def test_truncate_policy_mismatch_refused():
     reg["convert-trainir-to-nemo-rl"] = EmitNativeNemoRLPass(lifted.profile, lifted.assets)
     _, rpt = PassManager("convert-trainir-to-nemo-rl", reg).run(prog)
     assert rpt.stopped and "overlength" in rpt.records[0].refusal.reason
+
+_OMITTED = object()
+
+
+def _lift_with_chat_template(tmp_path, template=_OMITTED):
+    config = load_config(FIXTURE)
+    tokenizer = config["policy"]["tokenizer"]
+    tokenizer.pop("chat_template")
+    if template is not _OMITTED:
+        tokenizer["chat_template"] = template
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config))
+    return elaborate_sft(str(path))
+
+
+def _template_file(tmp_path, text):
+    path = tmp_path / "chat.jinja"
+    path.write_text(text)
+    return str(path)
+
+
+@pytest.mark.parametrize("text, reading", [("DeFault", "sentinel"), ("other.jinja", "path")],
+                         ids=["sentinel-in-any-case", "jinja-suffix"])
+def test_template_text_the_framework_would_reinterpret_is_refused(tmp_path, text, reading):
+    """Written inline, the file's text would select the model's template or open another file."""
+    lifted = _lift_with_chat_template(tmp_path, _template_file(tmp_path, text))
+    out, rpt = _emit_native(lifted)
+    assert rpt.stopped and not isinstance(out, NativeEmission)
+    assert reading in rpt.records[0].refusal.reason
+
+
+@pytest.mark.parametrize("template", [_OMITTED, None, "default\n", "other.JINJA"],
+                         ids=["omitted", "null-passthrough", "file-sentinel-with-newline", "file-uppercase-suffix"])
+def test_chat_template_round_trips_through_the_native_config(tmp_path, template):
+    """Text the framework reads as inline template text is written inline and keeps its identity."""
+    if isinstance(template, str):
+        template = _template_file(tmp_path, template)
+    lifted = _lift_with_chat_template(tmp_path, template)
+    out, rpt = _emit_native(lifted)
+    assert not rpt.stopped and isinstance(out, NativeEmission)
+    emitted = tmp_path / "roundtrip.yaml"
+    emitted.write_text(out.yaml_text)
+    again = elaborate_sft(str(emitted))
+    assert again.program.hash == lifted.program.hash
+    assert again.assets == lifted.assets

@@ -591,16 +591,41 @@ def _train_conversations(knobs: _Knobs) -> ir.DatasetExpr:
     return _dataset_conversations(_DatasetKeys(knobs, "data.train"))
 
 
+def chat_template_reading(template: str) -> str:
+    """What NeMo RL v0.8.0's get_tokenizer does with a string chat_template:
+    "default" keeps the model's template, "file" opens the path, "inline" is the text."""
+    if template.lower() == "default":
+        return "default"
+    if template.endswith(".jinja"):
+        return "file"
+    return "inline"
+
+
 def _renderer(knobs: _Knobs) -> str:
     """The renderer's name. A chat template is named by a digest of its text;
-    the text itself goes to the assets."""
-    template = knobs.take("policy.tokenizer.chat_template")
-    if template:
-        renderer = "jinja:" + hashlib.sha256(str(template).encode()).hexdigest()[:8]
-        knobs.assets[renderer] = str(template)
-    else:
+    the text itself goes to the assets. NeMo RL v0.8.0's get_tokenizer
+    (nemo_rl/algorithms/utils.py) opens .jinja paths from the launch directory,
+    keeps the model's template for 'default', and uses passthrough for null."""
+    key = "policy.tokenizer.chat_template"
+    template = knobs.take(key, default="default")
+    if template is None:
+        # nemo_rl/data/chat_templates.py: COMMON_CHAT_TEMPLATES.passthrough_prompt_response
+        template = "{% for message in messages %}{{ message['content'] }}{% endfor %}"
+    if not isinstance(template, str):
+        raise LiftError(f"{knobs.source}: {key} must be a string or null, got {template!r}")
+    reading = chat_template_reading(template)
+    if reading == "default":
         renderer = "model_default"
-    knobs.program("policy.tokenizer.chat_template", renderer, "renderer identity = template digest")
+    else:
+        if reading == "file":
+            try:
+                with open(template) as file:
+                    template = file.read()
+            except OSError as error:
+                raise LiftError(f"{knobs.source}: cannot read {key} {template!r}: {error}") from error
+        renderer = "jinja:" + hashlib.sha256(template.encode()).hexdigest()[:8]
+        knobs.assets[renderer] = template
+    knobs.program(key, renderer, "renderer identity = template digest")
     template_kwargs = knobs.take("policy.tokenizer.chat_template_kwargs")
     if template_kwargs:
         knobs.transform(
@@ -947,7 +972,9 @@ def _one_validation_mapping(path: str, config: dict) -> dict:
 
 def elaborate_sft(path: str) -> LiftResult:
     """Lifts the SFT config at `path`. The ledger lists the knobs in the order
-    they are read here, and ends with the ones nothing read, as unknown."""
+    they are read here, and ends with the ones nothing read, as unknown.
+    Run from NeMo RL's launch directory: relative chat-template paths are
+    read from the current working directory, not from the config directory."""
     config = resolve(load_config(path))
     if "sft" not in config:
         raise LiftError(f"{path}: not an SFT config (no top-level 'sft')")

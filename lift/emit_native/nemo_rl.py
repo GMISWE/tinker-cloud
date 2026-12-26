@@ -14,7 +14,10 @@ back to the config. What the framework cannot express is refused:
 - the evaluation dataset must be one set the framework scores with the
   training dataset's rendering: the rows the training class holds out, or one
   dataset of its own beside a training class that holds none out
-  (_evaluation_config lists the cases).
+  (_evaluation_config lists the cases);
+- a chat template is written inline, so its text must be what the framework
+  reads as inline text: text that is the model-template sentinel or ends in
+  .jinja (as a template file's contents can) has no config.
 
 Every dataset is written with the processor whose rules the term's Render and
 Truncate hold. The evaluation side is the term's alone: no key of it comes
@@ -41,6 +44,7 @@ from lift.frontends.nemo_rl import (
     SQUAD_HUB_PATH,
     SQUAD_MAPPING,
     VAL_BATCH_SIZE_KEY,
+    chat_template_reading,
     is_data_file,
 )
 
@@ -306,6 +310,13 @@ class EmitNativeNemoRLPass:
             template_text = self.assets.get(renderer)
             if template_text is None:
                 return Outcome.refused(f"template text missing for {renderer}", layers.render)
+            reading = chat_template_reading(template_text)
+            if reading != "inline":
+                read_as = "the model-template sentinel" if reading == "default" else "a template file path"
+                return Outcome.refused(
+                    f"the framework reads the template text {template_text!r} as {read_as}, not as a template",
+                    layers.render,
+                )
             flat["policy.tokenizer.chat_template"] = template_text
         if program.adapter is not None:
             flat.update(_adapter_config(program.adapter))
