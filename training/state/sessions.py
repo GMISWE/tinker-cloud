@@ -5,6 +5,7 @@
     heartbeats                 sorted set of session ids by their last heartbeat
     session_models:{<sid>}     hash, model_seq_id -> model id
     session_samplers:{<sid>}   sorted set of sampler ids by creation time
+    sampler_sequences:{<sid>} hash, sampling_session_seq_id -> JSON [sampler id, create hash]
     sampler:{<sampler id>}     hash, one JSON value per field of the sampler
     joins:{<sampler id>}       hash, call id -> the client id it was given; gone a minute after the last call
     model:{<model id>}         hash: session, seq, base_model, engine, create_hash ('' for none), confirmed (1 accepted, 0 not
@@ -97,11 +98,20 @@ end
 
 # the first call for a sampler stands: a repeated one changes neither its place in the session nor the engine it follows
 _ADD_SAMPLER = _NOW + """
-if redis.call('EXISTS', KEYS[1]) == 1 then return 1 end
-if redis.call('EXISTS', 'session:{' .. ARGV[1] .. '}') == 0 then return 0 end
-redis.call('HSET', KEYS[1], unpack(ARGV, 3))
+if redis.call('EXISTS', 'session:{' .. ARGV[1] .. '}') == 0 then return {'gone'} end
+if ARGV[3] ~= '' then
+  local held = redis.call('HGET', KEYS[2], ARGV[3])
+  if held then
+    held = cjson.decode(held)
+    if held[2] ~= ARGV[4] then return {'conflict'} end
+    return {'held', held[1]}
+  end
+end
+if redis.call('EXISTS', KEYS[1]) == 1 then return {'held', ARGV[2]} end
+redis.call('HSET', KEYS[1], unpack(ARGV, 5))
 redis.call('ZADD', 'session_samplers:{' .. ARGV[1] .. '}', now_text, ARGV[2])
-return 1
+if ARGV[3] ~= '' then redis.call('HSET', KEYS[2], ARGV[3], cjson.encode({ARGV[2], ARGV[4]})) end
+return {'held', ARGV[2]}
 """
 
 _BIND_SAMPLER = _WHEN_FULL + """
@@ -285,7 +295,8 @@ if tonumber(redis.call('HGET', 'reaper', 'hears_since')) < cutoff then
     for _, id in ipairs(redis.call('ZRANGE', 'session_samplers:{' .. sid .. '}', 0, -1)) do
       redis.call('DEL', 'sampler:{' .. id .. '}', 'joins:{' .. id .. '}')
     end
-    redis.call('DEL', 'session:{' .. sid .. '}', 'session_models:{' .. sid .. '}', 'session_samplers:{' .. sid .. '}')
+    redis.call('DEL', 'session:{' .. sid .. '}', 'session_models:{' .. sid .. '}', 'session_samplers:{' .. sid .. '}',
+               'sampler_sequences:{' .. sid .. '}')
     redis.call('ZREM', 'sessions', sid)
     redis.call('ZREM', 'heartbeats', sid)
   end
@@ -564,12 +575,16 @@ class SessionStore:
 
     # samplers ------------------------------------------------------------------
 
-    async def add_sampler(self, sampler: Sampler) -> None:
-        """SessionGone when its session is no longer there."""
-        if not await self._state.script(_ADD_SAMPLER, [_key("sampler", sampler.sampler_id)], [
-                sampler.session_id, sampler.sampler_id,
-                *_fields({f.name: getattr(sampler, f.name) for f in fields(sampler)})]):
+    async def add_sampler(self, sampler: Sampler, *, sequence: Optional[Tuple[int, str]] = None) -> Optional[str]:
+        """Return the sampler id reserved for this create's (sequence, payload hash), or None for a conflicting body.
+        Saves carry no sequence: the first record of their sampler id stands. SessionGone when its session is gone."""
+        what, *held = await self._state.script(_ADD_SAMPLER, [
+            _key("sampler", sampler.sampler_id), _key("sampler_sequences", sampler.session_id)], [
+                sampler.session_id, sampler.sampler_id, *([str(sequence[0]), sequence[1]] if sequence is not None else ["", ""]),
+                *_fields({f.name: getattr(sampler, f.name) for f in fields(sampler)})])
+        if what == b"gone":
             raise SessionGone(sampler.session_id)
+        return held[0].decode() if held else None
 
     async def load_sampler(self, sampler_id: str) -> Optional[Sampler]:
         row = _pairs(await self._state.command(b"HGETALL", _key("sampler", sampler_id)))
