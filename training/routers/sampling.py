@@ -206,6 +206,7 @@ async def asample(
         model_id,
         request.sampling_session_id,
         request.seq_id,
+        request.model_dump(),
     )
     if owner != request_id:  # SDK retry of a seq_id it already submitted
         return AsyncOperationResponse(
@@ -284,6 +285,7 @@ async def sample(
         model_id,
         request.sampling_session_id,
         request.seq_id,
+        request.model_dump(),
     )
     if owner != request_id:
         return AsyncOperationResponse(
