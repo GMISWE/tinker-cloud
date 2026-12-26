@@ -235,7 +235,7 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
                     "tensor_parallel_size": vllm_tp,
                     "pipeline_parallel_size": vllm_pp,
                     "expert_parallel_size": 1,
-                    "gpu_memory_utilization": 0.6,
+                    "gpu_memory_utilization": self.cfg.vllm_gpu_memory_utilization,
                     "max_model_len": max_seq_len,
                     "enforce_eager": False,
                     "use_deep_gemm": False,

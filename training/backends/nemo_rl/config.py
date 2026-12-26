@@ -29,6 +29,7 @@ class NemoRLConfig(EnvConfig):
     refit_buffer_memory_ratio: float = Field(0.3, description="Share of free GPU memory for the IPC refit buffer")
     vllm_max_connections: Optional[int] = Field(None, description="Concurrent connections per vLLM worker server; None = unbounded (engine queue)")
     vllm_max_logprobs: int = Field(20, ge=1, description="vLLM max_logprobs: cap on topk_sample_logprobs / topk_prompt_logprobs per request")
+    vllm_gpu_memory_utilization: float = Field(0.6, gt=0, le=1, description="Share of each GPU's memory vLLM takes for weights and KV cache; colocated, the Megatron worker's frozen weights stay on the GPU beside it")
     sampler: Literal["vllm", "megatron"] = Field("vllm", description="Engine that samples. megatron: Megatron's own, on the trainer's GPUs in batch-invariant mode, so at temperature 1 without top-p or top-k a sampled logprob has the trainer's bits; serves no stop strings and no top-k logprobs; needs megatron=True")
     megatron_kv_cache_gb: int = Field(10, ge=1, description="KV cache of the megatron sampler on each GPU, in GiB")
     # specs/021: vLLM either shares the training GPUs (sleeps during training,
@@ -56,6 +57,7 @@ class NemoRLConfig(EnvConfig):
         "refit_buffer_memory_ratio": "NRL_REFIT_BUFFER_MEMORY_RATIO",
         "vllm_max_connections": "TINKERCLOUD_VLLM_MAX_CONNECTIONS",
         "vllm_max_logprobs": "NEMORL_VLLM_MAX_LOGPROBS",
+        "vllm_gpu_memory_utilization": "NEMORL_VLLM_GPU_MEMORY_UTILIZATION",
         "sampler": "NEMORL_SAMPLER",
         "megatron_kv_cache_gb": "NEMORL_MEGATRON_KV_CACHE_GB",
         "colocated": "NEMORL_COLOCATED",
