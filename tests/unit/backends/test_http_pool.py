@@ -6,7 +6,7 @@ import json
 import httpx
 import pytest
 
-from tinkercloud.training.backends.base import SampleRequestError
+from tinkercloud.training.backends.base import BackendError, SampleRequestError
 from tinkercloud.training.backends.http_pool import HttpClientPool
 from tinkercloud.training.backends.miles.sglang_client import SGLangClient
 
@@ -86,6 +86,7 @@ def test_client_forwards_every_sampling_param():
                                        "top_k": 40, "stop": ["\n"], "stop_token_ids": [2], "sampling_seed": 11}
     assert seen["lora_path"] == "slot_3" and seen["return_logprob"] is True
     assert out["stop_reason"] == "length"
+    assert "prompt_logprobs" not in out and "logprob_start_len" not in seen
     asyncio.run(pool.aclose())
 
 
@@ -115,3 +116,51 @@ def test_an_empty_stop_list_with_stop_token_ids_is_refused():
                                      "stop_token_ids": [2]}))
     asyncio.run(pool.aclose())
     assert sent == []
+
+
+@pytest.mark.parametrize("prompt,meta", [
+    pytest.param([5, 6, 7], {"input_token_logprobs": [[None, 5, None], [-0.5, 6, None], [None, 7, None]]},
+                 id="unscored-token-is-not-zero"),
+    pytest.param([5, 6, 7], {"input_token_logprobs": [None, [-0.5, 6]]}, id="short-prompt"),
+    pytest.param([5, 6], {"input_token_logprobs": [None, [-0.5, 6], [-0.9, 7]]}, id="long-prompt"),
+    pytest.param([5], {}, id="missing-is-not-an-empty-singleton"),
+])
+def test_an_unscored_sglang_prompt_is_refused(prompt, meta):
+    """A router must score every prompt token after the first, not invent values or return a partial list."""
+    meta = {"output_token_logprobs": [[-1.0, 3]], **meta}
+    pool = HttpClientPool(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"meta_info": meta})))
+    client = SGLangClient("http://r:1", pool.for_url("http://r:1"))
+    try:
+        with pytest.raises(BackendError, match=f"SGLang server http://r:1 .*{len(prompt)} prompt tokens"):
+            asyncio.run(client.generate(prompt, {"temperature": 1.0, "top_p": 1.0, "max_tokens": 1},
+                                        prompt_logprobs=True))
+    finally:
+        asyncio.run(pool.aclose())
+
+
+@pytest.mark.parametrize("prompt,entries,expected", [
+    pytest.param([5, 6, 7], [[None, 5, None], [-0.5, 6, None], [0.0, 7, None]], [None, -0.5, 0.0],
+                 id="one-record-per-token"),
+    pytest.param([5, 6], [[-0.5, 6]], [None, -0.5], id="no-leading-sentinel"),
+    pytest.param([5], [[None, 5, None]], [None], id="singleton-sentinel"),
+    pytest.param([5], [], [None], id="singleton-without-sentinel"),
+])
+def test_sglang_prompt_logprobs_keep_both_sentinel_forms(prompt, entries, expected):
+    """Keep the wire record formats the codec normalizes, including a prompt with no scoreable tokens."""
+    sent = []
+
+    def handler(request):
+        sent.append(json.loads(request.read()))
+        return httpx.Response(200, json={"meta_info": {
+            "output_token_logprobs": [[-1.0, 3]], "input_token_logprobs": entries,
+        }})
+
+    pool = HttpClientPool(transport=httpx.MockTransport(handler))
+    client = SGLangClient("http://r:1", pool.for_url("http://r:1"))
+    try:
+        result = asyncio.run(client.generate(prompt, {"temperature": 1.0, "top_p": 1.0, "max_tokens": 1},
+                                             prompt_logprobs=True))
+        assert result["prompt_logprobs"] == expected
+        assert sent[0]["logprob_start_len"] == 0
+    finally:
+        asyncio.run(pool.aclose())
