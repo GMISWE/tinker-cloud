@@ -5,10 +5,11 @@ import pytest
 
 from tinkercloud.training.storage import sample_futures as sf
 from tinkercloud.training.storage.sample_futures import SampleFutureStore
+from tinkercloud.training.storage.futures import DuplicateSeqId
 
 
 def _reg(store, rid, session="sess", seq=None, model="m"):
-    return store.register(rid, "asample", model, session, seq)
+    return store.register(rid, "asample", model, session, seq, {})
 
 
 def test_register_complete_fail_and_done_event():
@@ -39,6 +40,41 @@ def test_clone_id_comes_from_the_seq_id_block():
     _reg(s, "r1", seq=3_000_000_005)
     assert s.get("r1").session == ("sess", 3)
     assert sf.clone_of(None) == 0
+
+
+def test_another_operation_cannot_claim_a_sample_sequence():
+    """The operation counts even when the payload digest matches."""
+    s = SampleFutureStore()
+    _reg(s, "first", seq=0)
+    with pytest.raises(DuplicateSeqId, match="different operation") as refused:
+        s.register("second", "sample", "m", "sess", 0, {})
+    assert (refused.value.request_id, refused.value.status) == ("first", "pending")
+    assert s.get("second") is None
+
+
+def test_a_failed_samples_payload_is_compared_canonically_on_retry():
+    """A failed owner still compares payloads; dictionary insertion order does not change identity."""
+    s = SampleFutureStore()
+    s.register("first", "asample", "m", "sess", 0, {"prompt": [1], "num_samples": 1})
+    s.fail("first", "failed")
+    assert s.register("retry", "asample", "m", "sess", 0, {"num_samples": 1, "prompt": [1]}) == "first"
+    with pytest.raises(DuplicateSeqId, match="different payload") as refused:
+        s.register("other", "asample", "m", "sess", 0, {"prompt": [2], "num_samples": 1})
+    assert (refused.value.request_id, refused.value.status) == ("first", "failed")
+
+
+@pytest.mark.parametrize("erase", ["release", "sweep"])
+def test_erasing_a_sample_also_erases_its_sequence_identity(erase):
+    """Neither explicit acknowledgement nor TTL expiry may retain the erased owner's sequence."""
+    s = SampleFutureStore()
+    _reg(s, "first", seq=0)
+    s.complete("first", {}, b"p")
+    if erase == "release":
+        s.release(("sess", 0), ["first"])
+    else:
+        s.sweep(now=s.get("first").completed_at + sf.COMPLETED_TTL_S + 1)
+    assert not s._by_seq
+    assert s.register("next", "asample", "m", "sess", 0, {"prompt": [9]}) == "next"
 
 
 def test_poll_cursor_ack_and_lost_response_replay():

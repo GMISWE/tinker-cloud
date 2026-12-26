@@ -40,7 +40,7 @@ def test_a_prompt_with_no_tokens_is_a_400_and_registers_no_sample(client, prompt
     })
     assert response.status_code == 400
     assert "prompt" in response.json()["detail"]
-    assert sample_futures.register("r2", "asample", None, "s", 0) == "r2"
+    assert sample_futures.register("r2", "asample", None, "s", 0, {}) == "r2"
 
 
 @pytest.mark.parametrize("prompts, detail", [
@@ -59,4 +59,4 @@ def test_sample_with_a_prompt_of_no_tokens_is_a_400_and_registers_no_sample(clie
     })
     assert response.status_code == 400
     assert response.json()["detail"] == detail
-    assert sample_futures.register("r2", "sample", None, "s", 0) == "r2"
+    assert sample_futures.register("r2", "sample", None, "s", 0, {}) == "r2"

@@ -17,6 +17,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
+from .futures import DuplicateSeqId, FuturesStorage
+
 logger = logging.getLogger(__name__)
 
 # SDK: a SamplingClient's seq_ids live in one block of 1e9 per cloned client.
@@ -43,6 +45,8 @@ class SampleFuture:
     operation: str                     # "asample" | "sample"
     model_id: Optional[str]            # None: a base-model sampler's sample (no model to cancel it with)
     session: Optional[SessionKey]
+    seq_id: Optional[int]
+    payload_hash: str
     status: str = "pending"            # pending | completed | failed
     result: Optional[Dict[str, Any]] = None
     result_proto: Optional[bytes] = None
@@ -114,21 +118,31 @@ class SampleFutureStore:
         model_id: Optional[str],
         sampling_session_id: Optional[str],
         seq_id: Optional[int],
+        payload: Dict[str, Any],
     ) -> str:
         """Register a pending sample; returns the request_id that owns it.
 
         An SDK retry carries the same (sampling_session_id, seq_id): it gets
-        the earlier request_id back and the caller starts no second task.
+        the earlier request_id back and the caller starts no second task, provided
+        the operation and payload match. Otherwise raises DuplicateSeqId.
         """
+        phash = FuturesStorage.payload_hash(payload)
         if sampling_session_id is not None and seq_id is not None:
             owner = self._by_seq.get((sampling_session_id, seq_id))
             if owner is not None and owner in self._futures:
+                fut = self._futures[owner]
+                if fut.operation != operation or fut.payload_hash != phash:
+                    raise DuplicateSeqId(
+                        f"Sampling request sequence number {seq_id} was reused for {sampling_session_id} "
+                        f"with a different {'operation' if fut.operation != operation else 'payload'}", owner, fut.status,
+                    )
                 logger.info("[%s] retry of sample seq_id %s in %s -> %s", request_id, seq_id, sampling_session_id, owner)
                 return owner
             self._by_seq[(sampling_session_id, seq_id)] = request_id
         session = None if sampling_session_id is None else (sampling_session_id, clone_of(seq_id))
         self._futures[request_id] = SampleFuture(
             request_id=request_id, operation=operation, model_id=model_id, session=session,
+            seq_id=seq_id, payload_hash=phash,
         )
         if session is not None:
             self._log(session)
@@ -139,6 +153,11 @@ class SampleFutureStore:
 
     def get(self, request_id: str) -> Optional[SampleFuture]:
         return self._futures.get(request_id)
+
+    def _remove(self, request_id: str) -> None:
+        fut = self._futures.pop(request_id)
+        if fut.session is not None and fut.seq_id is not None:
+            del self._by_seq[(fut.session[0], fut.seq_id)]
 
     # -- completion ----------------------------------------------------------
 
@@ -176,7 +195,7 @@ class SampleFutureStore:
         for rid in request_ids:
             fut = self._futures.get(rid)
             if fut is not None and fut.session == key and fut.status != "pending":
-                del self._futures[rid]
+                self._remove(rid)
                 freed += 1
         return freed
 
@@ -238,7 +257,7 @@ class SampleFutureStore:
             elif now - fut.completed_at > COMPLETED_TTL_S:
                 expired.append(rid)
         for rid in expired:
-            del self._futures[rid]
+            self._remove(rid)
         # Log entries whose future is gone can no longer be fetched: trim them
         # from the left (completion order ~ expiry order) so a session that is
         # polled only through retrieve_future does not grow without bound.
@@ -251,7 +270,6 @@ class SampleFutureStore:
         live_sessions = {f.session for f in self._futures.values() if f.session is not None}
         for key in [k for k, log in self._logs.items() if k not in live_sessions and not log.waiting_polls]:
             self._cursors[key] = self._logs.pop(key).cursor
-        self._by_seq = {k: v for k, v in self._by_seq.items() if v in self._futures}
         return len(expired)
         
     async def sweep_forever(self) -> None:
