@@ -61,15 +61,16 @@ class SampleFuture:
 
 @dataclass
 class _SessionLog:
-    """Completion log of one (session, clone). Absolute cursor = base + len(entries)."""
+    """Completion log of one (session, clone), numbered from its first poll."""
 
     entries: Deque[Completion] = field(default_factory=deque)
-    base: int = 0
+    base: Optional[int] = None
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     waiting_polls: int = 0
 
     @property
     def cursor(self) -> int:
+        assert self.base is not None
         return self.base + len(self.entries)
 
     def append(self, entry: Completion) -> None:
@@ -77,10 +78,10 @@ class _SessionLog:
         self.changed.set()
 
     def ack(self, prev_cursor: int) -> None:
-        """The client presenting `prev_cursor` has seen every entry below it."""
-        if prev_cursor > self.cursor:
-            # Client is ahead of this process (server restarted mid-session):
-            # renumber so what we have appended since sits above its cursor.
+        """Drop numbered entries the client has already seen."""
+        if self.base is None or prev_cursor > self.cursor:
+            # A cursor from before a restart cannot acknowledge completions
+            # queued by the new engine before its first poll.
             self.base = prev_cursor
             return
         while self.entries and self.base < prev_cursor:
@@ -88,21 +89,22 @@ class _SessionLog:
             self.base += 1
 
     def since(self, prev_cursor: int) -> List[Completion]:
+        assert self.base is not None
         return list(self.entries)[max(0, prev_cursor - self.base):]
 
 class SampleFutureStore:
     def __init__(self) -> None:
         self._futures: Dict[str, SampleFuture] = {}
         self._logs: Dict[SessionKey, _SessionLog] = {}
-        # Cursor a session had when its log was dropped: a recreated log starts
-        # there, so a poller's old cursor never acks entries it has not seen.
+        # Retain the cursor of a numbered log through eviction so a poller's
+        # old cursor never acks entries it has not seen.
         self._cursors: Dict[SessionKey, int] = {}
         self._by_seq: Dict[Tuple[str, int], str] = {}    # (sampling_session_id, seq_id) -> request_id
 
     def _log(self, key: SessionKey) -> _SessionLog:
         log = self._logs.get(key)
         if log is None:
-            log = self._logs[key] = _SessionLog(base=self._cursors.get(key, 0))
+            log = self._logs[key] = _SessionLog(base=self._cursors.get(key))
         return log
 
     # -- registration --------------------------------------------------------
@@ -245,12 +247,15 @@ class SampleFutureStore:
         for log in self._logs.values():
             while log.entries and log.entries[0][0] not in self._futures:
                 log.entries.popleft()
-                log.base += 1
+                if log.base is not None:
+                    log.base += 1
         # A poll can release the last future and wait for the next one. Keep its
         # event reachable until the last waiter leaves, then retain only the cursor.
         live_sessions = {f.session for f in self._futures.values() if f.session is not None}
         for key in [k for k, log in self._logs.items() if k not in live_sessions and not log.waiting_polls]:
-            self._cursors[key] = self._logs.pop(key).cursor
+            log = self._logs.pop(key)
+            if log.base is not None:
+                self._cursors[key] = log.cursor
         self._by_seq = {k: v for k, v in self._by_seq.items() if v in self._futures}
         return len(expired)
         

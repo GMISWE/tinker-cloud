@@ -121,6 +121,27 @@ def test_client_ahead_of_a_restarted_server_is_renumbered():
     asyncio.run(main())
 
 
+@pytest.mark.parametrize("count", [1, 2], ids=["cursor-at-end", "cursor-inside-log"])
+def test_restart_cursor_does_not_ack_new_completions(count):
+    async def main():
+        key = ("sess", 0)
+        before = SampleFutureStore()
+        _reg(before, "old", seq=1)
+        before.complete("old", {}, b"p")
+        assert await before.poll(key, 0, 0) == ([("old", "finished", 1)], 1)
+
+        after = SampleFutureStore()
+        request_ids = [f"r{i}" for i in range(2, 2 + count)]
+        for seq, rid in enumerate(request_ids, start=2):
+            _reg(after, rid, seq=seq)
+            after.complete(rid, {}, b"p")
+        expected = [(rid, "finished", 1) for rid in request_ids]
+        assert await after.poll(key, 1, 0) == (expected, 1 + count)
+        assert await after.poll(key, 1, 0) == (expected, 1 + count)
+        assert await after.poll(key, 1 + count, 0) == ([], 1 + count)
+    asyncio.run(main())
+
+
 def test_cancel_pending_and_terminal():
     async def main():
         s = SampleFutureStore()
