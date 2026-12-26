@@ -24,6 +24,7 @@ case "$*" in
   *".image}"*) printf img:1 ;;
   *limits.memory*) printf 64Gi ;;
   *hfcache*|*persistentVolumeClaim*) ;;
+  *" exec "*"another server runs here"*) [ -z "${FAKE_OTHER_SERVER:-}" ] || { echo "ERROR: another server runs here"; exit 1; } ;;
   *" exec "*) echo none ;;
   *"apply --dry-run=server"*)
     case "${FAKE_FORBIDDEN:-}" in
@@ -35,7 +36,7 @@ case "$*" in
       ?*) echo 'The Pod "p" is invalid: spec: Forbidden: pod updates may not change fields other than `spec.containers[*].image`' >&2; exit 1 ;;
     esac ;;
   *"apply -f -"*) cat > "$FAKE_DIR/claim.yaml" ;;
-  *status.phase*) printf Pending ;;
+  *status.phase*) printf '%s' "${FAKE_PHASE:-Pending}" ;;
   *status.conditions*) printf False ;;
   *status.containerStatuses*) ;;
   *"apply -f "*) [ -z "${FAKE_NOT_READY:-}" ] || exit 0; cp "${@: -1}" "$FAKE_DIR/pod.yaml"; exit 97 ;;
@@ -126,6 +127,11 @@ case_is "another refusal prints as it came" 1 "$(grep -c 'cannot patch resource'
 case_is "  and is not called a spec that differs" 0 "$(grep -c 'differs from it' <<< "$out")"
 deploy "$site" FAKE_CREATED=2026-12-20T01:02:03Z > /dev/null
 case_is "an image change onto a pod that exists still applies" applied "$(applied)"
+# the apply restarts the container, so a check after it finds no server left to spare
+deploy "$site" FAKE_CREATED=2026-12-20T01:02:03Z FAKE_PHASE=Running FAKE_OTHER_SERVER=1 > /dev/null
+case_is "  but not while somebody's server runs there" "not applied" "$(applied)"
+deploy "$site" FAKE_CREATED=2026-12-20T01:02:03Z FAKE_PHASE=Running FAKE_OTHER_SERVER=1 STOP_OTHER_SERVERS=1 > /dev/null
+case_is "  unless STOP_OTHER_SERVERS=1" applied "$(applied)"
 deploy "$site" DATA_PVC_SIZE=5Gi > /dev/null
 case_is "a new pod with a volume claim gets the claim" 1 "$(grep -c 'storage: 5Gi' "$T/claim.yaml")"
 # the site's cache directory may be missing on another node; the mount then holds the pod in ContainerCreating

@@ -12,7 +12,8 @@
 # Hard-won rotation rules encoded: the shared SERVER_STOP pkill (lib/cluster.sh) in
 # its own exec, server killed before Ray is touched, sglang stragglers
 # killed explicitly, bind verified in the NEW server's own log (never by
-# curl alone). Env: KUBECONFIG, NS, POD, GPUS overridable.
+# curl alone). Refused while a server runs on the pod on another port (somebody's run);
+# STOP_OTHER_SERVERS=1 stops that one too. Env: KUBECONFIG, NS, POD, GPUS overridable.
 set -euo pipefail
 
 LOG_NAME="${1:?usage: pod_rotate_server.sh <server-log-basename> [KEY=VAL ...]}"
@@ -37,6 +38,7 @@ SERVER_LOG="/data/${LOG_NAME}.log"
 
 # 0. refuse bad input while the running server still serves
 BOOT_CMD=$(server_boot "$GPUS" "$BACKEND" "$SERVER_LOG" "${EXTRA_ENV[@]}")
+refuse_other_servers
 EX "$HF_TOKEN_CHECK" || { echo "ERROR: no boot without a non-empty $HF_TOKEN_POD_FILE on $POD (or the exec failed)"; exit 1; }
 ex_long_idle "$SETUP_RUN"   # a deploy's setup may still replace the packages the server boots on
 # no .run file: this pod's setup was not detached. One without a status: it was killed

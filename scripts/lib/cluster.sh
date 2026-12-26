@@ -155,6 +155,25 @@ SERVER_PATTERN='^([^ ]*/)?python[0-9.]*( -[^ ]+)* -m training( |$)'
 # outlived the TERM) or 2 (a bad pattern) fails.
 # shellcheck disable=SC2034  # read by the scripts that source this file
 SERVER_STOP="pkill -f '$SERVER_PATTERN'; sleep 8; pgrep -f '$SERVER_PATTERN' > /dev/null; [ \$? -eq 1 ] || { echo 'ERROR: an API server still runs after pkill, or pgrep failed'; exit 1; }"
+# SERVER_STOP ends every server of the target, somebody's run on a port of its own too. This pod command lists
+# those servers and fails when there is one. A server's port is its --port, else its TRAINING_PORT, else
+# the default, API_PORT; one whose process cannot be read is listed.
+SERVER_OTHERS_CHECK=$(cat <<EOF
+others=\$(for p in \$(pgrep -f '$SERVER_PATTERN'); do
+  if args=\$(tr '\\0' '\\n' < /proc/\$p/cmdline) && vars=\$(tr '\\0' '\\n' < /proc/\$p/environ); then
+    port=\$(printf '%s\\n' "\$args" | sed -n -e '/^--port\$/{n;p;}' -e 's/^--port=//p' | tail -n 1)
+    [ -n "\$port" ] || port=\$(printf '%s\\n' "\$vars" | sed -n 's/^TRAINING_PORT=//p')
+    [ "\${port:-$API_PORT}" = $API_PORT ] || echo "pid \$p on port \$port"
+  elif [ -e /proc/\$p ]; then echo "pid \$p, which could not be read"; fi
+done 2> /dev/null)
+[ -z "\$others" ] || { echo "ERROR: another server runs here, nothing was stopped: \$others"; exit 1; }
+EOF
+)
+# refuse_other_servers: for a script that will run SERVER_STOP; call it before the script's first write to the target.
+refuse_other_servers() {
+  [ "${STOP_OTHER_SERVERS:-0}" = 1 ] || EX "$SERVER_OTHERS_CHECK" || {
+    echo "ERROR: refused, see above, or the exec failed. Its owner stops that server, or STOP_OTHER_SERVERS=1 stops it too" >&2; exit 1; }
+}
 # The HF token file on a pod, and the pod command that fails unless it is non-empty. It also makes
 # the file owner-only: one that an earlier deploy copied carries its local mode. The deploy
 # and the rotate run it before they stop the running server, since a refusal inside the boot exec
