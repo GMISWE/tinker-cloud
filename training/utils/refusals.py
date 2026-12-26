@@ -12,12 +12,12 @@ logger = logging.getLogger(__name__)
 
 
 def _name_non_finite(value: Any) -> Any:
-    """`value` (JSON-shaped) with each float that is not finite replaced by its name: 'nan', 'inf' or '-inf'."""
+    """Nested dicts, lists and tuples with non-finite floats named 'nan', 'inf' or '-inf'; tuples become JSON arrays."""
     if isinstance(value, float) and not math.isfinite(value):
         return str(value)
     if isinstance(value, dict):
         return {key: _name_non_finite(item) for key, item in value.items()}
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return [_name_non_finite(item) for item in value]
     return value
 
