@@ -72,6 +72,44 @@ def test_join_counter_sequence_and_404(service_client, server):
     assert r.status_code == 404
 
 
+def test_a_resent_sampling_session_create_returns_its_first_sampler(service_client, server):
+    """A lost create reply must not leave two live samplers; the first id must still sample."""
+    tc = service_client.create_lora_training_client(base_model="fake/tiny", rank=2)
+    path = tc.save_weights_for_sampler("retry").result().path
+    sid = _create_session(server)
+    body = {"session_id": sid, "sampling_session_seq_id": 0, "model_path": path}
+    first = server.post("/api/v1/create_sampling_session", body)
+    retry = server.post("/api/v1/create_sampling_session", body)
+    assert first.status_code == retry.status_code == 200
+    assert retry.json() == first.json()
+    sampler_id = first.json()["sampling_session_id"]
+    assert _get(server, f"/api/v1/sessions/{sid}").json()["sampler_ids"] == [sampler_id]
+    sample = server.post("/api/v1/asample", {"sampling_session_id": sampler_id, "seq_id": 0,
+                         "prompt": {"tokens": [1, 2]}, "sampling_params": {"max_tokens": 2}})
+    assert sample.status_code == 200, sample.text
+    result = server.post("/api/v1/retrieve_future", {"request_id": sample.json()["request_id"]})
+    assert result.status_code == 200 and len(result.json()["sequences"]) == 1
+    next_create = server.post("/api/v1/create_sampling_session", {**body, "sampling_session_seq_id": 1})
+    assert next_create.status_code == 200, next_create.text
+    next_id = next_create.json()["sampling_session_id"]
+    assert next_id != sampler_id
+    assert set(_get(server, f"/api/v1/sessions/{sid}").json()["sampler_ids"]) == {sampler_id, next_id}
+
+
+def test_another_sampling_session_body_cannot_reuse_a_create_sequence(service_client, server):
+    """The create-model precedent refuses a conflicting session sequence with 409."""
+    tc = service_client.create_lora_training_client(base_model="fake/tiny", rank=2)
+    paths = [tc.save_weights_for_sampler(name).result().path for name in ("a", "b")]
+    sid = _create_session(server)
+    body = {"session_id": sid, "sampling_session_seq_id": 0, "model_path": paths[0]}
+    first = server.post("/api/v1/create_sampling_session", body)
+    assert first.status_code == 200, first.text
+    conflict = server.post("/api/v1/create_sampling_session", {**body, "model_path": paths[1]})
+    assert conflict.status_code == 409, conflict.text
+    assert "sampling_session_seq_id 0" in conflict.json()["error"]
+    assert _get(server, f"/api/v1/sessions/{sid}").json()["sampler_ids"] == [first.json()["sampling_session_id"]]
+
+
 def test_unpickled_sampling_client_joins(service_client, server):
     tc = service_client.create_lora_training_client(base_model="fake/tiny", rank=2)
     sampler = tc.save_weights_and_get_sampling_client("clone").result()

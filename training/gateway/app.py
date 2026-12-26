@@ -64,6 +64,7 @@ from ..utils.helpers import (
 )
 from ..checkpoints.store import CheckpointError
 from ..state.sessions import LISTEN_EVERY_S, CreateOutcome, Sampler, SessionGone, SessionStore
+from ..storage.futures import FuturesStorage
 from ..utils.refusals import state_refusal, validation_refusal
 from . import routing
 from .decide import MODEL_SEQUENCE_CONFLICT, Decider, Headers, ModelRecord, Reject, Route
@@ -685,7 +686,13 @@ def sdk_face(gateway: Gateway) -> FastAPI:
         sampling_session_id = f"{request.session_id}_{request.sampling_session_seq_id}_{uuid.uuid4().hex[:8]}"
         sampler = Sampler(sampling_session_id, request.session_id, target.model_id, target.base_model, request.model_path,
                           target.pinned_version, engine.start if target.model_id else None)
-        await store.add_sampler(sampler)
+        owner = await store.add_sampler(sampler, sequence=(request.sampling_session_seq_id,
+                                                         FuturesStorage.payload_hash(request.model_dump())))
+        if owner is None:
+            raise HTTPException(status_code=409,
+                                detail=f"sampling_session_seq_id {request.sampling_session_seq_id} is already used by another create")
+        if owner != sampling_session_id:
+            return CreateSamplingSessionResponse(sampling_session_id=owner)
         gateway.samplers.put(sampler)
         logger.info("Created sampling session %s (parent=%s, model=%s, pinned=%s)",
                     sampling_session_id, request.session_id, target.model_id, target.pinned_version)
