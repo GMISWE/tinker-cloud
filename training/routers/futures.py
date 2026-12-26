@@ -32,6 +32,7 @@ from ..core.dependencies import (
 )
 from ..core.task_manager import TaskManager
 from ..utils.helpers import CREATE_FAILED_HEADER, SAMPLER_CREATED_HEADER
+from ..utils.refusals import _name_non_finite
 from ..proto import PROTO_CONTENT_TYPE
 from ..proto.response_conv import (
     FORWARD_BACKWARD_OPERATIONS, PROTO_RESULT_OPERATIONS, forward_backward_json,
@@ -61,20 +62,22 @@ router = APIRouter(
 async def _completed_response(fut: Dict[str, Any], accept: str) -> Response:
     """A completed future's result: proto bytes when the client accepts proto
     and the operation has that view (SDK >= 0.25 rejects JSON for sample and
-    forward/forward_backward results), else its JSON."""
+    forward/forward_backward results), else JSON with non-finite floats named."""
     if fut["operation"] in PROTO_RESULT_OPERATIONS and PROTO_CONTENT_TYPE in accept.lower():
         blob = fut["result_proto"]
         if blob is None:   # the task stores the view at completion; a row without one is a server bug
             raise RuntimeError(f"completed {fut['operation']} future {fut['request_id']} has no proto view")
         return Response(content=blob, media_type=PROTO_CONTENT_TYPE)
     if fut["operation"] in FORWARD_BACKWARD_OPERATIONS:   # stored with its array tensors in the proto view only
-        return JSONResponse(content=await asyncio.to_thread(forward_backward_json, fut["result"], fut["result_proto"]))
-    return JSONResponse(content=fut.get("result", {}))
+        result = await asyncio.to_thread(forward_backward_json, fut["result"], fut["result_proto"])
+    else:
+        result = fut.get("result", {})
+    return JSONResponse(content=_name_non_finite(result))
 
 
 async def _sample_response(fut: SampleFuture, accept: str, sample_futures: SampleFutureStore) -> Response:
     """Terminal in-memory sample future -> 200 (proto when accepted) or 400; a failed model's
-    sample -> 200 with Tinker's RequestFailedResponse (core/model_state.py)."""
+    sample -> 200 with Tinker's RequestFailedResponse (core/model_state.py). JSON names non-finite floats."""
     if fut.failed_response is not None:
         return JSONResponse(content=fut.failed_response)
     if fut.status == "failed":
@@ -82,7 +85,7 @@ async def _sample_response(fut: SampleFuture, accept: str, sample_futures: Sampl
     sample_futures.mark_retrieved(fut.request_id)
     if PROTO_CONTENT_TYPE in accept.lower() and fut.result_proto is not None:
         return Response(content = fut.result_proto, media_type = PROTO_CONTENT_TYPE)
-    return JSONResponse(content = fut.result)
+    return JSONResponse(content = _name_non_finite(fut.result))
 
 @router.post("/api/v1/retrieve_future/{request_id}")
 async def retrieve_future(
