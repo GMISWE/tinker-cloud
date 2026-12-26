@@ -5,6 +5,7 @@ prompt_logprobs_last_n suffix."""
 import asyncio
 import os
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
@@ -127,3 +128,33 @@ def test_sync_sample_forwards_pinned_version_to_backend(tmp_path, monkeypatch):
     asyncio.run(_exercise())
     trace = [json.loads(line) for line in trace_path.read_text().splitlines()]
     assert [t["pinned_version"] for t in trace if t["op"] == "sample"] == [1, None]
+
+
+def test_a_later_invalid_prompt_prevents_every_backend_sample(monkeypatch):
+    """Catches checking only the first two prompts, or checking while sampling."""
+    backend, handle = _fake_model()
+    handle.context_length = 8
+    sample = AsyncMock()
+    monkeypatch.setattr(backend, "sample", sample)
+    with pytest.raises(SampleRequestError, match="prompt_len 7 .* exceeds the model context 8"):
+        asyncio.run(SamplingService(backend).sync_sample(
+            "r", [[1], [2], [3] * 7], 1, {"max_tokens": 2},
+            {"m": {"backend_handle": handle}}, pinned_version=None, model_id="m"))
+    sample.assert_not_awaited()
+
+
+def test_valid_prompts_keep_their_sample_order_at_the_context_limit(monkeypatch):
+    """Catches sampling only one prompt, reversing prompts or dropping per-prompt sequences."""
+    backend, handle = _fake_model()
+    handle.context_length = 8
+    first = [{"tokens": [10]}, {"tokens": [11]}]
+    second = [{"tokens": [20]}, {"tokens": [21]}]
+    sample = AsyncMock(side_effect=[{"sequences": first}, {"sequences": second}])
+    monkeypatch.setattr(backend, "sample", sample)
+    prompts = [[5, 6], [1] * 6]
+    result = asyncio.run(SamplingService(backend).sync_sample(
+        "r", prompts, 2, {"max_tokens": 2}, {"m": {"backend_handle": handle}},
+        pinned_version=None, model_id="m"))
+    assert [call.kwargs["prompt_tokens"] for call in sample.await_args_list] == prompts
+    assert [call.kwargs["num_samples"] for call in sample.await_args_list] == [2, 2]
+    assert result == {"sequences": first + second}
