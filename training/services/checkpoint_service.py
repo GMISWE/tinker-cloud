@@ -137,7 +137,7 @@ class CheckpointService:
         await self.backend.load_checkpoint(handle, root, optimizer=optimizer)
         try:
             await self.store.record_store.update_run(
-                model_id, {"loaded_from": ref.uri, "last_request_time": datetime.now().isoformat()},
+                model_id, {"loaded_from": ref.uri, "last_request_time": datetime.utcnow().isoformat()},
             )
         except (StateUnavailable, StateRefused):   # the model holds the weights whatever its record says: the load is done
             logger.exception("[%s] Loaded %s into %s, but the run's record does not say so", request_id, ref.uri, model_id)
