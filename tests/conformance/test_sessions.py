@@ -96,6 +96,41 @@ def test_a_resent_sampling_session_create_returns_its_first_sampler(service_clie
     assert set(_get(server, f"/api/v1/sessions/{sid}").json()["sampler_ids"]) == {sampler_id, next_id}
 
 
+def test_a_sampler_create_retry_survives_deletion_of_its_checkpoint(service_client, server, rest):
+    """Catches target resolution before dedup: the same seq-0 body must succeed after checkpoint deletion."""
+    tc = service_client.create_lora_training_client(base_model="fake/tiny", rank=2).result()
+    path = tc.save_weights_for_sampler("deleted-retry").result().path
+    sid = _create_session(server)
+    body = {"session_id": sid, "sampling_session_seq_id": 0, "model_path": path}
+    first = server.post("/api/v1/create_sampling_session", body)
+    assert first.status_code == 200, first.text
+    rest.delete_checkpoint_from_tinker_path(path).result()
+    assert rest.list_checkpoints(tc.model_id).result().checkpoints == []
+    retry = server.post("/api/v1/create_sampling_session", body)
+    assert retry.status_code == 200, retry.text
+    assert retry.json() == first.json()
+    assert _get(server, f"/api/v1/sessions/{sid}").json()["sampler_ids"] == [first.json()["sampling_session_id"]]
+    unreserved = server.post("/api/v1/create_sampling_session", {**body, "sampling_session_seq_id": 1})
+    assert unreserved.status_code == 404, unreserved.text
+
+
+def test_a_held_sampler_sequence_refuses_an_invalid_target_before_resolution(service_client, server):
+    """Catches late conflict checks: a changed body with a missing checkpoint must be 409, not 404."""
+    tc = service_client.create_lora_training_client(base_model="fake/tiny", rank=2).result()
+    path = tc.save_weights_for_sampler("early-conflict").result().path
+    sid = _create_session(server)
+    body = {"session_id": sid, "sampling_session_seq_id": 0, "model_path": path}
+    first = server.post("/api/v1/create_sampling_session", body)
+    assert first.status_code == 200, first.text
+    changed = {**body, "model_path": path + "-missing"}
+    conflict = server.post("/api/v1/create_sampling_session", changed)
+    assert conflict.status_code == 409, conflict.text
+    assert "sampling_session_seq_id 0" in conflict.json()["error"]
+    unreserved = server.post("/api/v1/create_sampling_session", {**changed, "sampling_session_seq_id": 1})
+    assert unreserved.status_code == 404, unreserved.text
+    assert _get(server, f"/api/v1/sessions/{sid}").json()["sampler_ids"] == [first.json()["sampling_session_id"]]
+
+
 def test_another_sampling_session_body_cannot_reuse_a_create_sequence(service_client, server):
     """The create-model precedent refuses a conflicting session sequence with 409."""
     tc = service_client.create_lora_training_client(base_model="fake/tiny", rank=2)

@@ -575,6 +575,14 @@ class SessionStore:
 
     # samplers ------------------------------------------------------------------
 
+    async def sampler_at_sequence(self, session_id: str, sampling_session_seq_id: int) -> Optional[Tuple[str, str]]:
+        """The sampler reserved there and its create's hash; None when no create holds the sequence."""
+        found = await self._state.command(b"HGET", _key("sampler_sequences", session_id), str(sampling_session_seq_id).encode())
+        if found is None:
+            return None
+        sampler_id, create_hash = json.loads(found)
+        return sampler_id, create_hash
+
     async def add_sampler(self, sampler: Sampler, *, sequence: Optional[Tuple[int, str]] = None) -> Optional[str]:
         """Return the sampler id reserved for this create's (sequence, payload hash), or None for a conflicting body.
         Saves carry no sequence: the first record of their sampler id stands. SessionGone when its session is gone."""
