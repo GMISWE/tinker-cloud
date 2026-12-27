@@ -390,6 +390,14 @@ def refuse_empty_model_inputs(data: Sequence[Datum]) -> None:
             raise ValueError(f"model_input of datum {i} holds no tokens")
 
 
+def refuse_image_chunks(data: Sequence[Datum], reader: str) -> None:
+    """Raises ValueError (a 400) naming the first datum that holds an image chunk, for a `reader` that takes text
+    tokens only: it would train or score on the text around the image."""
+    for i, datum in enumerate(data):
+        if any(chunk.type == "image" for chunk in datum.model_input.chunks or []):
+            raise ValueError(f"datum {i}: image input is not served by {reader}")
+
+
 # The loss inputs in which NaN is refused: no loss can guard against it (a clamp keeps NaN, and NaN times
 # a zero advantage is NaN). -inf stays a value of `logprobs`: a sampler returns it for a token whose
 # logprob was not finite, and the RL losses clamp and count it.

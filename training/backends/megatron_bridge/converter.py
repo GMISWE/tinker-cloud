@@ -10,7 +10,7 @@ from typing import Any, Dict, List
 import torch
 
 from ..base import DataConverter
-from ...models.requests import Datum
+from ...models.requests import Datum, refuse_image_chunks
 
 PAD_TOKEN_ID = 1  # recipe default (Evo2ClassifierDataset)
 
@@ -36,6 +36,7 @@ class NeMo2ClassificationDataConverter(DataConverter):
         return self._to_recipe_batch(data, args, labels)
 
     def _to_recipe_batch(self, data: List, args: Any, labels: torch.Tensor) -> dict:
+        refuse_image_chunks(data, "the megatron_bridge backend")
         tokens_B = [_extract_tokens(d) for d in data]
         bsz = len(tokens_B)
         seq_length = args["seq_length"]   # the model's fixed length: shorter inputs are padded, longer ones cut
