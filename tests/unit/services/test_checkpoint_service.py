@@ -138,6 +138,33 @@ def test_a_load_the_state_server_does_not_record_is_done(store, monkeypatch):
     assert done["path"] == saved.ref.uri and backend.load_checkpoint.await_count == 1
 
 
+@pytest.mark.parametrize("fails", [False, True], ids=["ends", "fails"])
+def test_a_load_reads_its_checkpoint_though_it_is_deleted_meanwhile(store, fails):
+    """The load waited behind other models' work on the backend, and the sweep removed its files. On automodel the
+    ranks' FileNotFoundError then ended the training group, and with it every model that shared it."""
+    saved = store.begin_save("m", W, "w", options=SAVE_OPTIONS, optimizer_config=ADAMW)
+    (saved.root / "w.bin").write_bytes(b"weights")
+    store.complete(saved)
+    read = []
+
+    async def load_checkpoint(handle, root, optimizer):
+        assert await store.real.delete(saved.ref)
+        await store.real.remove_dropped(older_than_s=-1)
+        read.append((root / "w.bin").read_bytes())
+        if fails:
+            raise RuntimeError("does not fit this model")
+
+    load = CheckpointService(SimpleNamespace(load_checkpoint=load_checkpoint), store.real).load_weights(
+        "n", "r", saved.ref, {"n": {"backend_handle": object()}})
+    if fails:
+        with pytest.raises(RuntimeError, match="does not fit"):
+            asyncio.run(load)
+    else:
+        asyncio.run(load)
+    assert read == [b"weights"]
+    assert store.remove_dropped(older_than_s=-1) == 1 and not saved.root.exists()
+
+
 def test_a_loaded_run_records_utc_on_a_non_utc_host(store, utc_run_clock):
     """Catches load stamping local time, independently of create and delete."""
     store.save_run("n", {"last_request_time": "2000-01-01T00:00:00"})
