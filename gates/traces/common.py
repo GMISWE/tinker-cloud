@@ -26,12 +26,13 @@ def compare_grad_norms(rows: list[dict], comparator) -> float:
 
 
 def arms_without_gradient(rows: list[dict]) -> list[str]:
-    """The arms whose grad_norm carries no comparison: the reference needs a gradient
-    of its own, every other arm a finite number to compare with it."""
-    reference, compared = rows[0], rows[1:]
-    reference_norm = grad_norm(reference)
-    missing = [] if math.isfinite(reference_norm) and reference_norm > 0 else [reference["arm"]]
-    return missing + [row["arm"] for row in compared if not math.isfinite(grad_norm(row))]
+    """The arms without a finite, positive grad_norm to compare."""
+    missing = []
+    for row in rows:
+        norm = grad_norm(row)
+        if not math.isfinite(norm) or norm <= 0:
+            missing.append(row["arm"])
+    return missing
 
 
 def synthetic_token_rows(n: int, seq: int, vocab: int = 50000) -> list[list[int]]:

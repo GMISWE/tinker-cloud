@@ -60,15 +60,15 @@ class TestComparators:
         assert not comparators.e2_envelope(2.40, 2.25, 2.35).passed
 
 
-@pytest.mark.parametrize("unmeasured", [None, float("nan"), float("inf")],
-                         ids=["missing", "nan", "infinity"])
+@pytest.mark.parametrize("unmeasured", [None, float("nan"), float("inf"), 0.0, -1.0],
+                         ids=["missing", "nan", "infinity", "zero", "negative"])
 @pytest.mark.parametrize("trace,arms,arm", [
     pytest.param(trace, [name for name, _ in arms], index, id=f"{trace.__name__.rsplit('.', 1)[-1]}-{name}")
     for trace, arms in ((order_perm, order_perm.default_arms(8)), (seed_repro, seed_repro.default_arms()))
     for index, (name, _) in enumerate(arms)
 ])
 def test_an_arm_without_a_gradient_fails(trace, arms, arm, unmeasured):
-    """Unmeasured order and seed contrasts cannot demonstrate sensitivity."""
+    """Missing, non-finite and non-positive order or seed arms cannot demonstrate sensitivity."""
     rows = [{"arm": name, "grad_norm": 3.0} for name in arms]
     rows[arm]["grad_norm"] = unmeasured
     v = trace.verdict(rows, E0)
