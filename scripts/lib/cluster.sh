@@ -389,9 +389,6 @@ require_server_env() {
   done
 }
 
-# pod_log_errors <log on $POD>: the last exception line and the frames of our own code in that log,
-# with Ray's escaped "\n" undone; a full traceback is ~40 KB of mostly library frames. An exception line
-# starts its line (after an optional Ray "(actor pid=N) " prefix): a logged training sample quoting one does not.
 # worker_py <args>: the Megatron policy worker venv's python on $POD (where megatron.core/bridge import),
 # stdout and stderr merged, minus the ~40 import-time warning lines (Apex, tvm_ffi, modelopt) every start prints;
 # tracebacks pass through and the exit status is python's.
@@ -400,12 +397,23 @@ worker_py() {
   EX "PYTHONWARNINGS=ignore $WORKER_PY $* 2>&1 | grep -vE '^\\[WARNING\\] Field|registry\\.py:85|info = core\\._register|Tried to register an operator|Duplicate registration|^  warnings\\.warn'; exit \${PIPESTATUS[0]}"
 }
 
+# pod_log_errors <log on $POD>: the frames of our own code in that log, then its first exception and the four
+# different ones that appear last (the last is often a consequence of one before), in the order they first
+# appear, each after the frames that lead to it, five at most, whatever library they are in (the line that
+# raised is often a library's); with Ray's escaped "\n" undone. A full traceback is ~40 KB of mostly library
+# frames. An exception line starts its line (after an optional Ray "(actor pid=N) " prefix): a logged training
+# sample quoting one does not.
 pod_log_errors() {
   EX "python3 - '$1' <<'PYEOF'
 import re, sys
 s = open(sys.argv[1], errors='replace').read().replace('\\\\n', '\\n')
-errs = re.findall(r'(?m)^(?:\([^)\\n]*\) )?[A-Za-z_.]*(?:Error|Exception): [^\\n]{0,300}', s)
-if not errs:
+# colour codes, and the count Ray puts after a line that several workers wrote
+s = re.sub(r'\\x1b\[[0-9;]*m| \[repeated \\d+x across cluster\][^\\n]*', '', s)
+# an exception line may have no message (AssertionError). Ray's RayTaskError(ValueError): ray::... is a header:
+# the worker's frames follow it, and the exception line that ends them is the one matched
+exception = r'(?:[A-Za-z_][\\w.]*)?(?:Error|Exception|Interrupt)(?:: [^\\n]{0,300}|\$)'
+found = list(re.finditer(r'(?m)^(\([^)\\n]*\) )?' + exception, s))
+if not found:
     sys.exit()
 ours = re.findall(r'File \"([^\"]*(?:/data/runs|tinker_cookbook|nemo_rl|megatron/bridge|/app/training)[^\"]*)\", line (\\d+), in (\\w+)', s)
 seen = []
@@ -414,7 +422,36 @@ for f in ours:
         seen.append(f)
 for f, n, fn in seen[-8:]:
     print(f'  {f}:{n} {fn}')
-print('ERROR', errs[-1])
+def bare(match):
+    # one exception appears with and without Ray's prefix, and again inside a quoted or JSON echo
+    return match.group(0)[len(match.group(1) or ''):].rstrip('\\x22\\x27})] ')
+def frames(k):
+    # the traceback block that ends at this exception: the indented lines right above it, among the lines of
+    # its writer (one Ray worker, or the process itself; workers write at once and their lines interleave)
+    who = found[k].group(1) or ''
+    block = []
+    for line in reversed(s[max(0, found[k].start() - 200000):found[k].start()].split('\\n')[:-1]):
+        if not line.startswith(who) or (not who and line.startswith('(')):
+            continue
+        text = line[len(who):]
+        # a wrapping exception whose name the pattern does not know puts its own line (Name: ... raised:)
+        # between the frames and the exception it quotes
+        if not block and (not text or re.match(r'[\\w.]+: ', text) and not re.match(exception, text)):
+            continue
+        if not text.startswith(' '):
+            break
+        block.append(line)
+    # the file of a SyntaxError has no function name
+    return re.findall(r'File \"([^\"]+)\", line (\\d+)(?:, in (\\S+))?', '\\n'.join(reversed(block)))[-5:]
+copies = {}
+for k, match in enumerate(found):
+    copies.setdefault(bare(match), []).append(k)
+kept = [copies[bare(found[0])]] + sorted(copies.values(), key=lambda ks: ks[-1])[-4:]
+for ks in sorted(set(map(tuple, kept))):
+    # an echo has no frames of its own: an exception takes those of its first copy that has any, of 20 tried
+    for f, n, fn in next(filter(None, map(frames, ks[:20])), []):
+        print(f'  raised: {f}:{n} {fn}'.rstrip())
+    print('ERROR', found[ks[0]].group(0))
 PYEOF"
 }
 
