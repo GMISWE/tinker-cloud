@@ -6,7 +6,7 @@ providing validation and documentation.
 """
 import math
 import struct
-from typing import Annotated, Any, Dict, Iterable, List, Literal, Optional, Sequence, Union
+from typing import Annotated, Any, Dict, Iterable, Iterator, List, Literal, Optional, Sequence, Union
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt, ValidationError, validator, model_validator
 
@@ -362,6 +362,18 @@ class ModelInput(BaseModel):
     tokens: Optional[TokenIds] = Field(default=None, description="Direct tokens")
     input_ids: Optional[TokenIds] = Field(default=None, description="Input IDs")
 
+    def iter_text_tokens(self) -> Iterator[int]:
+        """Use nonempty chunks first, then explicit tokens, then legacy input_ids.
+        Image chunks do not contribute text tokens even if they carry a tokens field."""
+        if self.chunks:
+            for chunk in self.chunks:
+                if chunk.type != "image" and chunk.tokens is not None:
+                    yield from chunk.tokens
+        elif self.tokens is not None:
+            yield from self.tokens
+        elif self.input_ids is not None:
+            yield from self.input_ids
+
 
 class Datum(BaseModel):
     """The wire datum after boundary validation: what every backend converter
@@ -370,26 +382,11 @@ class Datum(BaseModel):
     loss_fn_inputs: Dict[str, TensorData] = Field(..., description="Loss function inputs")
 
 
-def _model_input_holds_tokens(model_input: ModelInput) -> bool:
-    """Whether the form a converter reads holds a token. The form is the chunks when the list is not empty,
-    else `tokens` when it is not None, else `input_ids`, as verl's and automodel's converters pick it:
-    `{"tokens": [], "input_ids": [1]}` is read as its empty `tokens`. The tokens of a chunk list are those of
-    its text chunks: an image chunk counts as no token, even one that carries `tokens`, as nemo_rl's and
-    megatron_bridge's converters skip it and automodel's, torchtitan's and mlx's refuse image input.
-    nemo_rl's and megatron_bridge's `_extract_tokens` fall through to `tokens` when no text chunk holds a
-    token list; such a chunk list is refused here, so that fall-through is no longer reached."""
-    if model_input.chunks:
-        return any(chunk.tokens for chunk in model_input.chunks if chunk.type != "image")
-    if model_input.tokens is not None:
-        return bool(model_input.tokens)
-    return bool(model_input.input_ids)
-
-
 def refuse_empty_model_inputs(data: Sequence[Datum]) -> None:
     """Raises ValueError (a 400) naming the first datum whose model_input holds no token, as
     PromptInput.get_tokens refuses a prompt."""
     for i, datum in enumerate(data):
-        if not _model_input_holds_tokens(datum.model_input):
+        if next(datum.model_input.iter_text_tokens(), None) is None:
             raise ValueError(f"model_input of datum {i} holds no tokens")
 
 
@@ -447,16 +444,19 @@ def refuse_misshapen_inputs(data: Sequence[Datum]) -> None:
                                  f"{math.prod(tensor.shape)} values; data carries {len(tensor.values)}")
 
 
+_NO_BAD_TARGET: object = object()
+
+
 def _not_a_token_id(values: Any) -> Any:
-    """The first value of `values` (a list or an array) that is not a token id, an int at or above 0, else None.
-    A list's values are not typed at the boundary, so `True`, `"7"` and `7.0` reach here; an array's dtype
-    is the proto tensor's, so one that is not an integer dtype holds no token id."""
+    """The first value of `values` (a list or an array) that is not a token id, an int at or above 0, else
+    `_NO_BAD_TARGET`. A list's values are not typed at the boundary, so `True`, `"7"`, `7.0` and `None` reach
+    here; an array's dtype is the proto tensor's, so one that is not an integer dtype holds no token id."""
     if is_array(values):
         if values.dtype.kind not in "iu":
             return f"a {values.dtype} tensor"
         negative = values[values < 0]
-        return int(negative[0]) if negative.size else None
-    return next((v for v in values if type(v) is not int or v < 0), None)
+        return int(negative[0]) if negative.size else _NO_BAD_TARGET
+    return next((v for v in values if type(v) is not int or v < 0), _NO_BAD_TARGET)
 
 
 def refuse_non_token_targets(data: Sequence[Datum]) -> None:
@@ -469,7 +469,7 @@ def refuse_non_token_targets(data: Sequence[Datum]) -> None:
         if target is None:
             continue
         bad = _not_a_token_id(target.values)
-        if bad is not None:
+        if bad is not _NO_BAD_TARGET:
             raise ValueError(f"loss_fn_inputs['target_tokens'] of datum {i} holds {bad!r}, not a token id (an int >= 0)")
 
 

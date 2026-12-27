@@ -13,6 +13,7 @@ from typing import Dict, Optional, List, Tuple
 from fastapi import APIRouter, Depends, Header, HTTPException
 
 from ..services.sampling_service import SamplingService
+from ..core.loss_registry import UNSERVED_LOSS_FNS
 from ..core.sample_tasks import start_sample_task
 from ..core.task_manager import TaskManager
 from ..core.dependencies import (
@@ -148,7 +149,9 @@ def check_sample_extensions(request: ASampleRequest, prompt_len: int) -> None:
     if request.prompt_alt_tokens_k > 0:
         raise HTTPException(status_code=400, detail="prompt_alt_tokens_k is unsupported on this server")
     if request.record_stability_info:   # the SDK sends false by default
-        raise HTTPException(status_code=400, detail="record_stability_info is unsupported on this server")
+        # who set it may only have taken a client's default loss, so the refusal gives the loss's own reason
+        raise HTTPException(status_code=400, detail="record_stability_info is unsupported on this server. It is for training with "
+                            f"stable_reinforce, and {UNSERVED_LOSS_FNS['stable_reinforce']}")
     last_n = request.prompt_logprobs_last_n
     if last_n is not None:
         if not request.prompt_logprobs:

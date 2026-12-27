@@ -61,6 +61,7 @@ class Ranks:
         self.loads = []         # (adapter_dir, optimizer_dir)
         self.hold_save = None   # asyncio.Event a save waits for
         self.hold_step = None   # asyncio.Event a step waits for
+        self.step_held = asyncio.Event()   # set once a step waits for it
         self.swap_seconds = 0.0
         self.loras = {}         # tenant -> the LoraSpec add_tenant received
 
@@ -121,6 +122,7 @@ class Ranks:
     async def optim_step(self, tenant, adam):
         self.ops.append(("optim_step", tenant))
         if self.hold_step is not None:
+            self.step_held.set()
             await self.hold_step.wait()
         self._maybe_fault()
         return [{"grad_norm": adam.learning_rate, "swap_seconds": self.swap_seconds}] * self.num_ranks

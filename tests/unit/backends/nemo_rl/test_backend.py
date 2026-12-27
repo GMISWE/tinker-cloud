@@ -41,6 +41,12 @@ class FakeGeneration:
         return self.invalidate_ok
 
 
+@pytest.fixture(autouse=True)
+def no_workers_to_read(monkeypatch):
+    """A handover logs what its workers' GPUs hold; these policies have no workers."""
+    monkeypatch.setattr(nb, "_held_by_rank", lambda policy: [])
+
+
 class FakePolicy:
     def __init__(self, log):
         self.log = log

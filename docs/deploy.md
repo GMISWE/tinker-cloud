@@ -89,8 +89,12 @@ python -m tinker_cookbook.recipes.math_rl.train \
   group_size=16 \
   groups_per_batch=8 \
   learning_rate=1e-4 \
+  loss_fn=importance_sampling \
   log_path=/data/trajectories/math_rl
 '
 ```
+
+`loss_fn` is set because the recipe's default, `stable_reinforce`, is
+[not served](../release/README.md#training).
 
 Which recipes have run on which backend: [release/README.md](../release/README.md#recipes).

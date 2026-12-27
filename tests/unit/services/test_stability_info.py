@@ -8,6 +8,7 @@ from fastapi import HTTPException
 
 from tinkercloud.training.backends.fake.backend import FakeBackend
 from tinkercloud.training.checkpoints.store import CheckpointStore
+from tinkercloud.training.core.loss_registry import UNSERVED_LOSS_FNS
 from tinkercloud.training.models.requests import ASampleRequest
 from tinkercloud.training.routers.sampling import asample
 from tinkercloud.training.services.sampling_service import SamplingService
@@ -38,13 +39,14 @@ def _asample(tmp_path, monkeypatch, **fields) -> str:
     return asyncio.run(exercise())
 
 
-def test_record_stability_info_true_is_400_by_name(tmp_path, monkeypatch):
-    """Catches the field dropped without a word: a client that asked for stability records got a response
-    without them, and no error said the server keeps none."""
+def test_record_stability_info_true_is_400_saying_why_and_what_to_use(tmp_path, monkeypatch):
+    """Catches the field dropped without a word, and a refusal that names it alone: tinker-cookbook's RL loop sets it for its
+    default loss, so its user, who set neither, was not told that the loss is the cause or which one to use."""
     with pytest.raises(HTTPException) as refused:
         _asample(tmp_path, monkeypatch, record_stability_info=True)
     assert refused.value.status_code == 400
-    assert "record_stability_info" in refused.value.detail
+    assert refused.value.detail == ("record_stability_info is unsupported on this server. It is for training with stable_reinforce, "
+                                    "and " + UNSERVED_LOSS_FNS["stable_reinforce"])
 
 
 @pytest.mark.parametrize("fields", [{"record_stability_info": False}, {}], ids=["false", "absent"])

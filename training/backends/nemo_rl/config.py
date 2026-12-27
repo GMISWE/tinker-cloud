@@ -23,14 +23,15 @@ class NemoRLConfig(EnvConfig):
     megatron_precision_aware: bool = Field(True, description="use_precision_aware_optimizer")
     megatron_ep: int = Field(1, ge=1, description="Megatron expert_model_parallel_size; > 1 needs a model with experts")
     megatron_recompute: bool = Field(False, description="Megatron full activation recompute, one layer at a time (NeMo RL's uniform method)")
-    megatron_alloc_conf: Optional[str] = Field(None, description="PYTORCH_CUDA_ALLOC_CONF for the Megatron workers (e.g. expandable_segments:True); None = the raylet's")
+    megatron_alloc_conf: Optional[str] = Field(None, description="PYTORCH_CUDA_ALLOC_CONF for the Megatron workers (e.g. expandable_segments:True); None = the server's environment, else the raylet's; sampler=megatron refuses expandable_segments:True")
     megatron_logprob_chunk_size: Optional[int] = Field(None, ge=1, description="Megatron logprobs over sequence chunks of this many tokens, fp32 per chunk; None = the whole sequence at once")
     step_row_cap: int = Field(2 ** 20, ge=1, description="Most rows one optimizer step trains (the split train API's gbs), rounded down to DP x MBS; a forward_backward past it is refused")
     refit_buffer_memory_ratio: float = Field(0.3, description="Share of free GPU memory for the IPC refit buffer")
     vllm_max_connections: Optional[int] = Field(None, description="Concurrent connections per vLLM worker server; None = unbounded (engine queue)")
     vllm_max_logprobs: int = Field(20, ge=1, description="vLLM max_logprobs: cap on topk_sample_logprobs / topk_prompt_logprobs per request")
+    vllm_gpu_memory_utilization: float = Field(0.6, gt=0, le=1, description="Share of each GPU's memory vLLM takes for weights and KV cache; colocated, the Megatron worker's frozen weights stay on the GPU beside it")
     sampler: Literal["vllm", "megatron"] = Field("vllm", description="Engine that samples. megatron: Megatron's own, on the trainer's GPUs in batch-invariant mode, so at temperature 1 without top-p or top-k a sampled logprob has the trainer's bits; serves no stop strings and no top-k logprobs; needs megatron=True")
-    megatron_kv_cache_gb: int = Field(10, ge=1, description="KV cache of the megatron sampler on each GPU, in GiB")
+    megatron_kv_cache_gb: int = Field(10, ge=1, description="KV cache of the megatron sampler on each GPU, in GiB; a large model needs less: Qwen3-30B-A3B on four 80 GB GPUs ran out of memory at 10, and in one of three long runs at 6")
     # specs/021: vLLM either shares the training GPUs (sleeps during training,
     # IPC refit) or owns `inference_gpus` of create_model's num_gpus (NCCL refit).
     colocated: bool = Field(True, description="vLLM shares the training GPUs; False = separate inference GPUs")
@@ -56,6 +57,7 @@ class NemoRLConfig(EnvConfig):
         "refit_buffer_memory_ratio": "NRL_REFIT_BUFFER_MEMORY_RATIO",
         "vllm_max_connections": "TINKERCLOUD_VLLM_MAX_CONNECTIONS",
         "vllm_max_logprobs": "NEMORL_VLLM_MAX_LOGPROBS",
+        "vllm_gpu_memory_utilization": "NEMORL_VLLM_GPU_MEMORY_UTILIZATION",
         "sampler": "NEMORL_SAMPLER",
         "megatron_kv_cache_gb": "NEMORL_MEGATRON_KV_CACHE_GB",
         "colocated": "NEMORL_COLOCATED",

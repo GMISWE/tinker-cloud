@@ -7,6 +7,7 @@ logprobs and loss, and apply_optimizer_step() closes it (finish_train_step), the
 """
 import asyncio
 import enum
+import json
 import logging
 import math
 import time
@@ -20,6 +21,7 @@ from typing import Any, Callable, Coroutine, Dict, List, Optional, Union
 import httpx
 
 from ..base import BackendError, BackendHandle, ModelFailed, SampleRequestError, TrainingBackend
+from ..common import gpu_memory
 from ..common.errors import NonFiniteGradNorm
 from ..common.lora import text_config
 from ..common.scheduler import GroupScheduler, PassKey, one_at_a_time, pass_key
@@ -616,14 +618,14 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
         topk_sample_logprobs: int = 0,
         topk_prompt_logprobs: int = 0,
     ) -> Dict[str, Any]:
-        """Sample over the vLLM workers' HTTP servers, one request per call.
+        """Sample over the engine's HTTP servers, vLLM's or Megatron's, one request per call.
 
         specs/019: rows complete independently of other samples, a cancelled
         sample aborts its own generation, and an engine error fails only its
         own sample.
 
         BUG-015: `pinned_version` is the weight version a snapshot sampler was
-        created at. The live vLLM engine is refit to the current policy every
+        created at. The live engine is refit to the current policy every
         optim step, so a pinned sampler's compute_logprobs must NOT be served
         from it once versions diverge. v0-pinned samplers (DPO's frozen
         reference) are served from NeMo RL's built-in frozen reference model.
@@ -1102,8 +1104,9 @@ async def _drain_samples(handle: NemoRLHandle) -> None:
 
 
 MEGATRON_ENGINE_CHECK_S = 10.0   # how long a dead engine can go unseen by the samples in flight
-# For an engine that dies inside a handover. A handover copies the weights between the CPU and the GPU at most; no
-# large model was timed (hypothesis).
+# For an engine that dies inside a handover, which moves weights, gradients and optimizer state between the CPU and the
+# GPU and, for a model with experts, refits the engine's copy. Not timed alone: in two runs of 180 steps of Qwen3-30B-A3B
+# on four H100 (2026-12-25), no sampling or training phase, each with a handover in it, took more than 59 s.
 MEGATRON_ENGINE_TIMEOUT_S = 300.0
 
 
@@ -1226,6 +1229,7 @@ async def _gpus_to_trainer(handle: NemoRLHandle, operation: str, reloaded: bool 
     handle.gpus = GpuHolder.TRAINER
     if take_engine:   # a drain the caller started is the caller's to end
         handle.draining = False
+        await _log_handover(handle, GpuHolder.TRAINER, operation, handle.weight_version)
 
 
 async def _gpus_to_engine(handle: NemoRLHandle, operation: str, refit_to: Optional[int] = None) -> None:
@@ -1246,10 +1250,51 @@ async def _gpus_to_engine(handle: NemoRLHandle, operation: str, refit_to: Option
                                handle.policy, handle.policy_generation)
     except Exception as e:
         raise await _fail_model(handle, f"the engine could not take the GPUs: {_last_line(e)}", operation) from e
+    if handle.colocated_inference and handle.gpus is GpuHolder.TRAINER:
+        await _log_handover(handle, GpuHolder.ENGINE, operation,
+                            handle.generation_synced_version if refit_to is None else refit_to)
+    # no await from here to the caller's bump of weight_version: a sample admitted between them would be served
+    # by a version newer than the latest
     if refit_to is not None:
         handle.generation_synced_version = refit_to
     if handle.colocated_inference:
         handle.gpus = GpuHolder.ENGINE
+
+
+# The limit on a reading in a worker, and on the wait for the workers.
+HELD_TIMEOUT_S = 10.0   # a reading took 7 to 13 ms over four workers, the first 117 ms (2026-12-26)
+
+
+async def _log_handover(handle: NemoRLHandle, holder: GpuHolder, operation: str, weight_version: int) -> None:
+    """One log line with what each trainer rank's GPU holds after the handover to `holder`, in GiB (`held_now` in
+    `common/gpu_memory.py`). The engine's own part is a process of `processes`; Megatron's engine runs in the
+    trainer's process. `weight_version` is of the weights `holder` has. The handover is done, so a reading that
+    fails is an error in the log and not the model's."""
+    from ray.exceptions import RayError
+    try:
+        ranks = await asyncio.to_thread(_held_by_rank, handle.policy)
+    except RayError as e:
+        logger.error("Model %s: what the GPUs hold after the handover to the %s could not be read: %s", handle.model_id,
+                     holder.value, _last_line(e))
+        return
+    logger.info("GPU handover %s", json.dumps({
+        "model_id": handle.model_id, "to": holder.value, "operation": operation,
+        "weight_version": weight_version, "ranks_gib": ranks}))
+
+
+def _held_by_rank(policy) -> List[Dict[str, Any]]:
+    """`gpu_memory.held_now_within` of each policy worker. The Megatron worker sees every GPU of its node and uses
+    the one of its LOCAL_RANK; the DTensor worker sees only its own. `fn` goes by keyword, as in `_dead_engine_ranks`."""
+    import ray
+
+    def held(worker) -> Dict[str, Any]:
+        import os
+        import torch
+        return gpu_memory.held_now_within(
+            HELD_TIMEOUT_S, int(os.environ["LOCAL_RANK"]) if torch.cuda.device_count() > 1 else 0)
+
+    return ray.get([w.__ray_call__.remote(fn=held) for w in policy.worker_group.workers],
+                   timeout=HELD_TIMEOUT_S)
 
 
 async def _refit(handle: NemoRLHandle) -> None:

@@ -28,7 +28,7 @@ def model(service_client):
 
 
 @pytest.mark.parametrize("loss_fn,words", [
-    ("stable_reinforce", ["stable_reinforce", "not published", "ppo", "gspo"]),
+    ("stable_reinforce", ["stable_reinforce", "not published", "importance_sampling", "ppo", "'gspo' where the backend serves it"]),
     ("custom", ["custom_loss_server_side", "client-side"]),
 ])
 def test_losses_whose_meaning_is_not_served_are_400_saying_why(server, model, loss_fn, words):

@@ -110,8 +110,8 @@ def _deep_merge(base: dict, overlay: dict) -> dict:
 
 def load_config(path: str) -> dict:
     """The yaml at `path` over nemo_rl's `defaults:` include chain (one relative
-    path or a list): the bases merged in order, the file's own keys last.
-    A cycle raises LiftError with the chain of repeated includes."""
+    path string or a list of strings): the bases merged in order, the file's own keys last.
+    Invalid defaults shapes raise LiftError; a cycle includes the chain of repeated includes."""
     return _load_config(path, ())
 
 
@@ -131,6 +131,8 @@ def _load_config(path: str, ancestors: tuple[str, ...]) -> dict:
         return config
     if isinstance(bases, str):
         bases = [bases]
+    if not isinstance(bases, list) or not all(isinstance(base, str) for base in bases):
+        raise LiftError(f"{path}: defaults is {bases!r}; expected a file name or a list of file names")
     merged: dict = {}
     chain = (*ancestors, identity)
     for base in bases:

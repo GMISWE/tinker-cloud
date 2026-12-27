@@ -1,11 +1,12 @@
-"""A pass's GPU memory: what a rank reads of its own process and device, and how a backend
-reports the ranks' readings in the pass's result.
+"""GPU memory as a rank reads it: of a pass, which a backend reports in the pass's result, and of one
+moment (`held_now`), for a log.
 
 A rank restarts the allocator's peaks when a pass starts and reads when it ends. The backend then
 gives every request of the pass each reading as `<name>:max`, the largest over the ranks.
 """
 import contextlib
-from typing import Dict, Iterator, List
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, Iterator, List
 
 import torch
 
@@ -24,6 +25,40 @@ def reading() -> Dict[str, int]:
     return {"gpu_allocated_peak_bytes": torch.cuda.max_memory_allocated(),
             "gpu_reserved_peak_bytes": torch.cuda.max_memory_reserved(),
             "gpu_device_used_bytes": total - free}
+
+
+def held_now_within(seconds: float, device: int) -> Dict[str, Any]:
+    """`held_now`, or a TimeoutError after `seconds`. It runs in a thread of its own: a driver call that hangs then
+    does not hold the caller, which may be the one call an actor runs at a time."""
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        return pool.submit(held_now, device).result(timeout=seconds)
+    finally:
+        pool.shutdown(wait=False)
+
+
+def held_now(device: int) -> Dict[str, Any]:
+    """What GPU `device` (this process's index of it) holds now, in GiB. `allocated` and `reserved` are this process's
+    allocator: its tensors, and those with the blocks it keeps. `free` is what no process has. `processes` is each
+    process's share as the driver counts it, the largest first (None: the driver does not tell); it has no names,
+    because in a container the driver's process ids are the host's.
+
+    The caller names the device: PyTorch keeps the current one per thread. The device is read through the driver:
+    `torch.cuda.mem_get_info` starts a CUDA context, about half a GiB, in a process that has none on it."""
+    import pynvml
+    pynvml.nvmlInit()
+    try:
+        gpu = pynvml.nvmlDeviceGetHandleByUUID(f"GPU-{torch.cuda.get_device_properties(device).uuid}")
+        free = pynvml.nvmlDeviceGetMemoryInfo(gpu).free
+        shares = [p.usedGpuMemory for p in pynvml.nvmlDeviceGetComputeRunningProcesses(gpu)]
+    finally:
+        pynvml.nvmlShutdown()
+    return {"allocated": _gib(torch.cuda.memory_allocated(device)), "reserved": _gib(torch.cuda.memory_reserved(device)),
+            "free": _gib(free), "processes": None if None in shares else sorted(map(_gib, shares), reverse=True)}
+
+
+def _gib(count: int) -> float:
+    return round(count / 2**30, 2)
 
 
 @contextlib.contextmanager

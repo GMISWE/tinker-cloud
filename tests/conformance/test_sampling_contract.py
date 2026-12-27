@@ -94,3 +94,19 @@ def test_prompt_plus_max_tokens_over_context_is_400(service_client, tmp_path):
                   sampling_params=types.SamplingParams(max_tokens=25, seed=1)).result()
     msg = str(ei.value)
     assert "prompt_len 40" in msg and "max_tokens 25" in msg and "context 64" in msg
+
+
+def test_a_sample_refused_for_a_later_prompt_runs_no_backend_samples(service_client, server):
+    """Catches checking only the last prompt, and pins the failed future without partial execution."""
+    tc, sc = _client(service_client, "all-prompts")
+    r = server.post("/api/v1/sample", {
+        "prompts": [[1, 2, 3], [4] * 2047, [5]], "sampling_params": {"max_tokens": 2},
+        "sampling_session_id": sc._sampling_session_id, "seq_id": 20,
+    })
+    assert r.status_code == 200, r.text
+    request_id = r.json()["request_id"]
+    failed = server.post("/api/v1/retrieve_future", {"request_id": request_id})
+    assert failed.status_code == 400, failed.text
+    assert failed.json()["error"] == (
+        "[fake] sample: prompt_len 2047 + max_tokens 2 = 2049 exceeds the model context 2048")
+    assert [t for t in server.trace() if t["op"] == "sample" and t["model_id"] == tc.model_id] == []

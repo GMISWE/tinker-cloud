@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
-from ..base import SampleRequestError
+from ..base import BackendError, SampleRequestError
 from ..common.sampling.eos import ignores_eos
 
 logger = logging.getLogger(__name__)
@@ -24,7 +24,7 @@ class SGLangClient:
     Handles text generation with support for:
     - Input token IDs
     - Sampling parameters (temperature, top_p, max_tokens)
-    - Prompt logprobs extraction with defensive None handling
+    - Prompt logprobs extraction with complete prompt scoring
     """
 
     def __init__(self, base_url: str, http: httpx.AsyncClient, timeout: float = 60.0):
@@ -67,6 +67,7 @@ class SGLangClient:
 
         Raises:
             SampleRequestError: stop=[] with stop_token_ids, which SGLang cannot honor
+            BackendError: If SGLang did not score every prompt token after the first
             httpx.HTTPError: If SGLang request fails
             ValueError: If response format is invalid
         """
@@ -144,7 +145,7 @@ class SGLangClient:
 
             # Extract prompt logprobs if requested
             if prompt_logprobs:
-                input_logprobs = meta_info.get("input_token_logprobs", [])
+                input_logprobs = meta_info.get("input_token_logprobs")
 
                 # One entry per prompt token, position 0 = None (no logprob for
                 # the first token), matching the NeMo RL backend. SGLang has
@@ -152,7 +153,13 @@ class SGLangClient:
                 # sentinel; normalise both to the same shape.
                 normalized = self._normalize_logprob_entries(input_logprobs)
                 tail = normalized[1:] if normalized and normalized[0] is None else normalized
-                result["prompt_logprobs"] = [None] + [0.0 if lp is None else lp for lp in tail]
+                if input_logprobs is None or len(tail) != len(input_ids) - 1 or None in tail:
+                    raise BackendError(
+                        f"SGLang server {self.base_url} returned {len(normalized)} prompt logprob entries but "
+                        f"did not score all of the {len(input_ids)} prompt tokens",
+                        backend="miles", operation="sample",
+                    )
+                result["prompt_logprobs"] = [None] + tail
 
             logger.debug(f"Generated {len(output_tokens)} tokens from SGLang")
             return result
