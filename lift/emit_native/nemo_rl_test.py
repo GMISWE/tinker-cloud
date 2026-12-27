@@ -108,8 +108,22 @@ def test_template_text_the_framework_would_reinterpret_is_refused(tmp_path, text
     assert reading in rpt.records[0].refusal.reason
 
 
-@pytest.mark.parametrize("template", [_OMITTED, None, "default\n", "other.JINJA"],
-                         ids=["omitted", "null-passthrough", "file-sentinel-with-newline", "file-uppercase-suffix"])
+@pytest.mark.parametrize("reference", ["amount", "policy.model_name"],
+                         ids=["unresolved-reference", "silently-resolved-reference"])
+def test_template_file_interpolation_cannot_be_emitted_inline(tmp_path, reference):
+    """Config interpolation would reject an unknown reference or silently replace a known one."""
+    text = "Cost: ${" + reference + "} {{ messages[0]['content'] }}"
+    lifted = _lift_with_chat_template(tmp_path, _template_file(tmp_path, text))
+    assert list(lifted.assets.values()) == [text]
+    out, rpt = _emit_native(lifted)
+    assert rpt.stopped and not isinstance(out, NativeEmission)
+    assert "interpolation" in rpt.records[0].refusal.reason
+
+
+@pytest.mark.parametrize("template", [_OMITTED, None, "default\n", "other.JINJA",
+                                     "Cost: $5 {{ messages[0]['content'] }}"],
+                         ids=["omitted", "null-passthrough", "file-sentinel-with-newline",
+                              "file-uppercase-suffix", "literal-dollar-with-jinja"])
 def test_chat_template_round_trips_through_the_native_config(tmp_path, template):
     """Text the framework reads as inline template text is written inline and keeps its identity."""
     if isinstance(template, str):

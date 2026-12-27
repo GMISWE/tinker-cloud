@@ -621,7 +621,7 @@ def _renderer(knobs: _Knobs) -> str:
             try:
                 with open(template) as file:
                     template = file.read()
-            except OSError as error:
+            except (OSError, UnicodeDecodeError) as error:
                 raise LiftError(f"{knobs.source}: cannot read {key} {template!r}: {error}") from error
         renderer = "jinja:" + hashlib.sha256(template.encode()).hexdigest()[:8]
         knobs.assets[renderer] = template

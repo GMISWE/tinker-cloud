@@ -8,6 +8,7 @@ import pytest
 import yaml
 
 from lift import ir
+from lift.coverage import main as coverage_main
 from lift.frontends.nemo_rl import LiftError, elaborate_sft, load_config, resolve
 from lift.passes import DEFAULT_PIPELINE, default_registry
 from lift.pass_manager import EquivalenceLevel, PassManager
@@ -187,6 +188,23 @@ def test_a_missing_template_file_raises_with_its_name(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     with pytest.raises(LiftError, match=r"policy\.tokenizer\.chat_template.*missing\.jinja"):
         _lift_with_template(recipes, {"chat_template": "missing.jinja"})
+
+
+def test_an_undecodable_template_reports_context_and_coverage_continues(tmp_path, monkeypatch, capsys):
+    """Bad file bytes must become a row error, not abort the survey before its next config."""
+    template = tmp_path / "chat.jinja"
+    template.write_bytes(b"\xff\xfe")
+    with pytest.raises(LiftError, match=r"config\.yaml: cannot read policy\.tokenizer\.chat_template.*chat\.jinja"):
+        _lift_with_template(tmp_path, {"chat_template": str(template)})
+    (tmp_path / "next.yaml").write_text(yaml.safe_dump(load_config(BASE_FIXTURE)))
+    monkeypatch.setattr("sys.argv", ["lift.coverage", str(tmp_path)])
+    coverage_main()
+    output = capsys.readouterr().out
+    assert "| config.yaml | sft | error |" in output
+    assert str(tmp_path / "config.yaml") in output
+    assert "policy.tokenizer.chat_template" in output and str(template) in output
+    assert "| next.yaml | sft | lifted |" in output
+    assert "strict (E0): lifted 1/2 -> 1 programs" in output
 
 
 def test_megatron_variant_elaborates_completely():

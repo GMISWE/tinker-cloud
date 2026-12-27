@@ -310,6 +310,11 @@ class EmitNativeNemoRLPass:
             template_text = self.assets.get(renderer)
             if template_text is None:
                 return Outcome.refused(f"template text missing for {renderer}", layers.render)
+            if "${" in template_text:
+                return Outcome.refused(
+                    "the framework applies config interpolation to inline template text, not file contents",
+                    layers.render,
+                )
             reading = chat_template_reading(template_text)
             if reading != "inline":
                 read_as = "the model-template sentinel" if reading == "default" else "a template file path"
