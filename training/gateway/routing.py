@@ -1,4 +1,5 @@
 """Which engine a request names, read from the id in its path, query or body."""
+import json
 import re
 from typing import Any, Iterator, Optional, Tuple
 from urllib.parse import parse_qs, quote, unquote
@@ -103,14 +104,21 @@ def _zstd_proto_model_id(body: bytes) -> Iterator[str]:
 
 
 def json_doc(content_type: bytes, content_encoding: bytes, body: bytes) -> Optional[dict]:
-    """The body as a JSON object, or None when it is not one the gateway opens: a proto or
-    compressed body, or one the engine will reject with 422."""
+    """The body as a JSON object. None when the gateway does not open it: a proto or compressed body, one `json` cannot
+    read, or one holding a lone surrogate."""
     if content_encoding or content_type.startswith(PROTO_CONTENT_TYPE):
         return None
     try:
         doc = orjson.loads(body)
     except orjson.JSONDecodeError:
-        return None
+        # the engine parses with `json`, which also takes NaN and Infinity: a create it takes and the gateway did
+        # not open would make a model with no row, which the reaper frees
+        try:
+            doc = json.loads(body)
+            # a lone surrogate stays unopened: it cannot be encoded, so the gateway can look up and store nothing by it
+            json.dumps(doc, ensure_ascii=False).encode()
+        except (ValueError, RecursionError):
+            return None
     return doc if isinstance(doc, dict) else None
 
 
