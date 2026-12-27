@@ -1,8 +1,10 @@
 """Answers the gateway and an engine give alike: a request that does not validate, and a state server that cannot serve."""
+import json
 import logging
 import math
 from typing import Any
 
+from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -26,6 +28,15 @@ def validation_refusal(exc: RequestValidationError) -> JSONResponse:
     """FastAPI's own 422 body, with each float that is not finite written as its name: the body echoes the
     input it refused, JSON has no NaN or Infinity, and the server's parser reads both."""
     return JSONResponse(status_code=422, content={"detail": _name_non_finite(jsonable_encoder(exc.errors()))})
+
+
+def refuse_lone_surrogates(field: str, value: Any) -> None:
+    """400 naming `field` when a string in `value`, a JSON value the server is about to store, holds a lone surrogate:
+    JSON's \\ud800 parses, but no response holding it can be encoded, so every later read of the record answers 500."""
+    try:
+        json.dumps(value, ensure_ascii=False).encode()
+    except UnicodeEncodeError:
+        raise HTTPException(status_code=400, detail=f"{field} holds a lone surrogate, which is not valid Unicode") from None
 
 
 def state_refusal(exc: Exception, path: str) -> JSONResponse:

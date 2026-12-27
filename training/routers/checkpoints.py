@@ -48,6 +48,7 @@ from ..models.responses import (
     SaveWeightsForSamplerResult,
 )
 from ..utils import generate_request_id
+from ..utils.refusals import refuse_lone_surrogates
 from ..utils.helpers import CREATE_FAILED_HEADER, create_via_load_id
 from ..core.model_state import serving_model
 
@@ -71,6 +72,7 @@ async def save_weights(
     Save model weights to disk.
     This operation is asynchronous - use retrieve_future to check status.
     """
+    refuse_lone_surrogates("user_metadata", request.user_metadata)
     request_id = generate_request_id()
 
     # Check if model exists
@@ -119,6 +121,7 @@ async def save_weights_for_sampler(
     Save weights for SGLang sampler.
     This operation is asynchronous - use retrieve_future to check status.
     """
+    refuse_lone_surrogates("user_metadata", request.user_metadata)
     request_id = generate_request_id()
 
     # Check if model exists
@@ -242,6 +245,7 @@ async def load_weights(
     fails the future when the checkpoint or backend cannot provide it.
     Session addressing creates the model first (`_create_via_load`).
     """
+    refuse_lone_surrogates("user_metadata", request.user_metadata)
     try:
         creates = request.creates()
     except ValueError as e:
