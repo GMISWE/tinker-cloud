@@ -39,6 +39,7 @@ def test_every_request_of_a_shared_pass_reports_the_largest_reading_over_the_ran
         # two requests queue behind a held step, so they run as one pass
         ranks.hold_step = asyncio.Event()
         step = asyncio.create_task(backend.apply_optimizer_step(handle, AdamParams(learning_rate=0.5, **ADAM)))
+        await asyncio.wait_for(ranks.step_held.wait(), 10)   # `queued` counts a step that has not started
         both = [asyncio.create_task(backend.forward_backward(handle, [ce_datum(tokens)], "cross_entropy"))
                 for tokens in ([1, 2, 3], [7, 8])]
         while backend._groups["g"].scheduler.queued() < 2:
