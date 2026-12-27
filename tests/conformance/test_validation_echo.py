@@ -35,3 +35,28 @@ def test_a_missing_field_echoes_surrogate_keys_and_values_without_losing_unicode
     error = next(error for error in response.json()["detail"] if error["loc"] == ["body", missing])
     assert error["type"] == "missing"
     assert error["input"] == body
+
+
+@pytest.mark.parametrize("kind", ["zero", "invalid-utf8", "protobuf"])
+def test_a_large_binary_body_has_a_bounded_validation_echo(server, kind):
+    """Catches whole-body expansion for NUL/invalid bytes and a real protobuf request mislabeled as JSON."""
+    body = (b"\xff" if kind == "invalid-utf8" else b"\x00") * 5_000_000
+    if kind == "protobuf":
+        from tinkercloud.training.proto import tinker_public_pb2 as pb
+
+        message = pb.ForwardBackwardRequest(model_id="m", loss_fn="cross_entropy", seq_id=255)
+        message.data.add().model_input.add().encoded_text.tokens = body
+        body = message.SerializeToString()
+    response = server.post_raw("/api/v1/forward_backward", body, {"Content-Type": "application/json"})
+    assert response.status_code == 422, response.status_code
+    refused = response.json()
+    error = refused["detail"][0]
+    assert error["type"] == "json_invalid"
+    suffix = f"... [first 1024 of {len(body)} bytes]"
+    # Each preview byte needs at most six JSON bytes (NUL is escaped as \\u0000).
+    metadata = {"detail": [{**error, "input": ""}]}
+    fixed_size = len(json.dumps(metadata, ensure_ascii=True, separators=(",", ":")).encode())
+    bound = fixed_size + 6 * 1024 + len(suffix)
+    print(f"{server.mode} {kind}: request={len(body)} response={len(response.content)} bound={bound}")
+    assert len(response.content) <= bound
+    assert error["input"] == body[:1024].decode("utf-8", "backslashreplace") + suffix
