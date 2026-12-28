@@ -112,6 +112,7 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
     config: NemoRLConfig
     # TinkerSumCELoss / TinkerSumPGLoss (cispo is its use_cispo); dro has no NeMo RL loss.
     SUPPORTED_LOSS_FNS = frozenset({"cross_entropy", "importance_sampling", *_CLIPPED_LOSS_FNS})
+    TARGETS_FROM_INPUT = True   # NeMo RL's losses read the next token of input_ids
     SUPPORTED_OPTIMIZERS = frozenset({"adamw"})   # no Muon on this path
 
     def __init__(self, overrides: Optional[Dict[str, Any]] = None):

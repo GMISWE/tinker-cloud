@@ -396,13 +396,8 @@ def _expand_chunks_to_full_sequence(datum: Datum, image_token_id: int) -> torch.
     for Qwen3-VL). The resulting sequence matches the full expanded sequence
     that the cookbook used to compute target_tokens and weights.
     """
-    all_tokens: list = []
-    for chunk in datum.model_input.chunks or []:
-        if chunk.type == "image":
-            all_tokens.extend([image_token_id] * int(chunk.expected_tokens or 0))
-        else:
-            all_tokens.extend(chunk.tokens or [])
-    return torch.tensor(all_tokens, dtype=torch.long)
+    tokens = [image_token_id if token is None else token for token in datum.model_input.tokens_by_position()]
+    return torch.tensor(tokens, dtype=torch.long)
 
 
 def _extract_images(datum: Datum) -> list:

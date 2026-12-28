@@ -9,7 +9,7 @@ import logging
 from typing import Dict, List, Any, Optional
 
 from ..backends.base import TrainingBackend, UnsupportedFeatureError, wire_shape
-from ..models.requests import OptimParams
+from ..models.requests import OptimParams, target_not_in_input
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +50,28 @@ class TrainingService:
                     backend=type(self.backend).__name__,
                     suggestion=f"this backend reads [N, K] target_tokens under: {served}",
                 )
+
+    def check_targets_follow_input(self, data: List[Any], loss_fn: str) -> None:
+        """Raises UnsupportedFeatureError for a rank-1 `target_tokens` that a TARGETS_FROM_INPUT backend would replace
+        with model_input's next token. The router calls it before it queues the pass."""
+        if not self.backend.TARGETS_FROM_INPUT:
+            return
+        weighed_by = "weights" if loss_fn == "cross_entropy" else "advantages"
+        for i, datum in enumerate(data):
+            target = datum.loss_fn_inputs.get("target_tokens")   # RL datums may carry none
+            if target is None or len(wire_shape(target)) > 1:   # [N, K]: the loss reads the targets sent
+                continue
+            differing = target_not_in_input(datum, weighed_by)
+            if differing is None:
+                continue
+            position, sent, following = differing
+            way_out = ("" if loss_fn not in self.backend.NK_TARGET_LOSS_FNS else
+                       ", or send every datum's target_tokens and weights in shape [N, 1] to train them as sent")
+            raise UnsupportedFeatureError(
+                f"target_tokens[{position}] of datum {i} is {sent} where model_input goes on with {following}",
+                backend=type(self.backend).__name__,
+                suggestion=f"this backend trains and scores the input's next token: set {weighed_by} to 0 there{way_out}",
+            )
 
     async def forward(
         self,

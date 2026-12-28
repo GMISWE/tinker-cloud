@@ -70,6 +70,7 @@ def _submit_pass(
         raise HTTPException(status_code=400, detail=str(e)) from e
     try:
         service.check_target_rank(batch.data, batch.loss_fn)
+        service.check_targets_follow_input(batch.data, batch.loss_fn)
     except UnsupportedFeatureError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     run = service.forward if forward_only else service.forward_backward

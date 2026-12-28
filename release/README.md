@@ -84,6 +84,7 @@ Releases older than 0.37.0 were not run for this reading.
 | `forward_backward`, `dro` | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ✅ |
 | `forward_backward`, `stable_reinforce`, `custom` | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ |
 | `[N, K]` `target_tokens` | ⛔ | ⛔ | ✅ under `cross_entropy` | ⛔ | ⛔ | ⛔ |
+| `[N]` `target_tokens` other than the input's next tokens | ⛔ | ⛔ | ⛔, ✅ as `[N, 1]` under `cross_entropy` | ✅ | ➖ | ➖ |
 | Proto bodies, sparse tensors, zstd | ❔ | ❔ | ❔ | ❔ | ❔ | ✅ |
 | Image chunks in `model_input` | ⛔ | ❔ | ➖ | ⛔ | ➖ | ❔ |
 | `optim_step`, AdamW | ✅ at the server's clip, betas, eps and weight decay only | ✅ | ✅ | ✅ | ✅ | ✅ |
