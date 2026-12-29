@@ -92,8 +92,15 @@ Releases older than 0.37.0 were not run for this reading.
 
 `stable_reinforce` is refused because Tinker has not published its objective, and so is the
 `record_stability_info=true` its sampling needs. A recipe that trains with it by default, such as `math_rl`, needs
-another loss: `loss_fn=importance_sampling`, or on automodel `score_centering`, which reads the sampler's top-k
-logprobs (`topk_sample_logprobs=K`). `custom` runs client-side: the server tells the SDK so.
+another loss: `loss_fn=importance_sampling`, or on automodel `score_centering`. `custom` runs client-side: the server
+tells the SDK so.
+
+`score_centering` reads the sampler's top-k at each position, sampled with `topk_sample_logprobs=K` (at most 20 on
+automodel) and sent back as `sampler_topk_token_ids` and `sampler_topk_logprobs`, `[T, K]` each: at a sampled
+position the row of the SDK's `topk_logprobs_np`, elsewhere the SDK's empty cell `(0, -99999.0)`. automodel's vLLM
+returns raw logprobs, from before temperature, top-p and top-k: they are
+the distribution a token was drawn from only at temperature 1 with neither filter, so sample that way for this loss.
+The server keeps no state and cannot check it.
 
 ### Sampling
 

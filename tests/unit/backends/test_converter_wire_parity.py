@@ -29,6 +29,11 @@ RL = {"target_tokens": ("int64", [N], [12, 13, 14, 15, 16, 17]),
       "logprobs": ("float32", [N], [-0.5, -1.0, -1.5, -2.0, -2.5, -3.0]),
       "advantages": ("float32", [N], [0.0, 0.0, 1.0, -1.0, 0.5, 2.0])}
 LABELS = {"labels": ("int64", [1], [3])}
+SC = {"target_tokens": ("int64", [N], [12, 13, 14, 15, 16, 17]),
+      "advantages": ("float32", [N], [0.0, 0.0, 1.0, -1.0, 0.5, 2.0]),
+      "sampler_topk_token_ids": ("int64", [N, 2], [0, 0, 0, 0, 13, 7, 14, 0, 15, 9, 16, 2]),
+      "sampler_topk_logprobs": ("float32", [N, 2], [-99999.0, -99999.0, -99999.0, -99999.0, -0.1, -2.5,
+                                                   -0.2, -99999.0, -0.3, -1.5, -0.4, -1.2])}
 
 
 def _both_arrivals(inputs):
@@ -107,7 +112,7 @@ def _torchtitan(data, loss_fn):
 
 @pytest.mark.parametrize("convert,loss_fn,inputs", [
     (_verl, "cross_entropy", CE), (_verl, "cross_entropy", CE_NK), (_verl, "importance_sampling", RL),
-    (_automodel, "cross_entropy", CE), (_automodel, "importance_sampling", RL),
+    (_automodel, "cross_entropy", CE), (_automodel, "importance_sampling", RL), (_automodel, "score_centering", SC),
     (_nemo_rl, "cross_entropy", CE), (_nemo_rl, "importance_sampling", RL),
     (_megatron_bridge, "cross_entropy", LABELS),
     (_miles, "cross_entropy", CE), (_miles, "importance_sampling", RL),
