@@ -134,7 +134,7 @@ end and its metric moved the right way. "Parity" means its result matched the nu
 | `rl_basic` | Ran 2026-08-31, 30 steps | Ran 2026-08-04 | Ran 2026-08-03, 15 steps | Ran 2026-10-30, 3 steps |
 | `rl_loop` | — | Ran 2026-03 | — | — |
 | `math_rl` | ❔ | Ran 2026-09-04 | — | — |
-| `chat_sl` | — | **Parity** 2026-11-18: gpt-oss-120b, test NLL 0.5033 against 0.5032 ([W&B report](https://wandb.ai/zhuguoliangcs-gmi-cloud/TinkerCloud-GMICloud-GavinZhu/reports/gpt-oss-120b-on-TinkerCloud:-test-NLL-vs-Tinker--VmlldzoxODMyNzIyOQ==)) | — | — |
+| `chat_sl` | — | **Parity** 2026-11-18: gpt-oss-120b, test NLL 0.5033 against 0.5032 ([W&B report](https://wandb.ai/zhuguoliangcs-gmi-cloud/TinkerCloud-GMICloud-GavinZhu/reports/gpt-oss-120b-on-TinkerCloud:-test-NLL-vs-Tinker--VmlldzoxODMyNzIyOQ==)). **Parity** 2026-12-28, tulu3 at rank 16 and lr 3e-4, test NLL scored by the Megatron sampler: Qwen3-8B 0.5406 against 0.5438, Llama-3.1-8B 0.5890 against 0.5863. Ran 2026-12-28, same setup: Llama-3.2-1B 0.8108 against 0.8038, outside the ±0.005 parity line; its output layer shares the embedding's weight, so the server did not train the unembedding LoRA that Tinker trains | — | — |
 | `multiplayer_rl/guess_number` | — | Ran 2026-07-06 | — | — |
 | `preference/shorter` | — | Ran 2026-07-06 | — | — |
 | `preference/dpo` | — | Runs; converges slower than the recipe's README, open | — | — |
