@@ -5,7 +5,8 @@ back to per-request outputs (R3).
 Layout: Tinker's own. model_input has length T and every loss input
 (target_tokens, weights, logprobs, advantages) has length T; the logits at
 position t score target_tokens[t]. The loss consumes this directly, so there is
-no sequence reconstruction and no shift.
+no sequence reconstruction and no shift. The sampler's top-k inputs of
+score_centering are [T, K]: row t is the sampler's head at position t.
 
 One pass may carry several requests (consecutive passes of one model with the
 same loss, coalesced by the backend's queue). Validation is per request
@@ -15,12 +16,14 @@ coalesce() joins valid requests, pads the rows to a multiple of the rank count
 shard() cuts one equal chunk per rank, so every rank runs the same number of
 micro-steps and FSDP2's collectives line up.
 """
+import math
 from dataclasses import dataclass
 from enum import Enum
 from typing import Dict, List, Sequence, Tuple
 
 import torch
 
+from ...core.tensor_values import TOPK_MASK_LOGPROB
 from ...models.requests import Datum
 
 
@@ -33,6 +36,7 @@ class LossFn(str, Enum):
     PPO = "ppo"
     CISPO = "cispo"
     GSPO = "gspo"
+    SCORE_CENTERING = "score_centering"
 
 
 # loss_fn -> the loss_fn_inputs it reads; every one is required and no other
@@ -43,26 +47,31 @@ LOSS_INPUTS: Dict[LossFn, Tuple[str, ...]] = {
     LossFn.PPO: ("target_tokens", "logprobs", "advantages"),
     LossFn.CISPO: ("target_tokens", "logprobs", "advantages"),
     LossFn.GSPO: ("target_tokens", "logprobs", "advantages", "sequence_ratio_mask"),
+    LossFn.SCORE_CENTERING: ("target_tokens", "advantages", "sampler_topk_token_ids", "sampler_topk_logprobs"),
 }
 
-_FLOAT_INPUTS = ("weights", "logprobs", "advantages", "sequence_ratio_mask")
+_FLOAT_INPUTS = ("weights", "logprobs", "advantages", "sequence_ratio_mask", "sampler_topk_logprobs")
+# Inputs with K values per token, [T, K]: the sampler's top-k ids and logprobs at each position.
+_TOPK_INPUTS = ("sampler_topk_token_ids", "sampler_topk_logprobs")
 
 
 @dataclass(frozen=True)
 class RequestRows:
-    """One request's datums as 1-D tensors, validated for `loss_fn`."""
+    """One request's datums as tensors, validated for `loss_fn`."""
     loss_fn: LossFn
     tokens: List[torch.Tensor]                 # long [T_i] per datum
-    inputs: Dict[str, List[torch.Tensor]]      # loss input -> [T_i] per datum
+    inputs: Dict[str, List[torch.Tensor]]      # loss input -> [T_i] ([T_i, K_i] for _TOPK_INPUTS) per datum
 
 
 @dataclass(frozen=True)
 class Batch:
-    """Rows of one pass, every tensor [R, S] (R a multiple of the rank count)."""
+    """Rows of one pass, every tensor [R, S] (R a multiple of the rank count),
+    the top-k inputs [R, S, K] with K the largest of the pass."""
     loss_fn: LossFn
     input_ids: torch.Tensor                    # long, right-padded with 0
     lengths: torch.Tensor                      # long [R]; 0 for padding rows
-    inputs: Dict[str, torch.Tensor]            # LOSS_INPUTS[loss_fn], 0 past each length
+    inputs: Dict[str, torch.Tensor]            # LOSS_INPUTS[loss_fn], 0 past each length; -inf in an
+                                               # absent slot of sampler_topk_logprobs
     request_rows: Tuple[Tuple[int, int], ...]  # (start, end) of each request's rows
 
     @property
@@ -75,7 +84,8 @@ def convert_request(data: Sequence[Datum], loss_fn: str) -> RequestRows:
 
     Raises:
         ValueError: unknown loss, empty request, image input, a missing or
-            unexpected loss input, or an input whose length is not the token count.
+            unexpected loss input, an input whose length is not the token count,
+            or top-k inputs that are not K per token, the same K for ids and logprobs.
     """
     try:
         fn = LossFn(loss_fn)
@@ -101,11 +111,20 @@ def convert_request(data: Sequence[Datum], loss_fn: str) -> RequestRows:
         for key in wanted:
             dtype = torch.float32 if key in _FLOAT_INPUTS else torch.long
             values = torch.tensor(datum.loss_fn_inputs[key].values, dtype=dtype).reshape(-1)
-            if values.numel() != ids.numel():
+            if key in _TOPK_INPUTS:
+                values = _per_token(values, ids.numel(), key, i)
+            elif values.numel() != ids.numel():
                 raise ValueError(f"datum {i}: {key} has {values.numel()} entries for {ids.numel()} tokens")
             inputs[key].append(values)
         if fn is LossFn.GSPO and not bool((inputs["sequence_ratio_mask"][-1] != 0).any()):
             raise ValueError(f"datum {i}: sequence_ratio_mask marks no token; gspo takes its ratio over at least one")
+        if fn is LossFn.SCORE_CENTERING:
+            head_ids, head_lps = inputs["sampler_topk_token_ids"][-1], inputs["sampler_topk_logprobs"][-1]
+            if head_ids.shape != head_lps.shape:
+                raise ValueError(f"datum {i}: sampler_topk_token_ids has {head_ids.shape[1]} per token, "
+                                 f"sampler_topk_logprobs {head_lps.shape[1]}")
+            # read as a slot, the SDK's empty cell would put token 0 in the head with q = 0
+            head_lps.masked_fill_(head_lps == TOPK_MASK_LOGPROB, -math.inf)
         tokens.append(ids)
     return RequestRows(loss_fn=fn, tokens=tokens, inputs=inputs)
 
@@ -127,9 +146,13 @@ def coalesce(requests: Sequence[RequestRows], num_ranks: int) -> Batch:
     inputs: Dict[str, torch.Tensor] = {}
     for key in LOSS_INPUTS[loss_fn]:
         dtype = torch.float32 if key in _FLOAT_INPUTS else torch.long
-        dest = torch.zeros(rows, width, dtype=dtype)
-        for i, values in enumerate(v for r in requests for v in r.inputs[key]):
-            dest[i, : values.numel()] = values
+        per_datum = [v for r in requests for v in r.inputs[key]]
+        per_token = (max(v.shape[1] for v in per_datum),) if key in _TOPK_INPUTS else ()
+        # a slot no sampler filled is absent: -inf, as the converter reads the SDK's empty cell
+        fill = -math.inf if key == "sampler_topk_logprobs" else 0
+        dest = torch.full((rows, width, *per_token), fill, dtype=dtype)
+        for i, values in enumerate(per_datum):
+            dest[i][tuple(slice(0, n) for n in values.shape)] = values
         inputs[key] = dest
 
     bounds, start = [], 0
@@ -166,6 +189,14 @@ def split_rows(batch: Batch, row_values: torch.Tensor) -> List[List[List[float]]
     for start, end in batch.request_rows:
         out.append([row_values[i, : int(batch.lengths[i])].tolist() for i in range(start, end)])
     return out
+
+
+def _per_token(values: torch.Tensor, num_tokens: int, key: str, index: int) -> torch.Tensor:
+    """A top-k input's flat values -> [T, K], K the values per token (0 for none)."""
+    k, rest = divmod(values.numel(), num_tokens)
+    if rest:
+        raise ValueError(f"datum {index}: {key} has {values.numel()} entries, not K per token for {num_tokens} tokens")
+    return values.reshape(num_tokens, k)
 
 
 def _tokens(datum: Datum, index: int) -> torch.Tensor:

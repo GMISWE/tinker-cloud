@@ -81,6 +81,7 @@ Releases older than 0.37.0 were not run for this reading.
 | `forward_backward`, `ppo` | ✅ at the server's clip range only | ✅ | ✅ | ✅ | ⛔ | ✅ |
 | `forward_backward`, `cispo` | ⛔ | ✅ | ✅ | ✅ | ⛔ | ✅ |
 | `forward_backward`, `gspo` | ⛔ | ⛔ | ⛔ | ✅ | ⛔ | ✅ |
+| `forward_backward`, `score_centering` | ⛔ | ⛔ | ⛔ | ✅ | ⛔ | ✅ |
 | `forward_backward`, `dro` | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ✅ |
 | `forward_backward`, `stable_reinforce`, `custom` | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ |
 | `[N, K]` `target_tokens` | ⛔ | ⛔ | ✅ under `cross_entropy` | ⛔ | ⛔ | ⛔ |
@@ -91,7 +92,8 @@ Releases older than 0.37.0 were not run for this reading.
 
 `stable_reinforce` is refused because Tinker has not published its objective, and so is the
 `record_stability_info=true` its sampling needs. A recipe that trains with it by default, such as `math_rl`, needs
-another loss: `loss_fn=importance_sampling`. `custom` runs client-side: the server tells the SDK so.
+another loss: `loss_fn=importance_sampling`, or on automodel `score_centering`, which reads the sampler's top-k
+logprobs (`topk_sample_logprobs=K`). `custom` runs client-side: the server tells the SDK so.
 
 ### Sampling
 

@@ -9,6 +9,11 @@ from typing import Annotated, Any, Iterable, Sequence, Tuple
 from pydantic import PlainValidator, TypeAdapter, WithJsonSchema
 
 
+# An undefined top-k cell, (token id, logprob): the SDK's token_id=0 and MASK_LOGPROB
+# (types/topk_logprobs.py, SDK 0.38.0). A position with fewer than K defined entries is filled with it.
+TOPK_MASK_TOKEN_ID = 0
+TOPK_MASK_LOGPROB = -99999.0
+
 # The dtypes a wire tensor may state: the ones the SDK's proto messages carry.
 PROTO_TENSOR_DTYPES = frozenset({"float32", "int64"})
 DEFAULT_TENSOR_DTYPE = "float32"   # of a result tensor that states none

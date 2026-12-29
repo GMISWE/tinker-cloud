@@ -19,6 +19,7 @@ as `TensorData`. The per-token fields and their native names:
 | `logprobs`               | `log_probs`                       | `prev_logprobs`                    | `logprobs`                    |
 | `target_tokens`          | appended as the final target      | shifted labels                     | `target_tokens`               |
 | `sequence_ratio_mask` (gspo) | not served (400)             | not served (400)                   | `sequence_ratio_mask`, ≥1 mark per datum |
+| `sampler_topk_token_ids`, `sampler_topk_logprobs` (score_centering) | not served (400) | not served (400) | `[T, K]` each; the SDK's empty cell `(0, -99999.0)` is an absent slot |
 | (computed)               | padding to the DP width           | `input_lengths` [B], `sample_mask` [B] | row sums, rank shards     |
 
 The unit tests under `tests/unit/backends/<name>/test_converter.py` are the
