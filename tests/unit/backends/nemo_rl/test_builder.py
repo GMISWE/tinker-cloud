@@ -159,15 +159,15 @@ class TestNemoRLArgumentBuilder:
         """Regression guarded: on a tied model the trainer used an output-layer LoRA that the export dropped,
         so the engine sampled from another policy than the one trained."""
         from tinkercloud.training.backends.nemo_rl.builder import _megatron_lora_targets
-        targets = _megatron_lora_targets(LORA16, raw)
+        targets = _megatron_lora_targets(LORA16, raw, engine_is_trainer=False)
         assert ("output_layer" in targets) is applied
         assert ("train_unembed is not applied" in caplog.text) is not applied
         only_unembed = {**LORA16, "train_attn": False, "train_mlp": False}
         if applied:
-            assert _megatron_lora_targets(only_unembed, raw) == ["output_layer"]
+            assert _megatron_lora_targets(only_unembed, raw, engine_is_trainer=False) == ["output_layer"]
         else:
             with pytest.raises(ValueError, match="trains only the unembedding"):
-                _megatron_lora_targets(only_unembed, raw)
+                _megatron_lora_targets(only_unembed, raw, engine_is_trainer=False)
 
     def test_megatron_lora_refuses_no_target(self):
         from tinkercloud.training.backends.nemo_rl.builder import NemoRLArgumentBuilder
