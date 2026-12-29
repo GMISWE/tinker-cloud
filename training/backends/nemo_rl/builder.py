@@ -495,7 +495,7 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
         if self.overrides:
             _deep_merge(config_dict, self.overrides)
         if megatron_lora is not None:
-            named = _megatron_lora_targets(megatron_lora, raw_config, engine_is_trainer=_engine_is_trainer(config_dict["policy"]))
+            named = _megatron_lora_targets(megatron_lora, raw_config, sampler_shares_training_model=_sampler_shares_training_model(config_dict["policy"]))
             megatron_peft = config_dict["policy"]["megatron_cfg"]["peft"]
             if megatron_peft["target_modules"] is None:   # a raw override of the targets wins, once the flags are checked
                 megatron_peft["target_modules"] = named
@@ -584,7 +584,7 @@ def _declares_untied_unembedding(raw_config: Dict[str, Any]) -> bool:
     return raw_config.get("tie_word_embeddings") is False and not text_config(raw_config).get("tie_word_embeddings")
 
 
-def _engine_is_trainer(policy_config: Dict[str, Any]) -> bool:
+def _sampler_shares_training_model(policy_config: Dict[str, Any]) -> bool:
     """Whether NeMo RL samples on the trainer's own modules: Megatron's engine on the trainer's GPUs, when NeMo RL
     builds no second model for it (MegatronGeneration.effective_megatron_cfg, megatron_generation_cls). A model
     with experts has another implementation for sampling, and so a second model."""
@@ -596,7 +596,7 @@ def _engine_is_trainer(policy_config: Dict[str, Any]) -> bool:
     return not dynamo_enabled(generation) and dedicated_inference_megatron_cfg(policy_config) is None
 
 
-def _megatron_lora_targets(lora_config: Dict[str, Any], raw_config: Dict[str, Any], engine_is_trainer: bool) -> list:
+def _megatron_lora_targets(lora_config: Dict[str, Any], raw_config: Dict[str, Any], sampler_shares_training_model: bool) -> list:
     """Megatron module names for the SDK's LoRA flags (train_attn, train_mlp, train_unembed). train_unembed is
     applied where the adapter reaches the engine: on an output layer with its own weight, or when the engine
     samples on the trainer's own modules. Elsewhere Megatron-Bridge merges an adapter into the weight it wraps,
@@ -607,7 +607,7 @@ def _megatron_lora_targets(lora_config: Dict[str, Any], raw_config: Dict[str, An
     if lora_config["train_mlp"]:
         targets += ["linear_fc1", "linear_fc2"]
     if lora_config["train_unembed"]:
-        if engine_is_trainer or _declares_untied_unembedding(raw_config):
+        if sampler_shares_training_model or _declares_untied_unembedding(raw_config):
             targets += ["output_layer"]
         elif not targets:
             raise ValueError("lora_config trains only the unembedding, and a LoRA on an output layer tied to the "
