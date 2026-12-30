@@ -90,6 +90,7 @@ class NemoRLHandle(BackendHandle):
     ref_logprob_accumulator: Any = None  # Lazy _RefLogprobAccumulator (BUG-015)
     staleness_k: int = 0                 # Declared max sampler staleness (A4, specs/012)
     generation_synced_version: int = 0   # ver(S): weight version the inference engine holds
+    reference_version: int = 0           # weight version of the workers' frozen reference; a load can move it
     dyn_mb_base: int = 0                 # Base dynamic-batching token budget (A5, specs/013)
     adam_mismatch_warned: bool = False   # the P4 AdamParams-mismatch warning fired once
     # Every operation on the model's workers, each alone, in arrival order: the training operations, and the
@@ -481,7 +482,10 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
         optimizer: bool = False,   # the TrainingBackend signature
     ) -> None:
         """Load checkpoint weights (and, on request, optimizer state) into the
-        policy workers, then sync to the inference engine."""
+        policy workers, then sync to the inference engine. The loaded weights are a
+        new weight version. In a model that has not trained since its reference was
+        taken they are the new reference too: DPO from a checkpoint is scored against
+        the checkpoint."""
         await handle.scheduler.submit_barrier(lambda: self._load_checkpoint(handle, root, optimizer))
 
     async def _load_checkpoint(self, handle: NemoRLHandle, root: Path, optimizer: bool) -> None:
@@ -508,7 +512,15 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
 
             # No sample may span the load, on the split layout either.
             await _drain_samples(handle)
+            untrained = handle.weight_version == handle.reference_version
+            # After the drain: a running sample would count the engine as behind. Before the refit: no sample is
+            # admitted until it is done.
+            handle.weight_version += 1
+            if untrained:   # at once: a sampler of the replaced weights must not be served the new reference
+                handle.reference_version = handle.weight_version
             await _gpus_to_trainer(handle, "load_checkpoint", reloaded=True)
+            if untrained and not handle.debug_train_only:   # a train-only model has no reference
+                await _take_reference(handle)
             await _gpus_to_engine(handle, "load_checkpoint", refit_to=handle.weight_version)
             handle.draining = False
 
@@ -627,8 +639,9 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
         BUG-015: `pinned_version` is the weight version a snapshot sampler was
         created at. The live engine is refit to the current policy every
         optim step, so a pinned sampler's compute_logprobs must NOT be served
-        from it once versions diverge. v0-pinned samplers (DPO's frozen
-        reference) are served from NeMo RL's built-in frozen reference model.
+        from it once versions diverge. A sampler pinned at `reference_version`
+        (DPO's frozen reference) is served from NeMo RL's built-in frozen
+        reference model.
         """
         from ..common.sampling.generation import sample_over_http
         from ..common.sampling.megatron_client import MegatronGenerateClient
@@ -636,10 +649,10 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
 
         # BUG-015 routing: version-pinned logprob reads
         if prompt_logprobs and pinned_version is not None and pinned_version != handle.weight_version:
-            if pinned_version == 0:
+            if pinned_version == handle.reference_version:
                 if topk_prompt_logprobs or topk_sample_logprobs:
                     raise SampleRequestError(
-                        "top-k logprobs are not served from the frozen reference model (v0 sampler)",
+                        f"top-k logprobs are not served from the frozen reference model (v{pinned_version} sampler)",
                         backend="nemo_rl",
                     )
                 return await self._reference_prompt_logprobs(handle, prompt_tokens)
@@ -693,10 +706,11 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
     async def _reference_prompt_logprobs(
         self, h: "NemoRLHandle", prompt_tokens: List[int],
     ) -> Dict[str, Any]:
-        """Serve compute_logprobs from the frozen reference model (W0).
+        """Serve compute_logprobs from the frozen reference model.
 
-        BUG-015 fix: DPO's reference sampler is a t=0 snapshot; the policy
-        workers already hold frozen W0 (init_reference_model=True), so we call
+        BUG-015 fix: DPO's reference sampler is a snapshot from before training;
+        the policy workers hold those weights frozen, taken at create
+        (init_reference_model=True) or by _take_reference, so we call
         NeMo RL's public get_reference_policy_logprobs — no NeMo RL changes.
         Requests are batch-accumulated (DPO fires ~2x batch_size concurrent
         calls per step) and flushed as one call.
@@ -1329,6 +1343,30 @@ async def _refit(handle: NemoRLHandle) -> None:
     # Unreferenced prefix blocks go now; blocks in use stay and the
     # per-version cache salt keeps new requests off them (019 Q17b).
     await reset_prefix_cache_over_http(handle, handle.http_pool)
+
+
+async def _take_reference(handle: NemoRLHandle) -> None:
+    """Make the trainer's weights the workers' frozen reference. A failure fails the model: a worker may have no
+    reference left, and the next prompt logprobs of a sampler pinned at it would need one."""
+    try:
+        await asyncio.to_thread(_copy_weights_to_reference, handle.policy)
+    except Exception as e:
+        raise await _fail_model(
+            handle, f"the frozen reference could not be taken: {_last_line(e)}", "load_checkpoint") from e
+
+
+def _copy_weights_to_reference(policy) -> None:
+    """The copy the Automodel worker makes at create, which it offers no method for. The Megatron worker refuses a
+    load, so none gets here. `fn` goes by keyword, as in `_dead_engine_ranks`."""
+    import ray
+
+    def copy(worker) -> None:
+        from nemo_rl.models.automodel.setup import setup_reference_model_state
+
+        worker.reference_model_state_dict = None   # the old copy goes first: a full fine-tune's is the whole model
+        worker.reference_model_state_dict = setup_reference_model_state(worker.model, lora_enabled=worker.lora_enabled)
+
+    ray.get([w.__ray_call__.remote(fn=copy) for w in policy.worker_group.workers])
 
 
 async def _advance_weights(handle: NemoRLHandle) -> None:
