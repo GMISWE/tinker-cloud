@@ -11,6 +11,9 @@ from ..base import DataConverter
 from ...models.requests import Datum
 from .rollout_data import TinkerDataConverter
 
+_SFT_LOSS_FNS = frozenset({"cross_entropy"})
+_RL_LOSS_FNS = frozenset({"importance_sampling", "ppo"})
+
 
 def _zero_like(x: Any) -> Any:
     """A same-shaped zero of x: torch tensor, nested list, or scalar."""
@@ -55,16 +58,20 @@ class MilesDataConverter(DataConverter):
         adapter_slot: Any = None,
     ) -> Any:
         """Convert Tinker data to Miles rollout_data for training."""
-        is_rl = not args.debug_train_only
+        if loss_fn in _SFT_LOSS_FNS:
+            is_rl = False
+            loss_type = "sft_loss"
+        elif loss_fn in _RL_LOSS_FNS:
+            is_rl = True
+            loss_type = "policy_loss"
+        else:
+            raise ValueError(f"miles converter does not serve loss_fn {loss_fn!r}")
         rollout_data = self._inner.forward_backward_to_rollout(data, is_rl=is_rl)
         self._add_tinker_seam_keys(rollout_data, len(data), adapter_slot=adapter_slot)
         # Per-request loss selection (upstream dispatches on args.loss_type at
-        # startup; the seam overrides per batch). The inner converter already
-        # sets sft_loss when it detects SFT-shaped data — don't override that.
-        rollout_data.setdefault(
-            "_loss_type_override",
-            "sft_loss" if loss_fn == "cross_entropy" else "policy_loss",
-        )
+        # startup; the seam overrides per batch). The inner converter sets
+        # sft_loss on the SFT path; don't override that.
+        rollout_data.setdefault("_loss_type_override", loss_type)
         return rollout_data
 
     @staticmethod
