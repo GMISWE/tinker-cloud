@@ -46,6 +46,22 @@ class TinkerDataConverter:
     def extract_tensor_data(tensor: TensorData) -> List[Any]:
         return tensor.data   # a list, never the array of a proto body: the callers slice and concatenate lists
 
+    _PER_TOKEN_FIELDS = (
+        "target_tokens", "target", "weights", "weight", "mask",
+        "logprobs", "advantages", "ref_logprobs", "values", "returns",
+    )
+
+    @classmethod
+    def _require_per_token_lengths(cls, idx: int, loss_fn_inputs: Dict[str, Any], num_tokens: int) -> None:
+        """Refuse a present per-token field whose length is not the token count."""
+        for field in cls._PER_TOKEN_FIELDS:
+            tensor = loss_fn_inputs.get(field)
+            if tensor is None:
+                continue
+            n = len(cls.extract_tensor_data(tensor))
+            if n != num_tokens:
+                raise ValueError(f"datum {idx}: {field} has {n} entries for {num_tokens} tokens")
+
     @classmethod
     def forward_to_rollout(cls, data: List[Datum]) -> Dict[str, Any]:
         """
@@ -64,7 +80,7 @@ class TinkerDataConverter:
         loss_weights_list = []
         response_lengths_list = []
 
-        for datum in data:
+        for idx, datum in enumerate(data):
             # Extract input tokens
             model_input = datum.model_input
             tokens = cls.extract_tokens_from_model_input(model_input)
@@ -72,6 +88,7 @@ class TinkerDataConverter:
 
             # Extract loss function inputs
             loss_fn_inputs = datum.loss_fn_inputs
+            cls._require_per_token_lengths(idx, loss_fn_inputs, len(tokens))
 
             # Get mask (optional)
             mask = loss_fn_inputs.get("mask")
@@ -211,6 +228,7 @@ class TinkerDataConverter:
 
             # Extract loss function inputs
             loss_fn_inputs = datum.loss_fn_inputs
+            cls._require_per_token_lengths(idx, loss_fn_inputs, len(tokens))
 
             if is_rl:
                 # RL mode: Extract logprobs, mask, advantages, values, returns
