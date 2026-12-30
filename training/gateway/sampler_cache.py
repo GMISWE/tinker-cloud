@@ -5,9 +5,9 @@ from ..state.sessions import Sampler, SessionStore
 
 
 class SamplerCache:
-    """Per-worker cache of samplers: a hit costs no I/O, a miss reads the state server once. An entry is
-    right until its session is reaped, after which the engine answers 404 for the model, or until its engine's start
-    ends: the reader then puts the record's new one."""
+    """Per-worker routing hints: a hit costs no I/O, a miss reads the state server once.
+    Entries may outlive a reaped session, so metadata readers must use the state store.
+    When a loaded model's engine start ends, the router puts the rebound record."""
 
     def __init__(self, store: SessionStore, max_entries: int = 65536) -> None:
         self._store = store

@@ -4,6 +4,7 @@ import asyncio
 import logging
 
 import orjson
+import pytest
 
 from .support import MODEL, Harness, run, serve_uds
 
@@ -254,4 +255,58 @@ def test_a_tick_logs_only_the_frees_it_starts(caplog):
         assert calls == ["m"]
         stuck.set()
         await asyncio.sleep(0)
+    run(main())
+
+
+@pytest.mark.parametrize("base_model_only", [False, True])
+def test_reaped_sampler_metadata_does_not_survive_in_either_worker_cache(tmp_path, base_model_only):
+    """A warm routing cache must not keep metadata alive after the reaper deletes its state row."""
+    async def main():
+        a = Harness(str(tmp_path))
+        (tmp_path / "b").mkdir()
+        b = Harness(str(tmp_path / "b"), registry=a.registry)
+        try:
+            async with serve_uds(a.engine, a.engine_socket):
+                await a.register(base_model_sampling=True)
+                sid = await a.create_session()
+                if base_model_only:
+                    a.engine.target = {"model_id": None, "pinned_version": None, "base_model": "fake/tiny"}
+                    target = {"base_model": "fake/tiny"}
+                else:
+                    made = await a.post_json("/api/v1/create_model", _create(sid))
+                    assert made.status_code == 200, made.text
+                    model_id = made.json()["model_id"]
+                    a.engine.target = {"model_id": model_id, "pinned_version": 3, "base_model": "fake/tiny"}
+                    target = {"model_path": f"tinker://{model_id}/sampler_weights/s"}
+                made = await a.post_json("/api/v1/create_sampling_session",
+                                         {"session_id": sid, "sampling_session_seq_id": 0, **target})
+                assert made.status_code == 200, made.text
+                sampler_id = made.json()["sampling_session_id"]
+                for worker in (a, b):
+                    sampled = await worker.post_json("/api/v1/asample", {
+                        "sampling_session_id": sampler_id, "prompt": {"tokens": [1, 2]},
+                        "num_samples": 1, "sampling_params": {"max_tokens": 1},
+                    })
+                    assert sampled.status_code == 200, sampled.text
+                    metadata = await worker.get(f"/api/v1/samplers/{sampler_id}")
+                    assert metadata.status_code == 200, metadata.text
+                    assert metadata.json() == {"sampler_id": sampler_id, "base_model": "fake/tiny",
+                                                "model_path": target.get("model_path")}
+
+                finished = await a.post_json(f"/api/v1/sessions/{sid}/finish", {"reason": {"type": "success"}})
+                assert finished.status_code == 200, finished.text
+                for worker in (a, b):
+                    assert (await worker.get(f"/api/v1/samplers/{sampler_id}")).status_code == 200
+                await a.gateway.store.claim_expired(-1)
+                assert await a.gateway.store.get_session(sid) is None
+                assert await a.gateway.store.load_sampler(sampler_id) is None
+                for worker in (a, b):
+                    joined = await worker.post_json("/api/v1/join_sampling_session", {"sampling_session_id": sampler_id})
+                    assert joined.status_code == 404, joined.text
+                    for _ in range(10):
+                        metadata = await worker.get(f"/api/v1/samplers/{sampler_id}")
+                        assert metadata.status_code == 404, metadata.text
+        finally:
+            await b.close()
+            await a.close()
     run(main())
