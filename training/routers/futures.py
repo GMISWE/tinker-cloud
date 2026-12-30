@@ -31,7 +31,7 @@ from ..core.dependencies import (
     get_sample_futures,
 )
 from ..core.task_manager import TaskManager
-from ..utils.helpers import CREATE_FAILED_HEADER, SAMPLER_CREATED_HEADER
+from ..utils.helpers import CREATE_FAILED_HEADER, MODEL_UNLOADED_HEADER, SAMPLER_CREATED_HEADER
 from ..utils.refusals import _name_non_finite
 from ..proto import PROTO_CONTENT_TYPE
 from ..proto.response_conv import (
@@ -160,7 +160,10 @@ async def retrieve_future(
             if fut["operation"] == "save_weights_for_sampler" and "sampler_created" in fut["result"]:
                 body = {key: value for key, value in fut["result"].items() if key != "sampler_created"}
                 return JSONResponse(body, headers={SAMPLER_CREATED_HEADER: json.dumps(fut["result"]["sampler_created"])})
-            return await _completed_response(fut, accept)
+            completed = await _completed_response(fut, accept)
+            if fut["operation"] == "unload_model":
+                completed.headers[MODEL_UNLOADED_HEADER] = fut["model_id"]
+            return completed
 
         if request_id in poll_tracking:
             stats = poll_tracking.pop(request_id)

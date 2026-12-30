@@ -70,6 +70,9 @@ SAMPLER_CREATED_HEADER = "X-Sampler-Created"
 # engine -> gateway, on the answer to a poll or a resent create: the id of a model whose create failed. Its row goes, in the
 # background when the state server does not take that at once
 CREATE_FAILED_HEADER = "X-Create-Failed"
+# engine -> gateway, on the answer to the poll of a completed unload: the model id. The row goes then; unload's own 200
+# only means the unload was accepted, and the engine still holds the model until that future completes
+MODEL_UNLOADED_HEADER = "X-Model-Unloaded"
 
 
 _CREATE_VIA_LOAD_ID = re.compile(r"^.+:train:[0-9]+$")

@@ -60,7 +60,8 @@ from ..models.responses import (
     str_metadata,
 )
 from ..utils.helpers import (
-    BASE_MODEL_SAMPLING_UNSUPPORTED, CREATE_FAILED_HEADER, CREATE_NOT_SUBMITTED_HEADER, SAMPLER_CREATED_HEADER, valid_engine_name,
+    BASE_MODEL_SAMPLING_UNSUPPORTED, CREATE_FAILED_HEADER, CREATE_NOT_SUBMITTED_HEADER, MODEL_UNLOADED_HEADER,
+    SAMPLER_CREATED_HEADER, valid_engine_name,
 )
 from ..checkpoints.store import CheckpointError
 from ..state.sessions import LISTEN_EVERY_S, CreateOutcome, Sampler, SessionGone, SessionStore
@@ -82,6 +83,7 @@ HEALTH_TIMEOUT_S = 1.5   # an engine that hangs is listed with an error inside t
 _CREATE_NOT_SUBMITTED_HEADER = CREATE_NOT_SUBMITTED_HEADER.lower().encode()
 _SAMPLER_CREATED_HEADER = SAMPLER_CREATED_HEADER.lower().encode()
 _CREATE_FAILED_HEADER = CREATE_FAILED_HEADER.lower().encode()
+_MODEL_UNLOADED_HEADER = MODEL_UNLOADED_HEADER.lower().encode()
 # a poll waits this long for the state server to take a sampler: the SDK polls again at once after a 5xx, and an engine's
 # 30 s hold plus this stays under the SDK's 45 s timeout
 SAMPLER_RECORD_S = 10.0
@@ -326,9 +328,10 @@ class Gateway:
         return resp if isinstance(resp, Reply) else Reply(resp.status, resp.headers, resp.body)
 
     async def _record_news(self, resp: Union[EngineResponse, Reply], engine: EngineRow, path: str) -> Union[EngineResponse, Reply]:
-        """Record the sampler or the failed create that an engine's answer names in a header, and take the header out. Two
-        gateways may forward the same answer: the second record changes nothing."""
-        news = {k.lower(): v for k, v in resp.headers if k.lower() in (_SAMPLER_CREATED_HEADER, _CREATE_FAILED_HEADER)}
+        """Record the sampler, the failed create or the completed unload that an engine's answer names in a header, and take
+        the header out. Two gateways may forward the same answer: the second record changes nothing."""
+        news = {k.lower(): v for k, v in resp.headers
+                if k.lower() in (_SAMPLER_CREATED_HEADER, _CREATE_FAILED_HEADER, _MODEL_UNLOADED_HEADER)}
         if not news:
             return resp
         resp.headers = [(k, v) for k, v in resp.headers if k.lower() not in news]
@@ -348,6 +351,11 @@ class Gateway:
                 await self._add_sampler(sampler, engine)
             except (SessionGone, ModelNotRecorded) as exc:   # a 5xx would make the SDK poll for good
                 return _error(404, str(exc), path)
+        unloaded = news.get(_MODEL_UNLOADED_HEADER)
+        if unloaded is not None:   # the unload future completed: the engine no longer holds the model
+            model_id = unloaded.decode()
+            before = await self.store.last_request(model_id)
+            await self._record(f"the unload of {model_id}", lambda: self.store.remove_model(model_id, before, True))
         return resp
 
     async def _drop_failed(self, model_id: str, engine: EngineRow) -> None:
@@ -419,12 +427,16 @@ class Gateway:
 
     async def _delete(self, model_id: str, path: str,
                       send: Callable[[], Awaitable[EngineResponse]]) -> Union[EngineResponse, Reply]:
-        """Send a delete and drop the model's row once the engine's answer means it is gone: a 2xx, or a 404 when no
-        running worker waited on a create for it when the delete was sent and none was sent since (a create answered in
-        between may have reached the engine after the delete did)."""
+        """Send a delete or an unload. A delete's 2xx means the model is gone, so the row goes. An unload's 2xx means
+        the unload was accepted: the engine still holds the model until that future completes, and the row stays until
+        the poll of that future names the model (MODEL_UNLOADED_HEADER). A 404 drops the row when no running worker
+        waited on a create for it when the request was sent and none was sent since (a create answered in between may
+        have reached the engine after the delete did)."""
         before = await self.store.last_request(model_id)
         pending_at_send = await self.store.create_pending(model_id)
         resp = await send()
+        if path == "/api/v1/unload_model" and 200 <= resp.status < 300:
+            return resp
         deleted = 200 <= resp.status < 300
         if not deleted and resp.status != 404:
             return resp
