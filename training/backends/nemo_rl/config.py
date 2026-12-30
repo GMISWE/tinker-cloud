@@ -30,7 +30,8 @@ class NemoRLConfig(EnvConfig):
     vllm_max_connections: Optional[int] = Field(None, description="Concurrent connections per vLLM worker server; None = unbounded (engine queue)")
     vllm_max_logprobs: int = Field(20, ge=1, description="vLLM max_logprobs: cap on topk_sample_logprobs / topk_prompt_logprobs per request")
     vllm_gpu_memory_utilization: float = Field(0.6, gt=0, le=1, description="Share of each GPU's memory vLLM takes for weights and KV cache; colocated, the Megatron worker's frozen weights stay on the GPU beside it")
-    sampler: Literal["vllm", "megatron"] = Field("vllm", description="Engine that samples. megatron: Megatron's own, on the trainer's GPUs in batch-invariant mode, so at temperature 1 without top-p or top-k a sampled logprob has the trainer's bits; serves no stop strings and no top-k logprobs; needs megatron=True")
+    sampler: Literal["vllm", "megatron"] = Field("vllm", description="Engine that samples. megatron: Megatron's own, on the trainer's GPUs; with megatron_batch_invariant, at temperature 1 without top-p or top-k a sampled logprob has the trainer's bits; serves text requests only (of a vision-language checkpoint, the language model alone), no stop strings and no top-k logprobs; needs megatron=True")
+    megatron_batch_invariant: bool = Field(True, description="sampler=megatron: training and sampling run the batch-invariant kernels, which give a sampled logprob the trainer's bits. An operator turns it off to measure what those kernels cost on a new model: the sampler's other settings (FlashAttention 4, lengths in multiples of 64) stay; the bits may then differ, and a model with Gated DeltaNet layers takes no prompt longer than one engine step. Such a model gets 256 request slots, sized on Qwen3.5-9B, the largest model it ran on; their memory comes out of megatron_kv_cache_gb")
     megatron_kv_cache_gb: int = Field(10, ge=1, description="KV cache of the megatron sampler on each GPU, in GiB; a large model needs less: Qwen3-30B-A3B on four 80 GB GPUs ran out of memory at 10, and in one of three long runs at 6")
     # specs/021: vLLM either shares the training GPUs (sleeps during training,
     # IPC refit) or owns `inference_gpus` of create_model's num_gpus (NCCL refit).
@@ -60,6 +61,7 @@ class NemoRLConfig(EnvConfig):
         "vllm_gpu_memory_utilization": "NEMORL_VLLM_GPU_MEMORY_UTILIZATION",
         "sampler": "NEMORL_SAMPLER",
         "megatron_kv_cache_gb": "NEMORL_MEGATRON_KV_CACHE_GB",
+        "megatron_batch_invariant": "NEMORL_MEGATRON_BATCH_INVARIANT",
         "colocated": "NEMORL_COLOCATED",
         "inference_gpus": "NEMORL_INFERENCE_GPUS",
         "inference_tp": "NEMORL_INFERENCE_TP",
@@ -109,7 +111,6 @@ class NemoRLConfig(EnvConfig):
                 (not self.colocated, "colocated=True"),
                 (self.staleness_k > 0, "staleness_k=0 (it samples the trainer's own weights)"),
                 (self.inference_tp is not None, "inference_tp unset (it has the trainer's layout)"),
-                (self.megatron_logprob_chunk_size is not None, "megatron_logprob_chunk_size unset"),
             ) if bad]
             if wrong:
                 raise ValueError(f"sampler=megatron needs {', '.join(wrong)}")

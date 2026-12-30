@@ -43,6 +43,24 @@ def test_a_prompt_with_no_tokens_is_a_400_and_registers_no_sample(client, prompt
     assert sample_futures.register("r2", "asample", None, "s", 0, {}) == "r2"
 
 
+@pytest.mark.parametrize("chunk", [
+    {"type": "image", "data": "AAAA", "format": "png", "expected_tokens": 4},
+    {"type": "image_asset_pointer", "location": "s3://bucket/key", "format": "png", "expected_tokens": 4},
+    {"location": "s3://bucket/key", "format": "png", "expected_tokens": 4},   # a client that drops defaults
+])
+def test_a_prompt_with_an_image_is_a_400_that_names_text_only_sampling(client, chunk):
+    """Catches an image prompt answered 422 "tokens: Field required", which reads as a malformed request (the
+    SDK's ModelInput takes image chunks), and one whose image is dropped and its text sampled alone."""
+    c, sample_futures = client
+    response = c.post("/api/v1/asample", json={
+        "prompt": {"chunks": [{"type": "encoded_text", "tokens": [1, 2]}, chunk]},
+        "sampling_session_id": "s", "seq_id": 0, "sampling_params": {"max_tokens": 4},
+    })
+    assert response.status_code == 400
+    assert "chunk 1 of the prompt is not text, and sampling is served text-only" in response.json()["detail"]
+    assert sample_futures.register("r2", "asample", None, "s", 0, {}) == "r2"
+
+
 @pytest.mark.parametrize("prompts, detail", [
     ([[]], "No tokens found in prompts [0]"),   # one prompt with no tokens; was sampled as an empty prompt
     ([], "No prompts given"),                   # no prompts; was registered and resolved to zero sequences

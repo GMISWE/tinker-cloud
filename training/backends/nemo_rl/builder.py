@@ -70,6 +70,8 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
 
         # A VLM declares its vision tower in the config already read above.
         is_vlm = is_vlm_config(raw_config)
+        # the Megatron engine takes text requests only, so with it the language model alone is built
+        text_only = is_vlm and self.cfg.sampler == "megatron"
         if is_vlm:
             logger.info("VLM detected: %s — enforcing sequence_packing=False, cp_size=1", hf_path)
 
@@ -146,10 +148,10 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
         train_micro_batch_size = self.cfg.train_mbs
         train_global_batch_size = train_micro_batch_size * (train_gpus // model_parallel)
         dyn_env = self.cfg.train_mb_tokens
-        # VLMs keep the static path: dynamic batching's slice/truncate is
-        # unvalidated against multimodal kwargs (same conservatism as the
-        # sequence_packing/cp guards above).
-        dyn_default = 0 if is_vlm else min(max_seq_len, 8192)
+        # A model that takes images keeps the static path: dynamic batching's
+        # slice/truncate is unvalidated against multimodal kwargs (same conservatism
+        # as the sequence_packing/cp guards above).
+        dyn_default = 0 if is_vlm and not text_only else min(max_seq_len, 8192)
         dyn_mb_tokens = dyn_env if dyn_env is not None else dyn_default
         dynamic_batching_cfg = (
             {
@@ -444,14 +446,25 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
             }
 
         if self.cfg.sampler == "megatron":
-            if is_vlm:   # it needs an inference wrapper of its own, and positions no test has compared
-                raise ValueError(f"sampler=megatron serves text models only, and {base_model!r} is a "
-                                 "vision-language model")
             uncounted = [] if num_experts else [k for k, v in {**raw_config, **text_config(raw_config)}.items() if "expert" in k and v]
             if uncounted:
                 raise ValueError(f"sampler=megatron cannot set up {base_model!r}: its config.json declares experts "
                                  f"({', '.join(uncounted)}) but no top-level num_experts or num_local_experts")
-            _sample_on_megatron(policy_config, max_seq_len, num_experts, self.cfg.megatron_kv_cache_gb)
+            _sample_on_megatron(policy_config, max_seq_len, num_experts, self.cfg.megatron_kv_cache_gb,
+                                self.cfg.megatron_batch_invariant)
+            if text_only:
+                policy_config["hf_config_overrides"] = {"text_only": True}
+            if num_experts and self.cfg.megatron_logprob_chunk_size is not None:
+                # such a model samples on a second model, and no run compared the two with a chunk size
+                raise ValueError("sampler=megatron takes megatron_logprob_chunk_size for a dense model only, and "
+                                 f"{base_model!r} has experts")
+            # config.json names each layer's kind, as common/lora.py reads it; a dense Llama or Qwen config
+            # declares none
+            if "linear_attention" in text_config(raw_config).get("layer_types", ()):
+                if num_experts:   # no run sampled such layers on the second model that experts get
+                    raise ValueError(f"sampler=megatron serves Gated DeltaNet layers on a dense model only, and "
+                                     f"{base_model!r} has experts")
+                _serve_gated_delta_net(policy_config, self.cfg.megatron_batch_invariant)
         elif num_experts:
             # vLLM 0.20's default MoE backend does not take a refit
             # (NeMo RL recipes/llm/grpo-gptoss-20b-8n8g-megatron.yaml)
@@ -491,6 +504,10 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
 
         if self.overrides:
             _deep_merge(config_dict, self.overrides)
+            if _text_only_override(config_dict["policy"]) is not text_only:
+                # the batching above and the backend's image handling follow the sampler's choice
+                raise ValueError("policy.hf_config_overrides.text_only is the sampler's to set (megatron: the "
+                                 "language model alone; vllm: the whole checkpoint), not an override's")
         if config_dict["policy"]["sequence_packing"]["enabled"]:
             # the backend shards a forward_backward for static or dynamic batching only
             # (backend._train_microbatch) and reads one row output per row it sent
@@ -522,18 +539,34 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
         return config_dict, hf_path
 
 
-def _sample_on_megatron(policy_config: Dict[str, Any], max_seq_len: int, num_experts: int, kv_cache_gb: int) -> None:
-    """Megatron's engine samples, and training and sampling run the same batch-invariant kernels, so a sampled
-    logprob has the bits the trainer computes. A dense model samples on the trainer's own weights. A model with
-    experts gets a second copy for inference: the training model's expert dispatcher cannot run in a CUDA graph."""
+def builds_language_model_alone(policy_config: Dict[str, Any]) -> bool:
+    """Whether the model of this policy config is a vision-language checkpoint built without its vision tower:
+    the builder wrote `text_only` into its hf_config_overrides, a key most configs do not have."""
+    return _text_only_override(policy_config) is True
+
+
+def _text_only_override(policy_config: Dict[str, Any]) -> Any:
+    """The `text_only` the model is built with, False when nothing sets it. NeMo RL reads an absent or None
+    hf_config_overrides as no override, and the bridge takes any truthy `text_only`."""
+    return (policy_config.get("hf_config_overrides") or {}).get("text_only", False)
+
+
+def _sample_on_megatron(policy_config: Dict[str, Any], max_seq_len: int, num_experts: int, kv_cache_gb: int,
+                        batch_invariant: bool) -> None:
+    """Megatron's engine samples. With `batch_invariant`, training and sampling run the same batch-invariant
+    kernels, so a sampled logprob has the bits the trainer computes; without, only those kernels' keys are left
+    out (the attention backend, the expert permutation and the length multiple stay), and the bits may differ.
+    A dense model samples on the trainer's own weights. A model with experts gets a second
+    copy for inference: the training model's expert dispatcher cannot run in a CUDA graph."""
     megatron = policy_config["megatron_cfg"]
     if num_experts and megatron["tensor_model_parallel_size"] > 1:
         raise ValueError("sampler=megatron serves a model with experts at tensor_parallel_size=1 only: "
                          "the expert layers for inference take no LoRA above it")
-    megatron.update(
-        batch_invariant_mode=True, batch_invariant_backend="te_native", batch_invariant_collective="ordered",
-        attention_backend="flash", flash_attention_version=4, moe_permute_fusion=False)
-    megatron["env_vars"] = {**megatron["env_vars"], "CUBLASLT_WORKSPACE_SIZE": "0"}
+    megatron.update(attention_backend="flash", flash_attention_version=4, moe_permute_fusion=False)
+    if batch_invariant:
+        megatron.update(batch_invariant_mode=True, batch_invariant_backend="te_native",
+                        batch_invariant_collective="ordered")
+        megatron["env_vars"] = {**megatron["env_vars"], "CUBLASLT_WORKSPACE_SIZE": "0"}
     policy_config["make_sequence_length_divisible_by"] = 64
     generation = policy_config["generation"]
     del generation["vllm_cfg"], generation["vllm_kwargs"]
@@ -558,6 +591,24 @@ def _sample_on_megatron(policy_config: Dict[str, Any], max_seq_len: int, num_exp
         generation["mcore_generation_config"].update(
             transformer_impl="inference_optimized", moe_router_dtype="fp32",
             inference_grouped_gemm_backend="torch", refit_backend="nccl")
+
+
+def _serve_gated_delta_net(policy_config: Dict[str, Any], batch_invariant: bool) -> None:
+    """The megatron sampler's settings for a model with Gated DeltaNet layers."""
+    engine = policy_config["generation"]["mcore_generation_config"]
+    # The engine holds each layer's recurrent state for every request slot and takes the slots' memory out of
+    # buffer_size_gb, ahead of the KV cache (Megatron-LM dynamic_context.py). 256 is the count Qwen3.5-9B ran
+    # with at 4 GiB a GPU, the largest model it ran on; what a slot holds in batch-invariant mode is not measured.
+    engine["max_requests"] = 256
+    megatron = policy_config["megatron_cfg"]
+    if batch_invariant:
+        # The layer's convolution and Triton kernels read these at import; NeMo RL names the first and the last
+        # for a hybrid model in its own batch-invariant preset (zero_train_gen_mismatch.py).
+        megatron["env_vars"] = {**megatron["env_vars"], "MAMBA_DETERMINISTIC": "1",
+                                "CAUSAL_CONV1D_DETERMINISTIC": "1", "TRITON_CACHE_AUTOTUNING": "1"}
+    else:
+        # the layer takes a prompt in several steps in batch-invariant mode only: here a prompt has to fit one
+        engine["enable_chunked_prefill"] = False
 
 
 def _num_experts(raw_config: Dict[str, Any]) -> int:
