@@ -19,6 +19,7 @@ import ray
 from ray.exceptions import RayError
 
 from ..base import BackendError, BackendHandle, SampleRequestError, TrainingBackend, UnsupportedFeatureError
+from ..common.lora import lora_alpha
 from ...utils.model_config import read_raw_hf_config
 from ..objectives import classification_spec
 from ...models.requests import Datum, OptimParams
@@ -472,7 +473,7 @@ class MilesBackend(TrainingBackend[MilesHandle]):
 
         # Same rank/alpha derivation as the builder (MilesArgumentBuilder LoRA args).
         rank = int(lora_config.get("rank", 0))
-        alpha = int(lora_config.get("alpha") or rank)
+        alpha = lora_alpha(lora_config, rank)
         adapter_name = re.sub(r"[^A-Za-z0-9._-]", "-", model_id)
         adapter_save_dir = _adapter_save_dir(native_root, adapter_name)
         try:

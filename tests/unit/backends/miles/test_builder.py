@@ -194,6 +194,26 @@ def test_a_lora_that_trains_neither_attention_nor_mlp_is_refused(builder_mod):
         _configure(builder_mod, None, lora=_lora(train_attn=False, train_mlp=False))
 
 
+def test_lora_alpha_zero_is_kept(builder_mod):
+    """Catches `alpha or rank`: a create with alpha 0 booted miles at the rank, so the LoRA scale was 1 instead of 0."""
+    assert _configure(builder_mod, None, lora=_lora(alpha=0)).lora_alpha == 0
+    assert _configure(builder_mod, None, lora=_lora()).lora_alpha == 8
+
+
+def test_a_pool_boot_keeps_alpha_zero(builder_mod):
+    """Catches `alpha or rank` on the multi-LoRA CLI: the configure path does not build this list, so a pool
+    booted with alpha 0 still passed the rank to parse_args."""
+    cli = builder_mod.MilesArgumentBuilder(default_save_dir="/tmp/ckpt")._build_minimal_args(
+        hf_model_path="/tmp/model",
+        model_config=QWEN25_05B,
+        tp_size=1, pp_size=1, cp_size=1,
+        megatron_checkpoint_path="/tmp/mcore",
+        multi_lora_slots=2,
+        lora_config=_lora(alpha=0),
+    )
+    assert _flag_value(cli, "--lora-alpha") == "0"
+
+
 def test_a_model_without_lora_has_no_lora_targets(builder_mod):
     # Catches a boot without LoRA that reads the LoRA flags: build_args hands it an empty lora_config.
     assert _configure(builder_mod, None, lora={}).target_modules == []

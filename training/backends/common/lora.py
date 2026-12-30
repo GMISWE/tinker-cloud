@@ -7,7 +7,7 @@ Llama/Qwen family. A model with Gated DeltaNet layers (config `layer_types`
 train_attn. train_unembed is not applied here: the backends that read these names
 train no LoRA on the unembedding.
 """
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 ATTN_MODULES = ("q_proj", "k_proj", "v_proj", "o_proj")
 MLP_MODULES = ("gate_proj", "up_proj", "down_proj")
@@ -27,6 +27,14 @@ _DENSE_MODEL_TYPES = ("llama", "qwen2", "qwen3", "qwen3_vl_text")
 def text_config(raw: Dict[str, Any]) -> Dict[str, Any]:
     """The language model's part of a raw config.json (text_config for a composite model)."""
     return raw["text_config"] if "text_config" in raw else raw
+
+
+def lora_alpha(lora_config: Optional[Dict[str, Any]], rank: int) -> int:
+    """The create's alpha. Absent or null means `rank`, as LoraConfig documents; 0 is kept."""
+    if not lora_config:
+        return rank
+    alpha = lora_config.get("alpha")
+    return rank if alpha is None else int(alpha)
 
 
 def flag_modules(train_attn: bool, train_mlp: bool) -> Tuple[str, ...]:

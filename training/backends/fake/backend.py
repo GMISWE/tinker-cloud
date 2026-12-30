@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from ..base import BackendError, BackendHandle, ModelFailed, TrainingBackend
+from ..common.lora import lora_alpha
 from ..common.scheduler import GroupScheduler, PassKey, one_at_a_time, pass_key
 from ...checkpoints.interchange import ADAPTER_CONFIG_FILE, ADAPTER_WEIGHTS_FILE, hf_adapter_dir
 from ...utils.model_config import model_context_length, read_raw_hf_config
@@ -388,7 +389,7 @@ class FakeBackend(TrainingBackend[FakeHandle]):
                 adapter = hf_adapter_dir(str(root))
                 os.makedirs(adapter)
                 with open(os.path.join(adapter, ADAPTER_CONFIG_FILE), "w") as f:
-                    json.dump({"peft_type": "LORA", "r": rank, "lora_alpha": lora_config.get("alpha") or rank,
+                    json.dump({"peft_type": "LORA", "r": rank, "lora_alpha": lora_alpha(lora_config, rank),
                                "target_modules": ["fake_proj"]}, f, sort_keys=True)
                 with open(os.path.join(adapter, ADAPTER_WEIGHTS_FILE), "wb") as f:
                     f.write(f"fake-adapter w={h.w} v={h.weight_version}\n".encode())

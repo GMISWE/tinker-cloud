@@ -44,8 +44,12 @@ class VerlArgumentBuilder(ArgumentBuilder):
         # request payloads carry explicit None values — coalesce, don't .get()-default
         lora_rank = int(lora_config.get("rank") or lora_config.get("lora_rank") or 0)
         # verl's structured config types lora_alpha as int (omegaconf rejects
-        # 32.0 at the vLLM server-side merge); keep integral alphas as int
-        lora_alpha = float(lora_config.get("alpha") or lora_config.get("lora_alpha") or 32)
+        # 32.0 at the vLLM server-side merge); keep integral alphas as int.
+        # 0 is a value: `or` treated it as missing and trained at 32. A missing alpha staying 32 is #503.
+        raw_alpha = lora_config.get("alpha")
+        if raw_alpha is None:
+            raw_alpha = lora_config.get("lora_alpha")
+        lora_alpha = float(32 if raw_alpha is None else raw_alpha)
         if lora_alpha.is_integer():
             lora_alpha = int(lora_alpha)
         # the modules train_attn and train_mlp name on this model (common/lora.py); with no LoRA, verl's own

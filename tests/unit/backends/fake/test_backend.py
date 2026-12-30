@@ -96,6 +96,21 @@ def test_a_models_training_operations_run_one_at_a_time_in_arrival_order(tmp_pat
                    ("forward_backward", None), ("apply_optimizer_step", None)]
 
 
+def test_a_saved_lora_keeps_alpha_zero(tmp_path):
+    """Catches `alpha or rank` in the published adapter_config: a save of a LoRA created with alpha 0 wrote the rank."""
+    async def main():
+        b = FakeBackend()
+        h = await b.create_model("m", "r", "fake/tiny", 0, optimizer="adamw",
+                                 lora_config={"rank": 8, "alpha": 0})
+        root = tmp_path / "ckpt"
+        root.mkdir()
+        await b.save_checkpoint(h, root, step=1)
+        config = json.loads((root / "hf_adapter" / "adapter_config.json").read_text())
+        assert config["lora_alpha"] == 0
+        await b.close()
+    asyncio.run(main())
+
+
 def test_a_deleted_model_refuses_what_waited_behind_the_delete_and_what_comes_after(tmp_path, monkeypatch):
     """Without the scheduler, a pass sent while a delete runs ran beside it, on the model being deleted."""
     gate = tmp_path / "gate"
