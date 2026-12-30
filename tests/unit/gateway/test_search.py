@@ -33,6 +33,13 @@ def test_an_unknown_project_is_refused_by_name():
         search(store.sessions_newest_first(), SessionSearchRequest(project_ids=["default", "p1"]))
 
 
+def test_an_empty_project_list_matches_no_session():
+    """Catches `[]` read as `None`, which is every listable project (SDK): `[]` names none, and checkpoint search
+    already answers it with nothing."""
+    store, _ = _store_with(1)
+    assert search(store.sessions_newest_first(), SessionSearchRequest(project_ids=[])) == ([], None)
+
+
 def test_user_owner_needs_urns():
     with pytest.raises(ValueError, match="owner_urns is given exactly when owner type is 'user'"):
         SessionSearchRequest.model_validate({"owner": {"type": "user"}})
