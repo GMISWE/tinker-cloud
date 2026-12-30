@@ -207,3 +207,67 @@ def test_rl_datum_without_target_drops_the_last_entry():
     assert rd["tokens"][0].tolist() == tokens
     assert rd["response_lengths"] == [len(tokens) - 1]
     assert rd["advantages"][0].tolist() == [float(k) for k in range(len(tokens) - 1)]  # drop-last, not drop-first
+
+
+@pytest.mark.parametrize("field,count", [
+    ("weights", 2), ("target_tokens", 2), ("weights", 5), ("target_tokens", 5),
+])
+def test_sft_refuses_a_per_token_field_that_does_not_match_the_tokens(field, count):
+    """Catches a miles SFT convert that trains a short or long weights/target_tokens tensor: the pass then
+    used the field's length as the response, so 4 tokens and 2 weights trained a 2-long mask."""
+    tokens = [1, 2, 3, 4]
+    inputs = {"weights": _td([1.0] * 4), "target_tokens": _td([2, 3, 4, 5], "int64")}
+    inputs[field] = _td([1.0] * count if field == "weights" else list(range(count)),
+                        "float32" if field == "weights" else "int64")
+    good = Datum.model_validate({"model_input": {"tokens": tokens},
+                                 "loss_fn_inputs": {"weights": _td([1.0] * 4),
+                                                    "target_tokens": _td([2, 3, 4, 5], "int64")}})
+    bad = Datum.model_validate({"model_input": {"tokens": tokens}, "loss_fn_inputs": inputs})
+    with pytest.raises(ValueError, match=f"datum 1: {field} has {count} entries for 4 tokens"):
+        TinkerDataConverter().forward_backward_to_rollout([good, bad], is_rl=False)
+
+
+@pytest.mark.parametrize("field", ["logprobs", "advantages", "mask", "weights", "target_tokens",
+                                   "ref_logprobs", "values", "returns"])
+def test_rl_refuses_a_per_token_field_that_does_not_match_the_tokens(field):
+    """Catches a miles RL convert that takes response_len from a short mask or logprobs: 4 tokens and 2
+    logprobs trained with response_lengths [2] and no error."""
+    T = 4
+    inputs = {
+        "logprobs": _td([-0.1] * T),
+        "advantages": _td([1.0] * T),
+        "target_tokens": _td([2, 3, 4, 5], "int64"),
+        "mask": _td([0.0, 1.0, 1.0, 1.0]),
+        "weights": _td([0.0, 1.0, 1.0, 1.0]),
+        "ref_logprobs": _td([-0.2] * T),
+        "values": _td([0.0] * T),
+        "returns": _td([0.0] * T),
+    }
+    inputs[field] = _td([1.0, 1.0] if field != "target_tokens" else [2, 3],
+                        "int64" if field == "target_tokens" else "float32")
+    d = Datum.model_validate({"model_input": {"tokens": [1, 2, 3, 4]}, "loss_fn_inputs": inputs})
+    with pytest.raises(ValueError, match=f"datum 0: {field} has 2 entries for 4 tokens"):
+        TinkerDataConverter().forward_backward_to_rollout([d], is_rl=True)
+
+
+def test_forward_refuses_a_mask_that_does_not_match_the_tokens():
+    """Catches the forward path using a short mask as the response region: 4 tokens and 2 mask entries
+    produced a 2-long loss_mask."""
+    d = Datum.model_validate({"model_input": {"tokens": [1, 2, 3, 4]},
+                              "loss_fn_inputs": {"mask": _td([1.0, 1.0]),
+                                                 "target_tokens": _td([2, 3, 4, 5], "int64")}})
+    with pytest.raises(ValueError, match="datum 0: mask has 2 entries for 4 tokens"):
+        TinkerDataConverter().forward_to_rollout([d])
+
+
+def test_matching_lengths_including_a_zero_mask_are_kept():
+    """Catches a length check that also refuses a valid mask with zeros: those zeros are the prompt region."""
+    d = Datum.model_validate({"model_input": {"tokens": [1, 2, 3, 4]},
+                              "loss_fn_inputs": {"mask": _td([0.0, 0.0, 1.0, 1.0]),
+                                                 "weights": _td([0.0, 0.0, 1.0, 1.0]),
+                                                 "target_tokens": _td([2, 3, 4, 5], "int64"),
+                                                 "logprobs": _td([-0.1] * 4),
+                                                 "advantages": _td([1.0] * 4)}})
+    rd = TinkerDataConverter().forward_backward_to_rollout([d], is_rl=True)
+    assert rd["response_lengths"] == [4]
+    assert rd["loss_masks"][0].tolist() == [0.0, 0.0, 1.0, 1.0]
