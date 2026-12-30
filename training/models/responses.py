@@ -604,6 +604,9 @@ class WeightsInfoResponse(BaseModel):
     base_model: str = Field(..., description="Base model path")
     is_lora: bool = Field(..., description="Whether LoRA is enabled")
     lora_rank: Optional[int] = Field(default=None, description="LoRA rank if enabled")
+    train_unembed: Optional[bool] = Field(..., description="Whether the LoRA was asked to train the unembedding; null without LoRA")
+    train_mlp: Optional[bool] = Field(..., description="Whether the LoRA was asked to train the MLP layers; null without LoRA")
+    train_attn: Optional[bool] = Field(..., description="Whether the LoRA was asked to train the attention layers; null without LoRA")
     optimizer_config: Dict[str, Any] = Field(..., description="The model's optimizer family as recorded at create")
 
 

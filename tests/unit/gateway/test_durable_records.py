@@ -84,7 +84,8 @@ def test_every_engines_records_are_listed_whatever_its_state_and_no_engine_is_as
             [usage] = (await h.get("/api/v1/billing/usage/checkpoints/current")).json()["data"]
             assert (usage["checkpoint_count"], usage["size_bytes"]) == (2, 40)
             info = await h.post_json("/api/v1/weights_info", {"tinker_path": f"tinker://{MB}/weights/wb"})
-            assert info.json() == {"base_model": "fake/b", "is_lora": False, "lora_rank": None, "optimizer_config": ADAMW}
+            assert info.json() == {"base_model": "fake/b", "is_lora": False, "lora_rank": None, "train_unembed": None,
+                                   "train_mlp": None, "train_attn": None, "optimizer_config": ADAMW}
             sid = await h.create_session()
             h.store.add_model(sid, MA, 0, "fake/a", "a")
             h.store.add_model(sid, MB, 1, "fake/b", "b")
