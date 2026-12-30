@@ -109,6 +109,23 @@ def test_a_datum_without_nk_targets_in_an_nk_call_is_refused():
         convert([LONG, no_targets])
 
 
+def test_cross_entropy_without_weights_is_refused():
+    """Missing weights stayed zeros, so every position contributed 0 to -sum(weights * logp)."""
+    datum = nk_datum([5, 6, 7], [6, 7, 9], [1.0, 0.0, 2.0])
+    del datum.loss_fn_inputs["weights"]
+    with pytest.raises(ValueError, match="datum 0: weights is missing"):
+        convert([datum])
+
+
+@pytest.mark.parametrize("missing", ["advantages", "logprobs"])
+def test_rl_without_a_required_field_is_refused(missing):
+    """Missing advantages or logprobs stayed zeros in the padded RL tensors."""
+    datum = rl_datum([5, 6, 7], [6, 7, 9], [-1.0] * 3, [1.0] * 3)
+    del datum.loss_fn_inputs[missing]
+    with pytest.raises(ValueError, match=f"datum 0: {missing} is missing"):
+        convert([datum], "importance_sampling")
+
+
 def test_nk_weights_without_target_tokens_are_refused():
     datum = Datum.model_validate({"model_input": {"tokens": [8, 9, 7]}, "loss_fn_inputs": {
         "weights": {"data": [1.0] * 4, "shape": [2, 2]}}})

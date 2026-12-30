@@ -187,3 +187,16 @@ def make_datum(tokens):
             "target_tokens": tinker.TensorData(data=tokens[1:], dtype="int64", shape=[len(tokens) - 1]),
         },
     )
+
+
+def make_rl_datum(tokens):
+    import tinker
+    n = len(tokens) - 1
+    return tinker.Datum(
+        model_input=tinker.ModelInput.from_ints(tokens[:-1]),
+        loss_fn_inputs={
+            "target_tokens": tinker.TensorData(data=tokens[1:], dtype="int64", shape=[n]),
+            "logprobs": tinker.TensorData(data=[-0.5] * n, dtype="float32", shape=[n]),
+            "advantages": tinker.TensorData(data=[1.0] * n, dtype="float32", shape=[n]),
+        },
+    )

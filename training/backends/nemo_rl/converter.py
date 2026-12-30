@@ -137,6 +137,8 @@ class NemoRLDataConverter(DataConverter):
             ):
                 tensor = datum.loss_fn_inputs.get(name)
                 if tensor is None:
+                    if name in ("advantages", "logprobs"):
+                        raise ValueError(f"datum {i}: {name} is missing")
                     continue
                 _validate_loss_input_length(name, len(tensor.values), seq_len, appended_target, i)
                 values = torch.tensor(tensor.values, dtype=torch.float32)
@@ -223,15 +225,9 @@ class NemoRLDataConverter(DataConverter):
             input_lengths[i] = seq_len
 
             weights = _extract_sft_weights(datum)
-
-            if weights is not None:
-                full_mask = torch.cat([torch.zeros(1, dtype=torch.float32), weights])
-            else:
-                full_mask = torch.ones(seq_len, dtype=torch.float32)
-                full_mask[0] = 0.0
-                logger.warning(
-                    "SFT datum %d: no weights found, using all-ones mask", i,
-                )
+            if weights is None:
+                raise ValueError(f"datum {i}: weights is missing")
+            full_mask = torch.cat([torch.zeros(1, dtype=torch.float32), weights])
 
             mask_len = min(len(full_mask), seq_len)
             token_mask[i, :mask_len] = full_mask[:mask_len]

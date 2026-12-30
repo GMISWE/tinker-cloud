@@ -166,17 +166,20 @@ class VerlDataConverter(DataConverter):
 
             if loss_fn == "cross_entropy":
                 w, t = sent_weights[i], sent_targets[i]
-                if w is not None:
-                    weights[i, : n - 1] = w
+                if w is None:
+                    raise ValueError(f"datum {i}: weights is missing")
+                weights[i, : n - 1] = w
                 if t is not None:
                     target_tokens[i, : n - 1] = t
             else:
                 adv = _per_position(data[i], i, n - 1, "advantages")
-                if adv is not None:
-                    advantages[i, : n - 1] = adv
+                if adv is None:
+                    raise ValueError(f"datum {i}: advantages is missing")
+                advantages[i, : n - 1] = adv
                 lp = _per_position(data[i], i, n - 1, "logprobs", "log_probs")
-                if lp is not None:
-                    old_log_probs[i, : n - 1] = lp
+                if lp is None:
+                    raise ValueError(f"datum {i}: logprobs is missing")
+                old_log_probs[i, : n - 1] = lp
 
         out = {
             "input_ids": input_ids,

@@ -32,6 +32,8 @@ def _post_proto(server, model_id: str, targets: np.ndarray, dtype: int):
     datum = message.data.add()
     datum.model_input.add().encoded_text.tokens = np.asarray(TOKENS, dtype=np.int32).tobytes()
     datum.loss_fn_inputs["target_tokens"].CopyFrom(pb.Tensor(dtype=dtype, shape=[len(targets)], dense=targets.tobytes()))
+    datum.loss_fn_inputs["weights"].CopyFrom(pb.Tensor(
+        dtype=pb.DTYPE_FLOAT32, shape=[len(targets)], dense=np.ones(len(targets), dtype=np.float32).tobytes()))
     return server.post_raw("/api/v1/forward_backward", message.SerializeToString(), PROTO)
 
 

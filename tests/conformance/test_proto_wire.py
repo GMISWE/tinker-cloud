@@ -33,8 +33,14 @@ def _fb_body(model_id, tokens, seq_id=0, forward_only=False, loss_fn="cross_entr
     n = len(tokens) - 1
     d.loss_fn_inputs["target_tokens"].CopyFrom(pb.Tensor(dtype=pb.DTYPE_INT64, shape=[n],
                                                          dense=np.asarray(tokens[1:], dtype=np.int64).tobytes()))
-    d.loss_fn_inputs["weights"].CopyFrom(pb.Tensor(dtype=pb.DTYPE_FLOAT32, shape=[n],
-                                                   dense=np.ones(n, dtype=np.float32).tobytes()))
+    if loss_fn == "cross_entropy":
+        d.loss_fn_inputs["weights"].CopyFrom(pb.Tensor(dtype=pb.DTYPE_FLOAT32, shape=[n],
+                                                       dense=np.ones(n, dtype=np.float32).tobytes()))
+    else:
+        d.loss_fn_inputs["logprobs"].CopyFrom(pb.Tensor(dtype=pb.DTYPE_FLOAT32, shape=[n],
+                                                        dense=np.full(n, -0.5, dtype=np.float32).tobytes()))
+        d.loss_fn_inputs["advantages"].CopyFrom(pb.Tensor(dtype=pb.DTYPE_FLOAT32, shape=[n],
+                                                          dense=np.ones(n, dtype=np.float32).tobytes()))
     return msg.SerializeToString()
 
 
