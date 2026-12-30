@@ -1,6 +1,7 @@
 """Sample futures live in memory: per-session /retrieve_futures poll with cursor acks, cancel_future,
 and the SDK path with sample_use_retrieve_futures on."""
 from tinker import types
+import pytest
 
 
 def _asample(server, sampler_id, seq_id):
@@ -68,6 +69,28 @@ def test_seq_id_retry_is_idempotent(service_client, server):
     first = _asample(server, sid, 11)
     assert _asample(server, sid, 11) == first
     assert _poll(server, sid, 0, timeout=5)["cursor"] == 1
+    assert _poll(server, sid, 1)["completions"] == []
+    assert _asample(server, sid, 11) == first  # a cursor ack is not a result release
+
+
+@pytest.mark.parametrize("route, prompt, changed", [
+    ("asample", {"prompt": {"tokens": [1, 2, 3]}}, {"prompt": {"tokens": [9, 9]}}),
+    ("sample", {"prompts": [[1, 2, 3]]}, {"num_samples": 3}),
+], ids=["asample-prompt", "sample-count"])
+def test_a_reused_sample_sequence_with_another_payload_is_400(service_client, server, route, prompt, changed):
+    """Both routes must file their payload, not return an unrelated completion under a reused sequence."""
+    tc = service_client.create_lora_training_client(base_model="fake/tiny", rank=2)
+    sid = tc.save_weights_and_get_sampling_client().result()._sampling_session_id
+    body = {**prompt, "sampling_session_id": sid, "seq_id": 0, "num_samples": 1,
+            "sampling_params": {"max_tokens": 2}}
+    first = server.post(f"/api/v1/{route}", body)
+    assert first.status_code == 200, first.text
+    assert server.post(f"/api/v1/{route}", body).json() == first.json()
+    refused = server.post(f"/api/v1/{route}", {**body, **changed})
+    assert refused.status_code == 400, refused.text
+    assert "sequence number 0 was reused" in refused.json()["error"]
+    result = server.post("/api/v1/retrieve_future", {"request_id": first.json()["request_id"]})
+    assert result.status_code == 200 and len(result.json()["sequences"]) == 1
 
 
 def test_unknown_session_and_cancel_semantics(service_client, server):
