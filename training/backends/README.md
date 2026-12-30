@@ -42,13 +42,15 @@ rank, a single row:
 | | `vllm` (default) | `megatron` (needs `NEMORL_MEGATRON=1`) |
 |---|---|---|
 | weights | its own copy, refit after a step | the trainer's own parameters; a model with experts has a second copy |
-| kernels | its own | the trainer's, batch-invariant on both sides |
-| sampled logprob against `forward` | close | the same bits, at temperature 1 without top-p or top-k |
+| kernels | its own | the trainer's, batch-invariant on both sides unless `NEMORL_MEGATRON_BATCH_INVARIANT=false` |
+| sampled logprob against `forward` | close | the same bits, at temperature 1 without top-p or top-k, in batch-invariant mode |
 | stop strings, top-k logprobs | served | refused with a 400 |
 | layout | colocated or split | colocated |
-| vision-language models | accepted | refused at create |
+| `train_attn` on Gated DeltaNet layers (Qwen3.5) | DTensor worker: refused; Megatron worker: not run | adapts `linear_qkv` and `linear_proj`, which such a layer does not have: its `in_proj` and `out_proj` get no adapter, where Tinker's adapter covers `in_proj_qkv`, `in_proj_z` and `out_proj` |
+| vision-language models | accepted | the language model alone; dynamic batching as for a text model; a `forward` or `forward_backward` datum with an image is refused with a 400. A sample's prompt with an image is refused with a 400 on every backend and sampler |
 
-`tests/gpu/test_nemo_rl_megatron_sampler.py` and `test_nemo_rl_megatron_sampler_moe.py` hold these.
+`tests/gpu/test_nemo_rl_megatron_sampler.py`, `test_nemo_rl_megatron_sampler_moe.py`, `test_nemo_rl_megatron_sampler_qwen35.py`
+and `test_nemo_rl_megatron_sampler_chunk.py` hold these.
 
 ## Optimizer state files (automodel)
 

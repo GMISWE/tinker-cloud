@@ -29,6 +29,7 @@ from ...utils.model_config import is_vlm_config, read_raw_hf_config
 from ..objectives import classification_spec
 from ..http_pool import HttpClientPool
 from ...models.requests import Datum, OptimParams
+from .builder import builds_language_model_alone
 from .config import NemoRLConfig
 from ...core.loss_registry import clip_metrics, clip_thresholds
 from ...checkpoints.interchange import export_hf_adapter, stage_hf_adapter
@@ -77,6 +78,7 @@ class NemoRLHandle(BackendHandle):
     # refused because one of its calls failed. Written only by operations on `scheduler`.
     step: Union[None, "OpenStep", "RefusedStep"] = None
     image_preprocessor: Any = None   # ImagePreprocessor (VLM only)
+    text_only: bool = False          # a vision-language checkpoint built without its vision tower: it takes no image
     colocated_inference: bool = True
     refit_memory_ratio: float = 0.3      # share of free GPU memory for the IPC refit buffer
     created_at: str = ""
@@ -214,6 +216,7 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
                     context_length=config_dict["policy"]["max_total_sequence_length"],
                     max_topk_logprobs=self.config.vllm_max_logprobs,
                     sampler=self.config.sampler,
+                    text_only=builds_language_model_alone(config_dict["policy"]),
                     vocab_size=text_config(raw_config)["vocab_size"] if self.config.sampler == "megatron" else None,
                     policy=policy,
                     policy_generation=policy_generation,
@@ -241,7 +244,7 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
                     )
 
 
-                if is_vlm_config(raw_config):
+                if is_vlm_config(raw_config) and not handle.text_only:
                     from .image_utils import ImagePreprocessor
                     handle.image_preprocessor = ImagePreprocessor(hf_path)
                     logger.info("[%s] VLM detected: %s", request_id, hf_path)
@@ -274,6 +277,7 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
         Must sleep vLLM, move model to GPU, compute, then refit to restore.
         """
         try:
+            _refuse_images_of_a_text_only_model(handle, data, "forward")
             batched_data = self.converter.forward_to_backend(data, handle.config)
 
             # Pad for dp_size alignment (get_logprobs uses shard_by_batch_size)
@@ -313,6 +317,7 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
         The first call of a step opens it (_train_pass). The call runs on the model's scheduler, so calls
         reach the step each alone, in arrival order."""
         try:
+            _refuse_images_of_a_text_only_model(handle, data, "forward_backward")
             if data:
                 # Convert before submitting: CPU-bound, so it overlaps a running pass
                 batched_data = self.converter.forward_backward_to_backend(
@@ -776,6 +781,21 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
                 backend="nemo_rl", operation="prepare_for_generation",
             )
         await _ensure_generation_ready(handle)
+
+
+def _refuse_images_of_a_text_only_model(handle: NemoRLHandle, data: List[Datum], operation: str) -> None:
+    """Raises BackendError, which fails the request's future (a 400), for a datum with a chunk that is not text
+    (an image, or a pointer to one, whose type a client may have left out) when the model was built without its
+    vision tower: the converter would drop the chunk and train the text beside it."""
+    if not handle.text_only:
+        return
+    for i, datum in enumerate(data):
+        for chunk in datum.model_input.chunks or ():
+            if chunk.type != "encoded_text" or chunk.tokens is None:
+                raise BackendError(
+                    f"model_input of datum {i} carries a chunk that is not text, and this model is served "
+                    "text-only: the megatron sampler builds the language model of a vision-language checkpoint alone",
+                    backend="nemo_rl", operation=operation)
 
 
 async def _nothing() -> None:

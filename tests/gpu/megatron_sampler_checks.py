@@ -120,14 +120,20 @@ def check_a_sample_inside_a_step(client):
     return sampler
 
 
-def check_long_prompts_and_a_full_kv_cache(client, sampler, *, prompt_tokens: int, num_requests: int, new_tokens: int,
-                                           kv_bytes_per_token: int):
-    """Catches a prompt of several prefill steps scored on the wrong positions, and a full KV cache that
-    hangs, drops a request, or resumes one with other bits."""
-    import tinker
+def check_a_long_prompt(client, sampler, prompt_tokens: int):
+    """Catches a prompt of several prefill steps scored on the wrong positions, or continued from a state the
+    steps before it did not leave."""
     prompt = random_tokens(3, prompt_tokens)
     assert_same_bits(client, [(prompt, ask(sampler, prompt, seed=1, stop=[]).result().sequences[0])])
     assert list(sampler.compute_logprobs(as_input(prompt)).result()[1:]) == list(trainer_logprobs(client, [prompt])[0])
+
+
+def check_long_prompts_and_a_full_kv_cache(client, sampler, *, prompt_tokens: int, num_requests: int, new_tokens: int,
+                                           kv_bytes_per_token: int):
+    """`check_a_long_prompt`, then catches a full KV cache that hangs, drops a request, or resumes one with
+    other bits."""
+    import tinker
+    check_a_long_prompt(client, sampler, prompt_tokens)
 
     prompts = [random_tokens(1000 + i, 50) for i in range(num_requests)]
     needed = num_requests * (50 + new_tokens) * kv_bytes_per_token

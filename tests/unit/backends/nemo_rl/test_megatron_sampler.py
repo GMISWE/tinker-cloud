@@ -40,7 +40,6 @@ def policy_config(monkeypatch, hf_config, overrides, **kw):
     ({"colocated": False, "inference_gpus": 1}, "colocated=True"),
     ({"staleness_k": 1}, "staleness_k=0"),
     ({"inference_tp": 1}, "inference_tp unset"),
-    ({"megatron_logprob_chunk_size": 1024}, "megatron_logprob_chunk_size unset"),
 ])
 def test_a_setting_the_sampler_cannot_serve_is_refused_by_name_at_startup(change, named):
     """Catches a combination that starts the server and then fails, or samples stale weights, at the first model."""
@@ -53,13 +52,6 @@ def test_experts_above_tensor_parallel_one_are_refused_at_create(monkeypatch):
     """Catches a create that fails in the workers, minutes later, on an expert layer that takes no LoRA."""
     with pytest.raises(ValueError, match="tensor_parallel_size=1"):
         policy_config(monkeypatch, MOE, ON, parallelism={"tensor_parallel": 2})
-
-
-def test_a_vision_language_model_is_refused_at_create(monkeypatch):
-    """Catches a multimodal module driven by the text model's inference wrapper, with positions the trainer does
-    not use."""
-    with pytest.raises(ValueError, match="text models only"):
-        policy_config(monkeypatch, {**DENSE, "vision_config": {"depth": 1}}, ON)
 
 
 def test_expandable_segments_are_refused_at_create(monkeypatch):

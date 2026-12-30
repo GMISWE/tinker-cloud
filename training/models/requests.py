@@ -497,26 +497,19 @@ class ForwardBackwardInput(BaseModel):
 
 # ============= Sampling Models =============
 
-class PromptChunk(BaseModel):
-    """Chunk in prompt."""
-    tokens: TokenIds = Field(..., description="Token IDs")
-    type: str = Field(default="encoded_text", description="Chunk type")
-
-
-class PromptInput(BaseModel):
-    """Flexible prompt format."""
-    chunks: Optional[List[PromptChunk]] = Field(default=None, description="Chunked format")
-    tokens: Optional[TokenIds] = Field(default=None, description="Direct tokens")
-    input_ids: Optional[TokenIds] = Field(default=None, description="Input IDs")
+class PromptInput(ModelInput):
+    """A sample's prompt: the wire's ModelInput, as a datum's model_input. It is read with its image chunks, and
+    get_tokens refuses them: every backend's sample takes token ids."""
 
     def get_tokens(self) -> List[int]:
-        """Extract tokens from whichever format was provided. Raises ValueError when
-        that format holds no tokens, including chunks that are all empty (the SDK's
-        ModelInput.from_ints([]))."""
-        if self.chunks:
-            tokens = [token for chunk in self.chunks for token in chunk.tokens]
-        else:
-            tokens = self.tokens or self.input_ids or []
+        """The prompt's token ids. Raises ValueError (a 400) for a chunk that is not text (an image, or a pointer
+        to one, whose type a client may have left out), and when the prompt holds no tokens, including chunks
+        that are all empty (the SDK's ModelInput.from_ints([]))."""
+        for i, chunk in enumerate(self.chunks or ()):
+            if chunk.type != "encoded_text" or chunk.tokens is None:
+                raise ValueError(f"chunk {i} of the prompt is not text, and sampling is served text-only: "
+                                 "a sample's prompt takes token chunks")
+        tokens = list(self.iter_text_tokens())
         if not tokens:
             raise ValueError("No tokens found in prompt")
         return tokens
