@@ -255,3 +255,36 @@ def test_a_tick_logs_only_the_frees_it_starts(caplog):
         stuck.set()
         await asyncio.sleep(0)
     run(main())
+
+
+def test_get_sampler_is_404_after_its_session_is_reaped(tmp_path):
+    """Catches GET /api/v1/samplers/{id} answering 200 from the worker cache after the reaper deleted
+    sampler:{id}. Join already reads the store and 404s."""
+    async def main():
+        h = Harness(str(tmp_path), session_timeout_s=0.4, session_reap_interval_s=0.1)
+        try:
+            async with serve_uds(h.engine, h.engine_socket):
+                await h.register()
+                sid = await h.create_session()
+                created = await h.post_json("/api/v1/create_sampling_session", {
+                    "session_id": sid, "sampling_session_seq_id": 0,
+                    "model_path": f"tinker://{MODEL}/sampler_weights/s",
+                })
+                assert created.status_code == 200, created.text
+                sampler_id = created.json()["sampling_session_id"]
+                primed = await h.get(f"/api/v1/samplers/{sampler_id}")
+                assert primed.status_code == 200 and primed.json()["base_model"] == "fake/tiny"
+                await h.gateway.start()
+                for _ in range(40):
+                    if (await h.get(f"/api/v1/sessions/{sid}")).status_code == 404:
+                        break
+                    await asyncio.sleep(0.1)
+                else:
+                    raise AssertionError("session was not reaped")
+                got = await h.get(f"/api/v1/samplers/{sampler_id}")
+                assert got.status_code == 404, got.text
+                joined = await h.post_json("/api/v1/join_sampling_session", {"sampling_session_id": sampler_id})
+                assert joined.status_code == 404, joined.text
+        finally:
+            await h.close()
+    run(main())

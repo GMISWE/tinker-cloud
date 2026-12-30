@@ -736,7 +736,7 @@ def sdk_face(gateway: Gateway) -> FastAPI:
 
     @app.get("/api/v1/samplers/{sampler_id}", response_model=GetSamplerResponse)
     async def get_sampler(sampler_id: str):
-        sampler = await gateway.samplers.lookup(sampler_id)
+        sampler = await store.load_sampler(sampler_id)
         if sampler is None:
             raise HTTPException(status_code=404, detail=f"Sampler not found: {sampler_id}")
         return GetSamplerResponse(sampler_id=sampler.sampler_id, base_model=sampler.base_model, model_path=sampler.model_path)
