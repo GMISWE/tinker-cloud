@@ -55,7 +55,8 @@ class BackendHandle:
     # (topk_sample_logprobs / topk_prompt_logprobs); None means unknown and
     # the service skips the check.
     max_topk_logprobs: Optional[int] = None
-    # Optimizer steps applied since create; pins samplers and checkpoint records.
+    # Optimizer steps applied since create, and checkpoint loads where the backend counts them; pins samplers
+    # and checkpoint records.
     weight_version: int = 0
     # HF model directory the engine loaded (tokenizer source for get_tokenizer_info);
     # empty for backends that resolve no HF checkpoint.

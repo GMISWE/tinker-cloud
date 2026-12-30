@@ -481,7 +481,8 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
         optimizer: bool = False,   # the TrainingBackend signature
     ) -> None:
         """Load checkpoint weights (and, on request, optimizer state) into the
-        policy workers, then sync to the inference engine."""
+        policy workers, then sync to the inference engine. The loaded weights are a
+        new weight version."""
         await handle.scheduler.submit_barrier(lambda: self._load_checkpoint(handle, root, optimizer))
 
     async def _load_checkpoint(self, handle: NemoRLHandle, root: Path, optimizer: bool) -> None:
@@ -508,6 +509,9 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
 
             # No sample may span the load, on the split layout either.
             await _drain_samples(handle)
+            # After the drain: a running sample would count the engine as behind. Before the refit: no sample is
+            # admitted until it is done.
+            handle.weight_version += 1
             await _gpus_to_trainer(handle, "load_checkpoint", reloaded=True)
             await _gpus_to_engine(handle, "load_checkpoint", refit_to=handle.weight_version)
             handle.draining = False
