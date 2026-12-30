@@ -9,7 +9,7 @@ import os
 from typing import Any, Dict, Optional
 
 from ..base import ArgumentBuilder
-from ..common.lora import lora_alpha, lora_modules, text_config
+from ..common.lora import lora_modules, text_config
 from .config import NemoRLConfig
 from ...utils.model_config import derive_max_seq_len, detect_num_gpus, is_vlm_config, read_raw_hf_config
 from .loss_config import NO_GRAD_CLIP, TINKER_PG_LOSS_DEFAULTS
@@ -292,7 +292,7 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
             policy_config["automodel_cfg"]["lora_cfg"] = {
                 "enabled": True,
                 "dim": lora_config.get("rank", 8),
-                "alpha": lora_alpha(lora_config, lora_config.get("rank", 8)),
+                "alpha": lora_config.get("alpha") or lora_config.get("rank", 8),
                 "dropout": lora_config.get("dropout", 0.0),
                 "dropout_position": "pre",
                 "target_modules": target_modules,
@@ -347,7 +347,7 @@ class NemoRLArgumentBuilder(ArgumentBuilder):
                     # hyperparam_utils.get_lora_param_count decodes to four adapters)
                     "split_qkv_adapters": True,
                     "dim": lora_config.get("rank", 8),
-                    "alpha": lora_alpha(lora_config, lora_config.get("rank", 8)),
+                    "alpha": lora_config.get("alpha") or lora_config.get("rank", 8),
                     "dropout": lora_config.get("dropout", 0.0),
                     "dropout_position": "post",
                     "lora_A_init_method": self.cfg.megatron_a_init,

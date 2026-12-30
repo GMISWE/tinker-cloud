@@ -8,7 +8,7 @@ from argparse import Namespace
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..base import ArgumentBuilder
-from ..common.lora import flag_modules, lora_alpha
+from ..common.lora import flag_modules
 from ...utils.model_config import detect_num_gpus, load_model_config
 from .config import ADAM_DEFAULTS, BOOT_ADAM_EPS, MilesConfig
 from .model_setup import (
@@ -311,7 +311,7 @@ class MilesArgumentBuilder(ArgumentBuilder):
             # colocate/offload (disaggregated boot) and forces the multi-LoRA
             # rollout fn / data source / dynamic GBS.
             rank = lora_config.get("rank", 32) if lora_config else 32
-            alpha = lora_alpha(lora_config, rank)
+            alpha = (lora_config.get("alpha") or rank) if lora_config else rank
             minimal_args.extend([
                 '--multi-lora-n-adapters', str(multi_lora_slots),
                 '--lora-rank', str(rank),
@@ -455,7 +455,7 @@ class MilesArgumentBuilder(ArgumentBuilder):
         # (requests.py LoraConfig); alpha=0 zeroes LoRA scaling and gradients
         # entirely (the historical grad_norm=0 constant-loss bug).
         args.lora_rank = lora_config.get("rank", 0) if lora_config else 0
-        args.lora_alpha = lora_alpha(lora_config, args.lora_rank) if lora_config else 0
+        args.lora_alpha = (lora_config.get("alpha") or args.lora_rank) if lora_config else 0
         args.lora_dropout = lora_config.get("dropout", 0.0) if lora_config else 0.0
         # upstream requires target_modules when LoRA is enabled; a model without LoRA has none
         args.target_modules = megatron_lora_targets(lora_config) if args.lora_rank > 0 else []

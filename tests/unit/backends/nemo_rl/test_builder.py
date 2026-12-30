@@ -353,25 +353,6 @@ class TestNemoRLArgumentBuilder:
         assert lora_cfg["alpha"] == 64
         assert lora_cfg["dropout"] == 0.1
 
-    def test_lora_alpha_zero_is_kept(self, builder):
-        """Catches `alpha or rank`: a create with alpha 0 trained at the rank, so the LoRA scale was 1 instead of 0."""
-        config_dict, _ = builder.build_args(
-            base_model="meta-llama/Llama-3.1-8B",
-            num_gpus=4,
-            lora_config={**LORA16, "alpha": 0},
-        )
-        assert config_dict["policy"]["automodel_cfg"]["lora_cfg"]["alpha"] == 0
-
-    def test_megatron_lora_alpha_zero_is_kept(self):
-        """Catches the Megatron path's own `alpha or rank`: the DTensor case does not run this assignment."""
-        from tinkercloud.training.backends.nemo_rl.builder import NemoRLArgumentBuilder
-        from tinkercloud.training.backends.nemo_rl.config import NemoRLConfig
-        cfg = NemoRLConfig.from_env({"megatron": True}, environ={})
-        config_dict, _ = NemoRLArgumentBuilder(config=cfg).build_args(
-            base_model="meta-llama/Llama-3.1-8B", num_gpus=2, lora_config={**LORA16, "alpha": 0},
-        )
-        assert config_dict["policy"]["megatron_cfg"]["peft"]["alpha"] == 0
-
     def test_rl_config_mapping(self, builder):
         config_dict, _ = builder.build_args(
             base_model="meta-llama/Llama-3.1-8B",

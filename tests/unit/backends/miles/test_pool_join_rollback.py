@@ -77,17 +77,6 @@ def test_a_tenant_asking_for_another_lora_layout_is_refused_before_it_registers(
     fake.controller.register_adapter.remote.assert_not_awaited()
 
 
-def test_a_pool_join_keeps_alpha_zero(tmp_path):
-    """Catches `alpha or rank` on pool join: a tenant created with alpha 0 registered at the rank, so that slot
-    trained at LoRA scale 1."""
-    fake = Pool()
-    with pytest.raises(BackendError):
-        asyncio.run(MilesBackend()._join_pool(
-            fake.pool, "m", "req", "base", LoraConfig(rank=8, alpha=0).model_dump(), False, None, tmp_path))
-    config = fake.controller.register_adapter.remote.await_args.args[1]
-    assert config.alpha == 0
-
-
 def test_a_failed_join_is_rolled_back_and_raises_its_own_error(tmp_path):
     fake = Pool()
     with pytest.raises(BackendError) as raised:

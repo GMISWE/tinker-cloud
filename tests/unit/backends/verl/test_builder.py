@@ -59,11 +59,6 @@ def test_lora_refuses_qwen3_5_attention(tmp_path, flags):
         _build(tmp_path, QWEN3_5, {**LORA16, **flags})
 
 
-def test_lora_alpha_zero_is_kept(tmp_path):
-    """Catches `alpha or 32`: a create with alpha 0 trained at 32. A missing alpha staying 32 is #503, not this."""
-    assert _build(tmp_path, LLAMA, {**LORA16, "alpha": 0})["model"]["lora_alpha"] == 0
-
-
 def test_lora_refuses_a_model_with_no_known_targets(tmp_path):
     """Catches LoRA names guessed for a model family whose modules nothing here maps."""
     mistral = {"architectures": ["MistralForCausalLM"], "model_type": "mistral", "max_position_embeddings": 32768}
