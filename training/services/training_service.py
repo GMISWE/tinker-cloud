@@ -51,6 +51,14 @@ class TrainingService:
                     suggestion=f"this backend reads [N, K] target_tokens under: {served}",
                 )
 
+    def check_loss_inputs(self, data: List[Any], loss_fn: str) -> None:
+        """Refuse a backward pass's missing fields before it can reserve a sequence or run."""
+        required = self.backend.REQUIRED_LOSS_INPUTS[loss_fn]
+        for i, datum in enumerate(data):
+            missing = required - datum.loss_fn_inputs.keys()
+            if missing:
+                raise ValueError(f"datum {i}: {loss_fn} missing loss_fn_inputs: {', '.join(sorted(missing))}")
+
     async def forward(
         self,
         model_id: str,

@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 
 from ..base import BackendError, BackendHandle, TrainingBackend, UnsupportedFeatureError
 from ...models.requests import Datum, LoraConfig, OptimParams, ParallelismConfig
+from ...core.loss_registry import REQUIRED_INPUTS
 from ...utils.model_config import read_raw_hf_config
 from ..objectives import Objective, classification_spec
 from .config import MegatronBridgeConfig
@@ -49,6 +50,7 @@ class MegatronBridgeBackend(TrainingBackend[MegatronBridgeHandle]):
     config: MegatronBridgeConfig
 
     SUPPORTED_LOSS_FNS = frozenset({"cross_entropy", "classification_ce"})
+    REQUIRED_LOSS_INPUTS = {**REQUIRED_INPUTS, "cross_entropy": REQUIRED_INPUTS["classification_ce"]}
 
     SUPPORTED_OPTIMIZERS = frozenset({"adamw"})   # no Muon on this path
     """Megatron-native classification backend (Ray-actor delegation, no gen plane)."""

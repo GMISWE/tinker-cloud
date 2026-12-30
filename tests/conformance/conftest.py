@@ -178,12 +178,16 @@ def run_cli(server, *args, timeout=120):
                           env=env, capture_output=True, text=True, timeout=timeout)
 
 
-def make_datum(tokens):
+def make_datum(tokens, loss_fn="cross_entropy"):
+    """A datum carrying target tokens, weights and, under a policy loss, the inputs that loss requires."""
     import tinker
-    return tinker.Datum(
-        model_input=tinker.ModelInput.from_ints(tokens[:-1]),
-        loss_fn_inputs={
-            "weights": tinker.TensorData(data=[1.0] * (len(tokens) - 1), dtype="float32", shape=[len(tokens) - 1]),
-            "target_tokens": tinker.TensorData(data=tokens[1:], dtype="int64", shape=[len(tokens) - 1]),
-        },
-    )
+    from tinkercloud.training.core.loss_registry import REQUIRED_INPUTS
+    n = len(tokens) - 1
+    inputs = {
+        "weights": tinker.TensorData(data=[1.0] * n, dtype="float32", shape=[n]),
+        "target_tokens": tinker.TensorData(data=tokens[1:], dtype="int64", shape=[n]),
+    }
+    if "advantages" in REQUIRED_INPUTS[loss_fn]:
+        inputs["logprobs"] = tinker.TensorData(data=[-0.5] * n, dtype="float32", shape=[n])
+        inputs["advantages"] = tinker.TensorData(data=[1.0] * n, dtype="float32", shape=[n])
+    return tinker.Datum(model_input=tinker.ModelInput.from_ints(tokens[:-1]), loss_fn_inputs=inputs)
