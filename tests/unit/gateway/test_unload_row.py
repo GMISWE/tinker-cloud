@@ -1,6 +1,9 @@
 """unload_model's 200 means the unload was accepted, not that the model is gone: the row stays until the poll of
 that future names the model, or until the engine answers that it does not hold it."""
+import asyncio
+
 import orjson
+from tinkercloud_state_client import StateUnavailable
 
 from training.utils.helpers import MODEL_UNLOADED_HEADER
 
@@ -70,6 +73,39 @@ def test_an_accepted_unload_keeps_the_row_until_its_future_is_retrieved(tmp_path
                 polled = await h.post_json("/api/v1/retrieve_future", {"request_id": engine.request_id})
                 assert polled.status_code == 200, polled.text
                 assert MODEL_UNLOADED_HEADER.lower() not in polled.headers
+                assert (await h.get(f"/api/v1/sessions/{sid}")).json()["training_run_ids"] == []
+        finally:
+            await h.close()
+    run(main())
+
+
+def test_a_completed_unload_poll_stands_when_the_state_server_is_away(tmp_path, monkeypatch):
+    """Catches last_request of a completed unload running outside _record: while the state server is away the poll
+    then answers 503 in place of the engine's 200."""
+    async def main():
+        h = Harness(str(tmp_path))
+        engine = UnloadEngine(h.engine, named=True)
+        try:
+            async with serve_uds(engine, h.engine_socket):
+                await h.register()
+                sid = await h.create_session()
+                created = await h.post_json("/api/v1/create_model", _create(sid))
+                assert created.status_code == 200, created.text
+                model_id = created.json()["model_id"]
+                unload = await h.post_json("/api/v1/unload_model", {"model_id": model_id})
+                assert unload.status_code == 200, unload.text
+                real, errors = h.gateway.store.last_request, [StateUnavailable("gone")]
+
+                async def last_request(mid):
+                    if errors:
+                        raise errors.pop()
+                    return await real(mid)
+                monkeypatch.setattr(h.gateway.store, "last_request", last_request)
+                polled = await asyncio.wait_for(
+                    h.post_json("/api/v1/retrieve_future", {"request_id": engine.request_id}), 0.9)
+                assert polled.status_code == 200, polled.text
+                await asyncio.wait(h.gateway._owed, timeout=5)
+                assert not errors
                 assert (await h.get(f"/api/v1/sessions/{sid}")).json()["training_run_ids"] == []
         finally:
             await h.close()

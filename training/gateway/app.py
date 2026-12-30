@@ -354,8 +354,12 @@ class Gateway:
         unloaded = news.get(_MODEL_UNLOADED_HEADER)
         if unloaded is not None:   # the unload future completed: the engine no longer holds the model
             model_id = unloaded.decode()
-            before = await self.store.last_request(model_id)
-            await self._record(f"the unload of {model_id}", lambda: self.store.remove_model(model_id, before, True))
+
+            async def drop_unloaded() -> None:
+                before = await self.store.last_request(model_id)
+                await self.store.remove_model(model_id, before, True)
+
+            await self._record(f"the unload of {model_id}", drop_unloaded)
         return resp
 
     async def _drop_failed(self, model_id: str, engine: EngineRow) -> None:
