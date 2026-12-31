@@ -77,6 +77,8 @@ def test_a_session_outlives_its_gateway_and_its_state_server_and_ends_with_its_h
         check(3)
         _until(lambda: live_models() == [], 40, "the silent session's model gone", logs)
         assert _fresh(port, "GET", f"/api/v1/sessions/{sid}").status_code == 404
+        for _ in range(10):
+            assert _fresh(port, "GET", f"/api/v1/samplers/{sampler}").status_code == 404
     finally:
         for p in procs:
             if p.poll() is None:
