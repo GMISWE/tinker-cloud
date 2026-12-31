@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional
 import torch
 
 from ..base import DataConverter, wire_shape
-from ...models.requests import Datum
+from ...models.requests import Datum, refuse_image_chunks
 
 
 def _tensor_data(tensor, dtype) -> Optional[torch.Tensor]:
@@ -133,6 +133,7 @@ class VerlDataConverter(DataConverter):
         loss_fn: str,
         args: Any,
     ) -> Dict[str, torch.Tensor]:
+        refuse_image_chunks(data, "the verl backend")
         seqs = [_full_tokens(d) for d in data]
         n_lens = [int(s.numel()) for s in seqs]
         resp_lens = [n - 1 for n in n_lens]

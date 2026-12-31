@@ -29,7 +29,7 @@ import torch
 
 from ..base import DataConverter
 from ..common.importance_ratio import CLAMPED_POSITIONS
-from ...models.requests import Datum
+from ...models.requests import Datum, refuse_image_chunks
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +53,7 @@ class NemoRLDataConverter(DataConverter):
         if not data:
             return self._empty_batched_data_dict()
 
+        refuse_image_chunks(data, "the nemo_rl backend's forward pass")
         sequences = [_full_sequence_tokens(datum) for datum in data]
         max_seq_len = max(len(tokens) for tokens, _ in sequences)
         batch_size = len(data)
@@ -99,8 +100,11 @@ class NemoRLDataConverter(DataConverter):
             return self._empty_batched_data_dict()
 
         if loss_fn == "cross_entropy":
+            if image_preprocessor is None:
+                refuse_image_chunks(data, "the nemo_rl backend on a text-only model")
             return self._forward_backward_sft(data, image_preprocessor)
 
+        refuse_image_chunks(data, f"the nemo_rl backend under {loss_fn}")
         sequences = [_full_sequence_tokens(datum) for datum in data]
 
         max_seq_len = max(len(tokens) for tokens, _ in sequences)
@@ -372,9 +376,8 @@ class NemoRLDataConverter(DataConverter):
 
 
 def _extract_tokens(datum: Datum) -> torch.Tensor:
-    """Token ids from model_input: the text chunks concatenated (image chunks
-    skipped: their placeholder tokens already sit in adjacent text chunks),
-    else the flat tokens / input_ids form."""
+    """Token ids from model_input: the text chunks concatenated, else the flat
+    tokens / input_ids form."""
     mi = datum.model_input
     if mi.chunks:
         parts = [torch.tensor(c.tokens, dtype=torch.long) for c in mi.chunks

@@ -85,7 +85,7 @@ Releases older than 0.37.0 were not run for this reading.
 | `forward_backward`, `stable_reinforce`, `custom` | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ |
 | `[N, K]` `target_tokens` | ⛔ | ⛔ | ✅ under `cross_entropy` | ⛔ | ⛔ | ⛔ |
 | Proto bodies, sparse tensors, zstd | ❔ | ❔ | ❔ | ❔ | ❔ | ✅ |
-| Image chunks in `model_input` | ⛔ | ❔ | ➖ | ⛔ | ➖ | ❔ |
+| Image chunks in `model_input` | ⛔ | ❔ | ⛔ | ⛔ | ⛔ | ❔ |
 | `optim_step`, AdamW | ✅ at the server's clip, betas, eps and weight decay only | ✅ | ✅ | ✅ | ✅ | ✅ |
 | `optim_step`, Dimuon | ⛔ | ⛔ | ⛔ | ✅ a stand-in: the algorithm is unpublished | ⛔ | ✅ |
 
