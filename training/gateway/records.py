@@ -187,8 +187,10 @@ class DurableRecords:
         await self._ready()
         rec = await self._checkpoints.require(ref)
         run = await self._run(ref.model_id)
+        flags = {flag: run["lora_config"][flag] if run["is_lora"] else None
+                 for flag in ("train_unembed", "train_mlp", "train_attn")}
         return WeightsInfoResponse(base_model=run["base_model"], is_lora=run["is_lora"],
-                                   lora_rank=run["lora_rank"] if run["is_lora"] else None,
+                                   lora_rank=run["lora_rank"] if run["is_lora"] else None, **flags,
                                    optimizer_config=self._checkpoints.optimizer_config(rec))
 
     async def external_files(self, run_id: str, name: str) -> Dict[str, Path]:

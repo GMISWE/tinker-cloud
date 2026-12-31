@@ -162,7 +162,8 @@ def test_a_dimuon_step_reaches_the_backend_with_its_defaults(server, dimuon):
 def test_the_family_travels_with_the_checkpoint(service_client, server, dimuon):
     path = dimuon.save_state("fam").result().path
     wi = server.post("/api/v1/weights_info", {"tinker_path": path}).json()
-    assert wi == {"base_model": "fake/tiny", "is_lora": True, "lora_rank": 4, "optimizer_config": DIMUON}
+    assert wi == {"base_model": "fake/tiny", "is_lora": True, "lora_rank": 4, "train_unembed": True,
+                  "train_mlp": True, "train_attn": True, "optimizer_config": DIMUON}
 
     fresh_adamw = service_client.create_lora_training_client(base_model="fake/tiny", rank=4)
     r = server.post("/api/v1/load_weights", {"model_id": fresh_adamw.model_id, "path": path, "optimizer": True})

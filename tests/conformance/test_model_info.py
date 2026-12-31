@@ -17,7 +17,7 @@ def test_get_info_and_weights_info_report_lora(service_client, server):
     path = tc.save_state("info").result().path
     wi = server.post("/api/v1/weights_info", {"tinker_path": path}).json()
     assert wi == {"base_model": "fake/tiny", "is_lora": True, "lora_rank": 16,
-                  "optimizer_config": {"type": "adamw"}}
+                  "train_unembed": True, "train_mlp": True, "train_attn": True, "optimizer_config": {"type": "adamw"}}
 
     spath = tc.save_weights_for_sampler("sinfo").result().path
     assert spath == f"tinker://{tc.model_id}/sampler_weights/sinfo"
@@ -26,6 +26,17 @@ def test_get_info_and_weights_info_report_lora(service_client, server):
     saved = [t for t in server.trace() if t["op"] == "save_checkpoint" and t["model_id"] == tc.model_id
              and t["root"].endswith("/sinfo")]
     assert saved and saved[0]["persist"] is True and saved[0]["step"] == 2
+
+
+def test_weights_info_names_the_modules_the_lora_trains(service_client):
+    """Catches a checkpoint's `train_*` flags left out of the answer, or one flag answered for another: the SDK reads a
+    missing flag as None, and `tinker checkpoint push-hf` then leaves the trained modules out of the model card."""
+    rest = service_client.create_rest_client()
+    for off in ("train_unembed", "train_mlp", "train_attn"):
+        flags = {"train_unembed": True, "train_mlp": True, "train_attn": True, off: False}
+        tc = service_client.create_lora_training_client(base_model="fake/tiny", rank=8, **flags)
+        info = rest.get_weights_info_by_tinker_path(tc.save_state("flags").result().path).result()
+        assert {name: getattr(info, name) for name in flags} == flags
 
 
 def test_full_param_model_reports_no_lora(service_client, server):
