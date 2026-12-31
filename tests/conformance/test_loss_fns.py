@@ -4,7 +4,7 @@ from tinker import types
 
 from tinkercloud.training.core.loss_registry import CLIP_KEYS
 
-from .conftest import make_datum
+from .conftest import make_datum, make_rl_datum
 
 
 def _fb_body(model_id, loss_fn, cfg=None):
@@ -67,7 +67,8 @@ def test_invalid_loss_requests_are_400(server, model, loss_fn, cfg, detail):
 ])
 def test_supported_losses_reach_backend_with_config(service_client, server, model, loss_fn, cfg):
     tokens = list(range(20, 27))
-    fb = model.forward_backward([make_datum(tokens)], loss_fn, loss_fn_config=cfg).result()
+    datum = make_datum(tokens) if loss_fn == "cross_entropy" else make_rl_datum(tokens)
+    fb = model.forward_backward([datum], loss_fn, loss_fn_config=cfg).result()
     model.optim_step(types.AdamParams(learning_rate=0.0)).result()
     assert list(fb.loss_fn_outputs[0]["logprobs"].data) == pytest.approx([-(t % 7) / 7.0 for t in tokens[:-1]], rel=1e-6)
     for k in CLIP_KEYS & set(cfg or {}):

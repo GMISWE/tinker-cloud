@@ -238,7 +238,9 @@ class TinkerDataConverter:
 
                 # Step 1: Extract raw data from loss_fn_inputs
                 logprobs = loss_fn_inputs.get("logprobs")
-                logprobs_data = cls.extract_tensor_data(logprobs) if logprobs is not None else None
+                if logprobs is None:
+                    raise ValueError(f"datum {idx}: logprobs is missing")
+                logprobs_data = cls.extract_tensor_data(logprobs)
                 # Loss mask: `mask` when the client sends one; otherwise the
                 # target-aligned `weights` (custom-loss datums); otherwise all ones
                 # (the cookbook's RL datums strip the mask and rely on zero
@@ -250,12 +252,7 @@ class TinkerDataConverter:
                 mask_data = cls.extract_tensor_data(mask) if mask is not None else weights_data
 
                 # Step 2: Determine response_len from mask or logprobs
-                if mask_data is not None:
-                    response_len = len(mask_data)
-                elif logprobs_data is not None:
-                    response_len = len(logprobs_data)
-                else:
-                    response_len = len(tokens)
+                response_len = len(mask_data) if mask_data is not None else len(logprobs_data)
 
                 # Step 3: Causal shift. The wire datum is pre-shifted: model_input
                 # has T tokens and every per-token tensor has T entries, entry k
@@ -300,18 +297,14 @@ class TinkerDataConverter:
                 else:
                     loss_weights_list.append(torch.ones(response_len, dtype=torch.float32))
 
-                if logprobs_data is not None:
-                    logprobs_clean = [0.0 if lp is None else float(lp) for lp in logprobs_data]
-                    log_probs_list.append(torch.tensor(maybe_trim(logprobs_clean), dtype=torch.float32))
-                else:
-                    log_probs_list.append(torch.zeros(response_len, dtype=torch.float32))
+                logprobs_clean = [0.0 if lp is None else float(lp) for lp in logprobs_data]
+                log_probs_list.append(torch.tensor(maybe_trim(logprobs_clean), dtype=torch.float32))
 
                 advantages = loss_fn_inputs.get("advantages")
-                if advantages is not None:
-                    adv_data = cls.extract_tensor_data(advantages)
-                    advantages_list.append(torch.tensor(maybe_trim(adv_data), dtype=torch.float32))
-                else:
-                    advantages_list.append(torch.zeros(response_len, dtype=torch.float32))
+                if advantages is None:
+                    raise ValueError(f"datum {idx}: advantages is missing")
+                adv_data = cls.extract_tensor_data(advantages)
+                advantages_list.append(torch.tensor(maybe_trim(adv_data), dtype=torch.float32))
 
                 ref_logprobs = loss_fn_inputs.get("ref_logprobs")
                 if ref_logprobs is not None:

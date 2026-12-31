@@ -6,7 +6,7 @@ providing validation and documentation.
 """
 import math
 import struct
-from typing import Annotated, Any, Dict, Iterable, Iterator, List, Literal, Optional, Sequence, Union
+from typing import Annotated, Any, Dict, Iterable, Iterator, List, Literal, Optional, Sequence, Tuple, Union
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt, ValidationError, validator, model_validator
 
@@ -471,6 +471,32 @@ def refuse_non_token_targets(data: Sequence[Datum]) -> None:
         bad = _not_a_token_id(target.values)
         if bad is not _NO_BAD_TARGET:
             raise ValueError(f"loss_fn_inputs['target_tokens'] of datum {i} holds {bad!r}, not a token id (an int >= 0)")
+
+
+# loss_fn -> the loss_fn_inputs a datum of that loss must carry. A missing one used to be filled:
+# verl and miles wrote zeros, nemo_rl wrote an all-ones SFT mask, and the fake backend queued the pass.
+# classification_ce is empty: megatron_bridge's forward may carry no label, and its training converter
+# already refuses a missing one. RL datums may omit target_tokens (refuse_non_token_targets).
+REQUIRED_LOSS_INPUTS: Dict[str, Tuple[str, ...]] = {
+    "cross_entropy": ("target_tokens", "weights"),
+    "importance_sampling": ("logprobs", "advantages"),
+    "ppo": ("logprobs", "advantages"),
+    "cispo": ("logprobs", "advantages"),
+    "dro": ("logprobs", "advantages"),
+    "gspo": ("logprobs", "advantages"),
+    "classification_ce": (),
+}
+
+
+def refuse_missing_loss_inputs(data: Sequence[Datum], loss_fn: str) -> None:
+    """Raises ValueError (a 400) naming the first datum and required input of `loss_fn` that is absent."""
+    if loss_fn not in REQUIRED_LOSS_INPUTS:
+        raise ValueError(f"Unknown loss_fn {loss_fn!r}")
+    required = REQUIRED_LOSS_INPUTS[loss_fn]
+    for i, datum in enumerate(data):
+        for name in required:
+            if name not in datum.loss_fn_inputs:
+                raise ValueError(f"loss_fn_inputs[{name!r}] of datum {i} is missing")
 
 
 class ForwardDatum(Datum):

@@ -148,6 +148,18 @@ def test_rl_weights_split_and_trim_together():
     assert rd["loss_weights"][0].tolist() == w[:-1]
 
 
+@pytest.mark.parametrize("missing", ["logprobs", "advantages"])
+def test_rl_without_a_required_field_is_refused(missing):
+    """Missing logprobs became zeros; missing advantages became zeros."""
+    T = 4
+    inputs = {"logprobs": _td([-0.1] * T), "advantages": _td([1.0] * T),
+              "target_tokens": _td(list(range(1, T + 1)), "int64")}
+    del inputs[missing]
+    d = Datum.model_validate({"model_input": {"tokens": list(range(T))}, "loss_fn_inputs": inputs})
+    with pytest.raises(ValueError, match=f"datum 0: {missing} is missing"):
+        TinkerDataConverter().forward_backward_to_rollout([d], is_rl=True)
+
+
 def test_rl_without_weights_gets_unit_weights():
     T = 4
     d = Datum.model_validate({"model_input": {"tokens": list(range(T))},

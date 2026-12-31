@@ -78,17 +78,31 @@ def test_sft_preserves_weights_and_batch_padding(cpu_converter, model_input):
     assert result["sample_mask"].tolist() == [1.0, 1.0]
 
 
-@pytest.mark.parametrize("missing", ["target_tokens", "weights"])
-def test_sft_keeps_missing_field_behavior(cpu_converter, missing):
+def test_sft_without_target_tokens_is_excluded(cpu_converter):
+    """Missing target_tokens still excludes the sample: the last target is unknowable. Missing weights
+    used to become an all-ones mask and train every position."""
     datum = ce_datum([10, 20, 30], [20, 30, 40], [0.5, 1.0, 0.0])
-    del datum.loss_fn_inputs[missing]
+    del datum.loss_fn_inputs["target_tokens"]
     result = cpu_converter.forward_backward_to_backend([datum], "cross_entropy", {})
-    if missing == "weights":
-        assert result["token_mask"].tolist() == [[0.0, 1.0, 1.0, 1.0]]
-        assert result["sample_mask"].tolist() == [1.0]
-    else:
-        assert result["input_lengths"].tolist() == [3]
-        assert result["sample_mask"].tolist() == [0.0]
+    assert result["input_lengths"].tolist() == [3]
+    assert result["sample_mask"].tolist() == [0.0]
+
+
+def test_sft_without_weights_is_refused(cpu_converter):
+    """The converter filled an all-ones mask and trained every position."""
+    datum = ce_datum([10, 20, 30], [20, 30, 40], [0.5, 1.0, 0.0])
+    del datum.loss_fn_inputs["weights"]
+    with pytest.raises(ValueError, match="datum 0: weights is missing"):
+        cpu_converter.forward_backward_to_backend([datum], "cross_entropy", {})
+
+
+@pytest.mark.parametrize("missing", ["logprobs", "advantages"])
+def test_rl_without_a_required_field_is_refused(cpu_converter, missing):
+    """A missing logprobs tensor stayed zeros in prev_logprobs."""
+    datum = rl_datum([10, 20, 30], [20, 30, 40], [-1.0] * 3, [1.0] * 3)
+    del datum.loss_fn_inputs[missing]
+    with pytest.raises(ValueError, match=f"datum 0: {missing} is missing"):
+        cpu_converter.forward_backward_to_backend([datum], "importance_sampling", {})
 
 
 @pytest.mark.parametrize("count", [3, 4, 5])
