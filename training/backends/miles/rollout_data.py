@@ -164,25 +164,6 @@ class TinkerDataConverter:
         Returns:
             Slime rollout_data dict with torch tensors
         """
-        # Auto-detect data format based on fields present
-        # DPO's forward_backward_custom sends SFT-like data (target_tokens + weights)
-        # even when the model was created for RL training
-        if data and len(data) > 0:
-            first_datum = data[0]
-            loss_fn_inputs = first_datum.loss_fn_inputs
-            if loss_fn_inputs:
-                has_advantages = loss_fn_inputs.get("advantages") is not None
-                has_logprobs = loss_fn_inputs.get("logprobs") is not None
-
-                # If we have advantages or logprobs, it's RL data
-                # If we have weights+target but no logprobs, it's SFT data (including DPO backward pass)
-                detected_is_rl = has_advantages or has_logprobs
-                if detected_is_rl != is_rl:
-                    # print(f"[CONVERTER] Auto-detected data format: is_rl={detected_is_rl} (was {is_rl}), "
-                    #       f"has_advantages={has_advantages}, has_logprobs={has_logprobs}, "
-                    #       f"has_weights={has_weights}, has_target={has_target}", flush=True)
-                    is_rl = detected_is_rl
-
         # print(f"[CONVERTER DEBUG SFT] forward_backward_to_rollout called with {len(data)} samples, is_rl={is_rl}", flush=True)
         tokens_list = []
         loss_masks_list = []
@@ -238,7 +219,9 @@ class TinkerDataConverter:
 
                 # Step 1: Extract raw data from loss_fn_inputs
                 logprobs = loss_fn_inputs.get("logprobs")
-                logprobs_data = cls.extract_tensor_data(logprobs) if logprobs is not None else None
+                if logprobs is None:
+                    raise ValueError(f"datum {idx}: logprobs is missing")
+                logprobs_data = cls.extract_tensor_data(logprobs)
                 # Loss mask: `mask` when the client sends one; otherwise the
                 # target-aligned `weights` (custom-loss datums); otherwise all ones
                 # (the cookbook's RL datums strip the mask and rely on zero
@@ -250,12 +233,7 @@ class TinkerDataConverter:
                 mask_data = cls.extract_tensor_data(mask) if mask is not None else weights_data
 
                 # Step 2: Determine response_len from mask or logprobs
-                if mask_data is not None:
-                    response_len = len(mask_data)
-                elif logprobs_data is not None:
-                    response_len = len(logprobs_data)
-                else:
-                    response_len = len(tokens)
+                response_len = len(mask_data) if mask_data is not None else len(logprobs_data)
 
                 # Step 3: Causal shift. The wire datum is pre-shifted: model_input
                 # has T tokens and every per-token tensor has T entries, entry k
@@ -300,18 +278,14 @@ class TinkerDataConverter:
                 else:
                     loss_weights_list.append(torch.ones(response_len, dtype=torch.float32))
 
-                if logprobs_data is not None:
-                    logprobs_clean = [0.0 if lp is None else float(lp) for lp in logprobs_data]
-                    log_probs_list.append(torch.tensor(maybe_trim(logprobs_clean), dtype=torch.float32))
-                else:
-                    log_probs_list.append(torch.zeros(response_len, dtype=torch.float32))
+                logprobs_clean = [0.0 if lp is None else float(lp) for lp in logprobs_data]
+                log_probs_list.append(torch.tensor(maybe_trim(logprobs_clean), dtype=torch.float32))
 
                 advantages = loss_fn_inputs.get("advantages")
-                if advantages is not None:
-                    adv_data = cls.extract_tensor_data(advantages)
-                    advantages_list.append(torch.tensor(maybe_trim(adv_data), dtype=torch.float32))
-                else:
-                    advantages_list.append(torch.zeros(response_len, dtype=torch.float32))
+                if advantages is None:
+                    raise ValueError(f"datum {idx}: advantages is missing")
+                adv_data = cls.extract_tensor_data(advantages)
+                advantages_list.append(torch.tensor(maybe_trim(adv_data), dtype=torch.float32))
 
                 ref_logprobs = loss_fn_inputs.get("ref_logprobs")
                 if ref_logprobs is not None:
@@ -403,7 +377,6 @@ class TinkerDataConverter:
             # (logprobs, advantages computed client-side, not CP-split)
             rollout_data["_with_tinker"] = True
         else:
-            # SFT-like data detected (including DPO backward pass)
             # Override loss type to use sft_loss instead of policy_loss
             # NOTE: Stored as scalar metadata (like _actual_global_batch_size),
             # accessed directly from rollout_data in Miles get_batch()

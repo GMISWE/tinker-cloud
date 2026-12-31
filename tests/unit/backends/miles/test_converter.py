@@ -6,8 +6,11 @@ must be invisible twice over: semantically (zero loss mask and advantages contri
 gradient) and observationally (no observation key, so it sits at the tail and is truncated off before any client output).
 Client per-token weights reach Miles beside the 0/1 mask, never inside it. An RL datum's response is exactly the T wire
 targets, tensors untouched."""
+from types import SimpleNamespace
+
 import pytest
 
+from tinkercloud.training.backends.miles.backend import MilesBackend
 from tinkercloud.training.backends.miles.converter import MilesDataConverter
 from tinkercloud.training.backends.miles.rollout_data import TinkerDataConverter
 from tinkercloud.training.models.requests import Datum
@@ -146,6 +149,82 @@ def test_rl_weights_split_and_trim_together():
     assert rd["response_lengths"] == [T - 1]
     assert rd["loss_masks"][0].tolist() == [0.0, 0.0, 1.0, 1.0, 1.0]
     assert rd["loss_weights"][0].tolist() == w[:-1]
+
+
+def _sft_shaped_datum():
+    return Datum.model_validate({
+        "model_input": {"tokens": [10, 11, 12, 13, 14, 15]},
+        "loss_fn_inputs": {
+            "weights": _td([1.0] * 6),
+            "target_tokens": _td([11, 12, 13, 14, 15, 16], "int64"),
+        },
+    })
+
+
+def _rl_datum(T=6):
+    return Datum.model_validate({"model_input": {"tokens": list(range(10, 10 + T))},
+         "loss_fn_inputs": {"logprobs": _td([-0.1] * T), "advantages": _td([1.0] * T),
+                            "target_tokens": _td(list(range(11, 11 + T)), "int64")}})
+
+
+@pytest.mark.parametrize("debug_train_only", [False, True])
+def test_importance_sampling_with_sft_fields_is_not_trained_as_sft(debug_train_only):
+    """Catches auto-detect (or debug_train_only) sending an importance_sampling pass with
+    weights and target_tokens down the SFT path, which set _loss_type_override to sft_loss."""
+    with pytest.raises(ValueError, match="datum 0: logprobs is missing"):
+        MilesDataConverter().forward_backward_to_backend(
+            [_sft_shaped_datum()], "importance_sampling",
+            SimpleNamespace(debug_train_only=debug_train_only),
+        )
+
+
+def test_cross_entropy_still_selects_sft_loss():
+    """Catches a production boot (debug_train_only false) converting cross_entropy as RL."""
+    out = MilesDataConverter().forward_backward_to_backend(
+        [_sft_datum([1.0] * 6)], "cross_entropy", SimpleNamespace(debug_train_only=False),
+    )
+    assert out["_loss_type_override"] == "sft_loss"
+
+
+@pytest.mark.parametrize("loss_fn", ["importance_sampling", "ppo"])
+@pytest.mark.parametrize("debug_train_only", [False, True])
+def test_rl_loss_fn_with_rl_fields_selects_policy_loss(loss_fn, debug_train_only):
+    """Catches an RL loss_fn converted as SFT, which would set _loss_type_override to sft_loss."""
+    out = MilesDataConverter().forward_backward_to_backend(
+        [_rl_datum()], loss_fn, SimpleNamespace(debug_train_only=debug_train_only),
+    )
+    assert out["_loss_type_override"] == "policy_loss"
+
+
+def test_converter_refuses_a_loss_fn_miles_does_not_serve():
+    """Catches an unknown loss_fn falling through to policy_loss."""
+    with pytest.raises(ValueError, match="miles converter does not serve loss_fn 'cispo'"):
+        MilesDataConverter().forward_backward_to_backend(
+            [_rl_datum()], "cispo", SimpleNamespace(debug_train_only=False),
+        )
+
+
+@pytest.mark.parametrize("loss_fn", sorted(MilesBackend.SUPPORTED_LOSS_FNS))
+def test_every_backend_loss_fn_converts(loss_fn):
+    """Catches the converter refusing a loss_fn the backend serves."""
+    datum = _sft_datum([1.0] * 6) if loss_fn == "cross_entropy" else _rl_datum()
+    out = MilesDataConverter().forward_backward_to_backend(
+        [datum], loss_fn, SimpleNamespace(debug_train_only=False),
+    )
+    want = "sft_loss" if loss_fn == "cross_entropy" else "policy_loss"
+    assert out["_loss_type_override"] == want
+
+
+@pytest.mark.parametrize("missing", ["logprobs", "advantages"])
+def test_rl_without_a_required_field_is_refused(missing):
+    """Catches missing logprobs or advantages filled with zeros on the RL path."""
+    T = 4
+    inputs = {"logprobs": _td([-0.1] * T), "advantages": _td([1.0] * T),
+              "target_tokens": _td(list(range(1, T + 1)), "int64")}
+    del inputs[missing]
+    d = Datum.model_validate({"model_input": {"tokens": list(range(T))}, "loss_fn_inputs": inputs})
+    with pytest.raises(ValueError, match=f"datum 0: {missing} is missing"):
+        TinkerDataConverter().forward_backward_to_rollout([d], is_rl=True)
 
 
 def test_rl_without_weights_gets_unit_weights():
