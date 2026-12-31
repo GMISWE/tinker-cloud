@@ -102,3 +102,28 @@ def test_registry_rejects_text_on_a_numeric_key():
     with pytest.raises(ValueError, match="must be a number"):
         loss_registry.validate("ppo", {"clip_low_threshold": "0.8"})
     loss_registry.validate("ppo", {"clip_low_threshold": 0.8})
+
+
+@pytest.mark.parametrize("loss_fn,fields", [
+    ("cross_entropy", ("target_tokens", "weights")),
+    ("importance_sampling", ("logprobs", "advantages")),
+    ("ppo", ("logprobs", "advantages")),
+    ("cispo", ("logprobs", "advantages")),
+    ("gspo", ("logprobs", "advantages")),
+])
+def test_a_missing_training_input_in_a_later_datum_is_not_a_zero_default(loss_fn, fields):
+    """Validate every row without mistaking zero masks for absent inputs or requiring RL targets."""
+    from tinkercloud.training.models.requests import Datum
+
+    service = TrainingService(_Stub())
+    valid = Datum.model_validate({
+        "model_input": {"tokens": [1, 2]},
+        "loss_fn_inputs": {name: {"data": [0, 0], "shape": [2]} for name in fields},
+    })
+    service.check_loss_inputs([valid], loss_fn)
+    for name in fields:
+        incomplete = valid.model_copy(update={"loss_fn_inputs": {
+            key: value for key, value in valid.loss_fn_inputs.items() if key != name}})
+        with pytest.raises(ValueError, match=f"datum 1: {loss_fn}.*{name}"):
+            service.check_loss_inputs([valid, incomplete], loss_fn)
+    assert set(valid.loss_fn_inputs) == set(fields)

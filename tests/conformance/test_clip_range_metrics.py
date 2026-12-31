@@ -30,7 +30,7 @@ def clip_range(metrics):
 def test_a_clipped_loss_reports_the_range_it_ran_with(model, op, loss_fn, cfg):
     """The fake backend reported the range as `<key>:mean` and only the bounds the call sent, so a client
     read a different key than on a GPU backend and no default; a `forward` result held no range."""
-    result = getattr(model, op)([make_datum(t) for t in DATUMS], loss_fn, loss_fn_config=cfg).result()
+    result = getattr(model, op)([make_datum(t, loss_fn) for t in DATUMS], loss_fn, loss_fn_config=cfg).result()
     assert clip_range(result.metrics) == pytest.approx(clip_thresholds(loss_fn, cfg))
 
 
@@ -39,7 +39,7 @@ def test_a_clipped_loss_reports_the_range_it_ran_with(model, op, loss_fn, cfg):
 def test_a_loss_with_no_clip_range_reports_none(model, op, loss_fn, cfg):
     """A backend that echoed every `loss_fn_config` key, or reported a default range for any loss, would
     report a `beta` key or a range that no clip used."""
-    result = getattr(model, op)([make_datum(t) for t in DATUMS], loss_fn, loss_fn_config=cfg).result()
+    result = getattr(model, op)([make_datum(t, loss_fn) for t in DATUMS], loss_fn, loss_fn_config=cfg).result()
     assert not [k for k in result.metrics if k.startswith(("clip_", "beta"))], dict(result.metrics)
 
 
@@ -48,7 +48,7 @@ def test_every_chunk_of_a_call_reports_the_same_range(model):
     ranges; with `unique` it keeps the first under the key and the second under the key plus `_1`."""
     chunk_len = model.holder._client_config.fwdbwd_max_chunk_len
     cfg = {"clip_low_threshold": 0.9, "clip_high_threshold": 1.1}
-    result = model.forward_backward([make_datum([1, 2, 3])] * (chunk_len + 1), "ppo", loss_fn_config=cfg).result()
+    result = model.forward_backward([make_datum([1, 2, 3], "ppo")] * (chunk_len + 1), "ppo", loss_fn_config=cfg).result()
     assert clip_range(result.metrics) == pytest.approx((0.9, 1.1))
     assert result.metrics["clip_low_threshold:unique_1"] == pytest.approx(0.9)
     assert result.metrics["clip_high_threshold:unique_1"] == pytest.approx(1.1)

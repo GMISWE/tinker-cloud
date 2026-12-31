@@ -8,6 +8,7 @@ import math
 import numpy as np
 import pytest
 
+from tinkercloud.training.core.loss_registry import REQUIRED_INPUTS
 from tinkercloud.training.proto import tinker_public_pb2 as pb
 from tinkercloud.training.proto import PROTO_CONTENT_TYPE
 from tinkercloud.training.routers.body_encoding import zstd_available
@@ -35,6 +36,10 @@ def _fb_body(model_id, tokens, seq_id=0, forward_only=False, loss_fn="cross_entr
                                                          dense=np.asarray(tokens[1:], dtype=np.int64).tobytes()))
     d.loss_fn_inputs["weights"].CopyFrom(pb.Tensor(dtype=pb.DTYPE_FLOAT32, shape=[n],
                                                    dense=np.ones(n, dtype=np.float32).tobytes()))
+    if "advantages" in REQUIRED_INPUTS[loss_fn]:
+        for name, values in (("logprobs", np.full(n, -0.5, dtype=np.float32)),
+                             ("advantages", np.ones(n, dtype=np.float32))):
+            d.loss_fn_inputs[name].CopyFrom(pb.Tensor(dtype=pb.DTYPE_FLOAT32, shape=[n], dense=values.tobytes()))
     return msg.SerializeToString()
 
 

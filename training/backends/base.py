@@ -13,6 +13,7 @@ from typing import Any, Dict, FrozenSet, Generic, List, Optional, Tuple, TypeVar
 
 from ..models.requests import Datum, OptimParams
 from ..env_config import EnvConfig
+from ..core.loss_registry import REQUIRED_INPUTS
 
 
 class BackendError(Exception):
@@ -102,6 +103,9 @@ class TrainingBackend(ABC, Generic[H]):
     # Loss names (core.loss_registry) this backend can train; TrainingService
     # rejects others with UnsupportedFeatureError before any GPU work.
     SUPPORTED_LOSS_FNS: FrozenSet[str] = frozenset()
+    # Minimum training fields, checked before queueing. Override a loss alias
+    # when this backend gives it a different objective.
+    REQUIRED_LOSS_INPUTS: Dict[str, FrozenSet[str]] = REQUIRED_INPUTS
     # Optimizer families (models.requests.OPTIMIZER_FAMILIES) this backend
     # serves; ModelService refuses a create or load naming another with 400
     # before the backend sees it.

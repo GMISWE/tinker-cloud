@@ -2,6 +2,7 @@
 Loss-function registry: the names the API accepts and the `loss_fn_config`
 keys each one takes. Validated at the HTTP boundary (400 on failure) so a
 misspelt name or a stray key never silently degrades to a default.
+Required training inputs are checked there too, before a pass is queued.
 
 Per-backend support is declared on TrainingBackend.SUPPORTED_LOSS_FNS and
 checked by TrainingService.
@@ -20,6 +21,19 @@ LOSS_FNS: Dict[str, FrozenSet[str]] = {
     "dro": frozenset({"beta"}),
     "gspo": CLIP_KEYS,
     "classification_ce": frozenset(),
+}
+
+# Minimum loss_fn_inputs for a backward pass; converters may require more.
+# RL targets can be derived from the rollout. DRO has no shared input contract.
+_POLICY_INPUTS = frozenset({"logprobs", "advantages"})
+REQUIRED_INPUTS: Dict[str, FrozenSet[str]] = {
+    "cross_entropy": frozenset({"target_tokens", "weights"}),
+    "importance_sampling": _POLICY_INPUTS,
+    "ppo": _POLICY_INPUTS,
+    "cispo": _POLICY_INPUTS,
+    "gspo": _POLICY_INPUTS,
+    "dro": frozenset(),
+    "classification_ce": frozenset({"labels"}),
 }
 
 # name -> the subset of its keys whose value is text rather than a number

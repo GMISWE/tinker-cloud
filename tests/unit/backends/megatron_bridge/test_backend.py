@@ -18,6 +18,7 @@ import pytest
 
 from tinkercloud.training.backends.base import BackendError, UnsupportedFeatureError
 from tinkercloud.training.models.requests import Datum, LoraConfig, ParallelismConfig
+from tinkercloud.training.services.training_service import TrainingService
 from tinkercloud.training.backends.factory import BackendFactory
 from tinkercloud.training.backends.megatron_bridge.backend import (
     MegatronBridgeBackend,
@@ -75,6 +76,16 @@ def test_seq_cls_batch_shapes():
     # pool_mask marks real length; sample 1 has 2 real tokens + 1 pad.
     assert batch["pool_mask"][1].tolist() == [1.0, 1.0, 0.0]
     assert batch["input_ids"][1].tolist() == [8, 9, PAD_TOKEN_ID]
+
+
+@pytest.mark.parametrize("loss_fn", ["cross_entropy", CLASSIFICATION_CE])
+def test_classification_training_requires_labels_not_language_model_targets_or_weights(loss_fn):
+    """The cross_entropy alias must still accept a classifier datum at the queue boundary."""
+    service = TrainingService(MegatronBridgeBackend())
+    service.check_loss_inputs([_datum([5, 6, 7], [0])], loss_fn)
+    missing = Datum.model_validate({"model_input": {"tokens": [5, 6, 7]}, "loss_fn_inputs": {}})
+    with pytest.raises(ValueError, match=f"datum 0: {loss_fn}.*labels"):
+        service.check_loss_inputs([missing], loss_fn)
 
 
 def test_fixed_seq_length_pads_and_truncates():

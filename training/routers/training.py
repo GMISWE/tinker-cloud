@@ -66,6 +66,8 @@ def _submit_pass(
         refuse_non_finite_inputs(batch.data)
         refuse_misshapen_inputs(batch.data)
         refuse_non_token_targets(batch.data)
+        if not forward_only:
+            service.check_loss_inputs(batch.data, batch.loss_fn)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     try:
