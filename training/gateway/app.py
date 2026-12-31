@@ -64,7 +64,7 @@ from ..utils.helpers import (
 )
 from ..checkpoints.store import CheckpointError
 from ..state.sessions import LISTEN_EVERY_S, CreateOutcome, Sampler, SessionGone, SessionStore
-from ..utils.refusals import state_refusal, validation_refusal
+from ..utils.refusals import refuse_lone_surrogates, state_refusal, validation_refusal
 from . import routing
 from .decide import MODEL_SEQUENCE_CONFLICT, Decider, Headers, ModelRecord, Reject, Route
 from .sockets import refuses
@@ -636,6 +636,8 @@ def sdk_face(gateway: Gateway) -> FastAPI:
     async def create_session(request: CreateSessionRequest):
         if request.project_id is not None:
             require_known_projects([request.project_id])
+        refuse_lone_surrogates("user_metadata", request.user_metadata)
+        refuse_lone_surrogates("display_name", request.display_name)
         # the SDK may send no metadata; the session reads back {} (its dict shape), as before the split
         session_id = await store.create_session(request.tags, request.user_metadata or {}, request.sdk_version,
                                                 request.display_name)

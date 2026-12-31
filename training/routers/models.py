@@ -44,6 +44,7 @@ from ..models.responses import (
     SpecialTokens,
 )
 from ..utils import generate_request_id
+from ..utils.refusals import refuse_lone_surrogates
 from ..utils.helpers import CREATE_FAILED_HEADER, CREATE_NOT_SUBMITTED_HEADER, MODEL_ID_HEADER, engine_name, engine_name_of
 
 logger = logging.getLogger(__name__)
@@ -74,6 +75,8 @@ async def create_model(
     The gateway records the model before the request reaches here. Resends carry its
     model id and get the original request's future.
     """
+    # before the header check: the gateway does not open such a body, so it arrives with no model id
+    refuse_lone_surrogates("user_metadata", request.user_metadata)
     if not x_model_id:
         raise HTTPException(status_code=400, detail=f"{MODEL_ID_HEADER} is required: model ids are minted by the gateway")
     if engine_name_of(x_model_id) != engine_name():

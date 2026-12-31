@@ -4,6 +4,7 @@ import logging
 import math
 from typing import Any
 
+from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
@@ -38,6 +39,15 @@ def validation_refusal(exc: RequestValidationError) -> Response:
     errors = jsonable_encoder(exc.errors(), custom_encoder={bytes: _preview_bytes})
     body = json.dumps({"detail": _name_non_finite(errors)}, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
     return Response(status_code=422, content=body, media_type="application/json")
+
+
+def refuse_lone_surrogates(field: str, value: Any) -> None:
+    """400 naming `field` when a string in `value`, a JSON value the server is about to store, holds a lone surrogate:
+    JSON's \\ud800 parses, but no response holding it can be encoded, so every later read of the record answers 500."""
+    try:
+        json.dumps(value, ensure_ascii=False).encode()
+    except UnicodeEncodeError:
+        raise HTTPException(status_code=400, detail=f"{field} holds a lone surrogate, which is not valid Unicode") from None
 
 
 def state_refusal(exc: Exception, path: str) -> JSONResponse:
