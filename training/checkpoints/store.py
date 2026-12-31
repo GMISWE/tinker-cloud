@@ -13,7 +13,8 @@ save in flight. A save writes its own directory and touches nothing else. When i
 and drops the directory it replaces; when it fails, one write drops its own, and the checkpoint before it stands. So
 no change has a half-way state to repair, and files and records cannot disagree for longer than a removal takes: a dropped
 directory is removed ``REMOVE_AFTER_S`` later, and again on each pass until it is gone. The delay outlasts the second
-of writes the state server may lose in a crash: a record that comes back still has its files.
+of writes the state server may lose in a crash: a record that comes back still has its files. A directory that a load of
+this engine reads stays until the load ends (``CheckpointStore.loading``).
 
 While a save is in flight, reads of its name answer for it (pending). A completed record past its ``expires_at`` (the
 client's ttl_seconds, or a later ``set_ttl``) reads as not found, and the sweep deletes it.
@@ -26,11 +27,13 @@ import logging
 import os
 import shutil
 import uuid
+from collections import Counter
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
 from tinkercloud_state_client import StateRefused, StateUnavailable
 
@@ -335,6 +338,7 @@ class CheckpointStore(CheckpointReader):
         super().__init__(base, records)
         self.engine = engine
         self._unrecorded: List[Callable[[], Awaitable[None]]] = []   # see _or_later
+        self._loading: Counter[Path] = Counter()   # how many loads read each directory now
 
     def native_root(self, model_id: str) -> Path:
         """The backend's private per-model directory; created on demand."""
@@ -540,10 +544,12 @@ class CheckpointStore(CheckpointReader):
         return n
 
     async def remove_dropped(self, older_than_s: float = REMOVE_AFTER_S) -> int:
-        """Remove the directories dropped more than `older_than_s` ago. One that cannot be removed is tried again on the
-        next pass."""
+        """Remove the directories dropped more than `older_than_s` ago. One that a load reads, or that cannot be removed,
+        is tried again on the next pass."""
         n = 0
         for path in await self.record_store.trash(self.engine, older_than_s):
+            if self.base / path in self._loading:
+                continue
             try:
                 await asyncio.to_thread(self._remove, self.base / path)
             except OSError as e:   # one line each pass, not a traceback
@@ -601,6 +607,18 @@ class CheckpointStore(CheckpointReader):
             raise CheckpointKindMismatch(f"{ref.uri} is a full fine-tune's sampler_weights checkpoint: "
                                          "only a LoRA one starts a run")
         return rec
+
+    @asynccontextmanager
+    async def loading(self, ref: CheckpointRef, optimizer: bool) -> AsyncIterator[Path]:
+        """The directory of a checkpoint `resolve_resume` allows, for one load to read. Its files stay until the block
+        ends, though the checkpoint is deleted, replaced or expires: the load may wait in its backend's queue for longer
+        than REMOVE_AFTER_S."""
+        root = self.root(await self.resolve_resume(ref, optimizer))
+        self._loading[root] += 1
+        try:
+            yield root
+        finally:
+            self._loading -= Counter([root])   # drops a count that reaches zero
 
 
 def _dirs(entry: Entry) -> Sequence[str]:

@@ -143,6 +143,29 @@ def test_a_delete_ends_at_the_record_and_a_stuck_directory_is_tried_again(saves,
     asyncio.run(main())
 
 
+@pytest.mark.parametrize("drop", ["delete", "overwrite", "expire"])
+def test_a_dropped_directory_stays_until_the_last_load_of_it_ends(saves, drop):
+    """A load waits in its backend's queue. Its files went REMOVE_AFTER_S after the checkpoint did, and the ranks
+    found none. A directory no load reads still goes meanwhile."""
+    async def main():
+        t, other = await saved(saves), await saved(saves, "other")
+        first, second = saves.loading(t.ref, optimizer=True), saves.loading(t.ref, optimizer=False)
+        assert await first.__aenter__() == t.root and await second.__aenter__() == t.root
+        if drop == "delete":
+            assert await saves.delete(t.ref)
+        elif drop == "overwrite":
+            await saved(saves, data=b"new")
+        else:
+            assert await saves.set_ttl(t.ref, 0) and await saves.sweep_expired() == 1
+        assert await saves.delete(other.ref)
+        assert await saves.remove_dropped(older_than_s=-1) == 1 and not other.root.exists()
+        await first.__aexit__(None, None, None)
+        assert await saves.remove_dropped(older_than_s=-1) == 0 and (t.root / "f").read_bytes() == b"old"
+        await second.__aexit__(None, None, None)
+        assert await saves.remove_dropped(older_than_s=-1) == 1 and not t.root.exists()
+    asyncio.run(main())
+
+
 def test_a_restart_fails_this_engines_unfinished_saves_and_sweeps_only_its_own(saves, records, tmp_path):
     async def main():
         other = CheckpointStore(tmp_path / "ckpt", records, "other")

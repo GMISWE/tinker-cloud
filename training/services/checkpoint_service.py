@@ -131,10 +131,10 @@ class CheckpointService:
         optimizer state when asked (the backend refuses rather than partially
         resumes). Which checkpoints a load may read: CheckpointStore.resolve_resume."""
         handle = self._client(training_clients, model_id)["backend_handle"]
-        root = self.store.root(await self.store.resolve_resume(ref, optimizer))
-        logger.info("[%s] Loading %s for %s from %s", request_id,
-                    "weights + optimizer state" if optimizer else "weights", model_id, ref.uri)
-        await self.backend.load_checkpoint(handle, root, optimizer=optimizer)
+        async with self.store.loading(ref, optimizer) as root:
+            logger.info("[%s] Loading %s for %s from %s", request_id,
+                        "weights + optimizer state" if optimizer else "weights", model_id, ref.uri)
+            await self.backend.load_checkpoint(handle, root, optimizer=optimizer)
         try:
             await self.store.record_store.update_run(
                 model_id, {"loaded_from": ref.uri, "last_request_time": datetime.utcnow().isoformat()},
