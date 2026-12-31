@@ -64,6 +64,7 @@ from ..utils.helpers import (
 )
 from ..checkpoints.store import CheckpointError
 from ..state.sessions import LISTEN_EVERY_S, CreateOutcome, Sampler, SessionGone, SessionStore
+from ..storage.futures import FuturesStorage
 from ..utils.refusals import state_refusal, validation_refusal
 from . import routing
 from .decide import MODEL_SEQUENCE_CONFLICT, Decider, Headers, ModelRecord, Reject, Route
@@ -657,10 +658,19 @@ def sdk_face(gateway: Gateway) -> FastAPI:
     async def create_sampling_session(request: CreateSamplingSessionRequest):
         """A sampler names its owning model: a tinker:// model_path does, through the engine that
         holds the checkpoint. A bare base_model is a base-model sampler when the engine serves that
-        base model; the engine's verdict (400 when it does not) is the answer."""
+        base model. After the session check, a held sequence returns its first id or refuses another
+        body with 409, without resolving the target again."""
         inactive = await gateway.decider.inactive_session(request.session_id)
         if inactive is not None:
             raise HTTPException(status_code=inactive.status, detail=inactive.message)
+        create_hash = FuturesStorage.payload_hash(request.model_dump())
+        conflict = f"sampling_session_seq_id {request.sampling_session_seq_id} is already used by another create"
+        held = await store.sampler_at_sequence(request.session_id, request.sampling_session_seq_id)
+        if held is not None:
+            sampler_id, held_hash = held
+            if held_hash != create_hash:
+                raise HTTPException(status_code=409, detail=conflict)
+            return CreateSamplingSessionResponse(sampling_session_id=sampler_id)
         if not request.model_path and not request.base_model:
             raise HTTPException(status_code=400, detail="Provide sampling_session_id or a tinker:// model_path")
         model_id = routing.model_of_path(request.model_path) if request.model_path else None
@@ -685,7 +695,11 @@ def sdk_face(gateway: Gateway) -> FastAPI:
         sampling_session_id = f"{request.session_id}_{request.sampling_session_seq_id}_{uuid.uuid4().hex[:8]}"
         sampler = Sampler(sampling_session_id, request.session_id, target.model_id, target.base_model, request.model_path,
                           target.pinned_version, engine.start if target.model_id else None)
-        await store.add_sampler(sampler)
+        owner = await store.add_sampler(sampler, sequence=(request.sampling_session_seq_id, create_hash))
+        if owner is None:
+            raise HTTPException(status_code=409, detail=conflict)
+        if owner != sampling_session_id:
+            return CreateSamplingSessionResponse(sampling_session_id=owner)
         gateway.samplers.put(sampler)
         logger.info("Created sampling session %s (parent=%s, model=%s, pinned=%s)",
                     sampling_session_id, request.session_id, target.model_id, target.pinned_version)
