@@ -113,6 +113,10 @@ class TrainingBackend(ABC, Generic[H]):
     # (K candidates per position, weights of the same shape). Under any other loss it
     # reads one target per position; the router refuses the rest before a pass is queued.
     NK_TARGET_LOSS_FNS: FrozenSet[str] = frozenset()
+    # True for a backend that trains on model_input with the last target appended: at every position but the
+    # last, the token it trains and scores is the input's next one, whatever a rank-1 `target_tokens` holds.
+    # The router refuses a target that differs from it where it counts, before a pass is queued.
+    TARGETS_FROM_INPUT: bool = False
     # Estimated request bytes at which the SDK closes a forward or forward_backward chunk
     # (ClientConfigResponse.fwdbwd_max_chunk_bytes_count). Each chunk is a pass of its own, so a
     # backend whose pass has a cost that does not shrink with the pass declares more.

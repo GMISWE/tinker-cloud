@@ -6,7 +6,7 @@ providing validation and documentation.
 """
 import math
 import struct
-from typing import Annotated, Any, Dict, Iterable, Iterator, List, Literal, Optional, Sequence, Union
+from typing import Annotated, Any, Dict, Iterable, Iterator, List, Literal, Optional, Sequence, Tuple, Union
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt, ValidationError, validator, model_validator
 
@@ -374,6 +374,15 @@ class ModelInput(BaseModel):
         elif self.input_ids is not None:
             yield from self.input_ids
 
+    def tokens_by_position(self) -> List[Optional[int]]:
+        """The token at every position the input takes up; None at each of an image's `expected_tokens`."""
+        if not self.chunks:
+            return list(self.iter_text_tokens())
+        positions: List[Optional[int]] = []
+        for chunk in self.chunks:
+            positions.extend([None] * (chunk.expected_tokens or 0) if chunk.type == "image" else chunk.tokens or [])
+        return positions
+
 
 class Datum(BaseModel):
     """The wire datum after boundary validation: what every backend converter
@@ -471,6 +480,26 @@ def refuse_non_token_targets(data: Sequence[Datum]) -> None:
         bad = _not_a_token_id(target.values)
         if bad is not _NO_BAD_TARGET:
             raise ValueError(f"loss_fn_inputs['target_tokens'] of datum {i} holds {bad!r}, not a token id (an int >= 0)")
+
+
+def target_not_in_input(datum: Datum, weighed_by: str) -> Optional[Tuple[int, int, int]]:
+    """(position, target sent, the input's next token) of the first of `datum`'s rank-1 `target_tokens` that differs
+    from the token following it in model_input at a position that counts, else None.
+
+    A position counts where loss input `weighed_by` is not 0, and everywhere when it was not sent: the cookbook's
+    rl_loop pads the prompt's targets with 0 under an advantage of 0. The last target follows the input's end, and
+    an image has no token to compare with. Inputs of different lengths are compared from the end, as nemo_rl's
+    converter aligns them."""
+    sent = datum.loss_fn_inputs["target_tokens"].data
+    following = [*datum.model_input.tokens_by_position()[1:], *sent[-1:]]
+    if sent == following:   # what every shifted datum holds
+        return None
+    weight = datum.loss_fn_inputs.get(weighed_by)
+    counts = [1.0] * len(sent) if weight is None else weight.data
+    differing = [(len(sent) - back, target, token) for back, (target, token, count)
+                 in enumerate(zip(reversed(sent), reversed(following), reversed(counts)), start=1)
+                 if count and token is not None and target != token]
+    return differing[-1] if differing else None
 
 
 class ForwardDatum(Datum):

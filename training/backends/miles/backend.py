@@ -344,6 +344,7 @@ def _refuse_topk(backend: str, topk_sample_logprobs: int, topk_prompt_logprobs: 
 class MilesBackend(TrainingBackend[MilesHandle]):
     # sft_loss / policy_loss; PPO clip range is a boot-time Megatron arg (see forward_backward).
     SUPPORTED_LOSS_FNS = frozenset({"cross_entropy", "importance_sampling", "ppo"})
+    TARGETS_FROM_INPUT = True   # Miles' losses score the response tokens of the sequence itself
     SUPPORTED_OPTIMIZERS = frozenset({"adamw"})   # no Muon on this path
     """Thin adapter over existing Miles integration code (model_service.py / training_service.py)."""
     config: MilesConfig
