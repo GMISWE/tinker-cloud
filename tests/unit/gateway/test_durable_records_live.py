@@ -59,7 +59,9 @@ def test_records_outlive_a_killed_engine_and_a_restarted_state_server(tmp_path, 
         load = {"session_id": sid, "model_seq_id": 7, "optimizer": False}
         made = _fresh(port, "POST", "/api/v1/load_weights", json={**load, "path": f"tinker://{ma}/weights/slow-w"})
         _result(port, made.json()["request_id"])
-        assert _fresh(port, "POST", "/api/v1/unload_model", json={"model_id": f"{sid}:train:7"}).status_code == 200
+        unloaded = _fresh(port, "POST", "/api/v1/unload_model", json={"model_id": f"{sid}:train:7"})
+        assert unloaded.status_code == 200, unloaded.text
+        _result(port, unloaded.json()["request_id"])
         _until(lambda: f"{sid}:train:7" not in _fresh(port, "GET", f"/api/v1/sessions/{sid}").text, 10, "the model gone", logs)
         reused = _fresh(port, "POST", "/api/v1/load_weights", json={**load, "path": f"tinker://{mb}/weights/slow-w"})
         assert reused.status_code == 400 and "after it was created" in reused.text, reused.text

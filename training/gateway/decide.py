@@ -63,7 +63,7 @@ class Route:
     engine: EngineRow
     add_headers: Headers
     record: Optional[ModelRecord] = None
-    drop_model: Optional[str] = None   # a delete or unload: the model's row goes once the engine has answered
+    drop_model: Optional[str] = None   # a delete, or an unload the engine refused: the row goes once the engine has answered
 
 
 @dataclass(frozen=True)
