@@ -26,6 +26,7 @@ on miles, which is why the confusion went unnoticed):
                                        commutative but not associative
                                        (the buffered/nemo_rl signature)
   ORDER_SENSITIVE_UNCLASSIFIED         neither known signature
+  NO_GRADIENT                          an arm measured no gradient to compare
   INCONCLUSIVE                         determinism control failed
 
 DP WIDTH IS NOT AN ARM AND CANNOT BE. Width is fixed by the server's
@@ -52,7 +53,7 @@ off IDENT while REVERSE is bit-identical, reproducibly.
 import time
 from dataclasses import dataclass, field
 
-from gates.comparators import Comparison, rel_diff
+from gates.traces.common import arms_without_gradient, compare_grad_norms, grad_norm
 
 # The determinism control; every other arm is a genuine permutation.
 CONTROL_ARM = "IDENT_R"
@@ -80,6 +81,7 @@ def default_arms(n: int) -> list[tuple[str, list[int]]]:
 
 
 OUTCOME_VERDICTS = {
+    "NO_GRADIENT": "NO GRADIENT: {no_gradient} measured no gradient, so the arms that agree show nothing",
     "INCONCLUSIVE": "INCONCLUSIVE: the repeated IDENT arm is not reproducible",
     "NO_DETERMINISM_CONTROL": (
         "INCONCLUSIVE: the sweep carries no repeated IDENT arm, so a moved "
@@ -189,11 +191,8 @@ class OrderPerm:
 def verdict(rows: list[dict], comparator) -> dict:
     """Pure function of the observation rows; mutates rows in place with
     per-arm bit_identical/rel_diff exactly as order_perm_probe.py did."""
-    ref = rows[0]["grad_norm"]
-    for r in rows[1:]:
-        cmp: Comparison = comparator(ref, r["grad_norm"])
-        r["bit_identical"] = cmp.passed
-        r["rel_diff"] = rel_diff(ref, r["grad_norm"]) if ref else float("nan")
+    compare_grad_norms(rows, comparator)
+    no_gradient = arms_without_gradient(rows)
 
     by = {r["arm"]: r for r in rows[1:]}
     control, swap, rev = by.get(CONTROL_ARM), by.get(PARTITION_ARM), by.get(ORDER_ARM)
@@ -208,19 +207,21 @@ def verdict(rows: list[dict], comparator) -> dict:
     # difference on the permutation, not on run-to-run noise.
     repeat = by.get(PARTITION_ARM + "_R")
     partition_reproducible = (
-        comparator(swap["grad_norm"], repeat["grad_norm"]).passed
+        comparator(grad_norm(swap), grad_norm(repeat)).passed
         if swap and repeat
         else None
     )
     # SWAP_PAIRS and REVERSE induce the SAME partition: agreeing bit-for-bit
     # while both differing from IDENT is the partition-sensitive signature.
     same_partition_agree = (
-        comparator(swap["grad_norm"], rev["grad_norm"]).passed
+        comparator(grad_norm(swap), grad_norm(rev)).passed
         if swap and rev
         else None
     )
 
-    if control is None:
+    if no_gradient:
+        outcome = "NO_GRADIENT"
+    elif control is None:
         outcome = "NO_DETERMINISM_CONTROL"
     elif not det:
         outcome = "INCONCLUSIVE"
@@ -238,7 +239,7 @@ def verdict(rows: list[dict], comparator) -> dict:
     return {
         "outcome": outcome,
         "verdict": OUTCOME_VERDICTS[outcome].format(
-            partition_rel=partition_rel or 0.0, max_rel=max_rel
+            partition_rel=partition_rel or 0.0, max_rel=max_rel, no_gradient=", ".join(no_gradient)
         ),
         # PARTITION_INV asks whether the partition reaches the gradient, so a
         # bit-identical rank-flip passes even when the concatenation order

@@ -4,6 +4,36 @@ The recorded results JSONs were made on exactly these tokens: a changed generato
 new results incomparable with them.
 """
 
+import math
+
+from gates.comparators import Comparison, rel_diff
+
+
+def grad_norm(row: dict) -> float:
+    """The row's norm; NaN when optim_step reported none, since comparators take numbers only."""
+    return float("nan") if row["grad_norm"] is None else row["grad_norm"]
+
+
+def compare_grad_norms(rows: list[dict], comparator) -> float:
+    """Annotate each arm against the reference without changing the recorded norms."""
+    ref = grad_norm(rows[0])
+    for row in rows[1:]:
+        norm = grad_norm(row)
+        cmp: Comparison = comparator(ref, norm)
+        row["bit_identical"] = cmp.passed
+        row["rel_diff"] = rel_diff(ref, norm) if ref else float("nan")
+    return ref
+
+
+def arms_without_gradient(rows: list[dict]) -> list[str]:
+    """The arms without a finite, positive grad_norm to compare."""
+    missing = []
+    for row in rows:
+        norm = grad_norm(row)
+        if not math.isfinite(norm) or norm <= 0:
+            missing.append(row["arm"])
+    return missing
+
 
 def synthetic_token_rows(n: int, seq: int, vocab: int = 50000) -> list[list[int]]:
     return [

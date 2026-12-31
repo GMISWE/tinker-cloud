@@ -58,6 +58,13 @@ def rows_for(values, arms=None):
 
 
 class TestVerdict:
+    @pytest.mark.parametrize("grad_norm", [0.0, None, float("nan"), float("inf"), -1.0],
+                             ids=["zero", "missing", "nan", "infinity", "negative"])
+    def test_equal_norms_without_a_finite_positive_gradient_fail(self, grad_norm):
+        """Equality is not evidence when the reference measured no real gradient."""
+        v = verdict(rows_for([grad_norm] * 5), E0)
+        assert (v["outcome"], v["passed"]) == ("NO_GRADIENT", False)
+
     def test_all_bit_identical(self):
         v = verdict(rows_for([3.0] * 5), E0)
         assert v["outcome"] == "INVARIANT"

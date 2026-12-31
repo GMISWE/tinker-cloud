@@ -17,7 +17,7 @@ All arms run at lr=0.0 so every arm sees identical weights. Outcomes:
 import time
 from dataclasses import dataclass, field
 
-from gates.comparators import Comparison, rel_diff
+from gates.traces.common import compare_grad_norms, grad_norm
 
 # (name, segmentation of the n datums); verdict logic keys on A1/A2/ALIGNED/_R
 DEFAULT_ARMS: list[tuple[str, list[int]]] = [
@@ -145,21 +145,10 @@ class SegSweep:
         return verdict(rows, comparator)
 
 
-def _norm(row: dict) -> float:
-    """The row's grad_norm; NaN when the optim_step reported none, since the comparators take numbers only."""
-    return float("nan") if row["grad_norm"] is None else row["grad_norm"]
-
-
 def verdict(rows: list[dict], comparator) -> dict:
     """Pure function of the observation rows; mutates rows in place with
     per-arm bit_identical/rel_diff exactly as the 008/013 probes did."""
-    ref = _norm(rows[0])
-    for r in rows[1:]:
-        cmp: Comparison = comparator(ref, _norm(r))
-        r["bit_identical"] = cmp.passed
-        r["rel_diff"] = (
-            rel_diff(ref, _norm(r)) if ref else float("nan")
-        )
+    ref = compare_grad_norms(rows, comparator)
 
     det = next(r for r in rows if r["arm"] == "A2")["bit_identical"]
     al = [r for r in rows if r["arm"] == "ALIGNED"]
@@ -174,7 +163,7 @@ def verdict(rows: list[dict], comparator) -> dict:
             base = next((q for q in nonalign if q["arm"] == r["arm"][:-2]), None)
             if base:
                 nonalign_reproducible = comparator(
-                    _norm(base), _norm(r)
+                    grad_norm(base), grad_norm(r)
                 ).passed
     all_nonalign_bit = all(r["bit_identical"] for r in nonalign)
     max_rel = max((r["rel_diff"] for r in nonalign), default=0.0)

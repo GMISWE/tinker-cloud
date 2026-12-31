@@ -21,6 +21,7 @@ perfectly across SEED_A/SEED_A_R and looks healthy.
   SEED_IGNORED     both pairs agree -- the seed value reaches nothing
   NOT_REPRODUCIBLE same seed disagrees -- nothing is seeded (or the engine
                    is not run-to-run deterministic)
+  NO_GRADIENT      an arm measured no gradient, so no pair shows anything
 
 grad_norm is the right observable even though LoRA B is zero-initialized:
 B=0 makes the step-0 *forward* seed-independent, but dL/dB is a function of
@@ -30,7 +31,7 @@ A, so the gradient sees the seed. Do not substitute a forward observable.
 import time
 from dataclasses import dataclass, field
 
-from gates.comparators import Comparison, rel_diff
+from gates.traces.common import arms_without_gradient, compare_grad_norms
 
 DEFAULT_SEED = 7
 DEFAULT_CONTRAST_SEED = 99
@@ -39,6 +40,10 @@ REPEAT_ARM = "SEED_A_R"
 CONTRAST_ARM = "SEED_B"
 
 OUTCOME_VERDICTS = {
+    "NO_GRADIENT": (
+        "NO GRADIENT: {no_gradient} measured no gradient, so neither the repeated "
+        "seed nor the different one shows anything"
+    ),
     "NO_REPEAT_ARM": (
         "INCONCLUSIVE: the sweep creates no second model at the same seed, so "
         "it cannot ask whether the seed reproduces"
@@ -150,11 +155,8 @@ class SeedRepro:
 def verdict(rows: list[dict], comparator) -> dict:
     """Pure function of the observation rows; mutates rows in place with
     per-arm bit_identical/rel_diff against the first arm."""
-    ref = rows[0]["grad_norm"]
-    for r in rows[1:]:
-        cmp: Comparison = comparator(ref, r["grad_norm"])
-        r["bit_identical"] = cmp.passed
-        r["rel_diff"] = rel_diff(ref, r["grad_norm"]) if ref else float("nan")
+    compare_grad_norms(rows, comparator)
+    no_gradient = arms_without_gradient(rows)
 
     by = {r["arm"]: r for r in rows[1:]}
     repeat, contrast = by.get(REPEAT_ARM), by.get(CONTRAST_ARM)
@@ -163,7 +165,9 @@ def verdict(rows: list[dict], comparator) -> dict:
     repeat_rel = repeat["rel_diff"] if repeat else None
     contrast_rel = contrast["rel_diff"] if contrast else None
 
-    if repeat is None:
+    if no_gradient:
+        outcome = "NO_GRADIENT"
+    elif repeat is None:
         outcome = "NO_REPEAT_ARM"
     elif not reproducible:
         outcome = "NOT_REPRODUCIBLE"
@@ -177,7 +181,9 @@ def verdict(rows: list[dict], comparator) -> dict:
     return {
         "outcome": outcome,
         "verdict": OUTCOME_VERDICTS[outcome].format(
-            repeat_rel=repeat_rel or 0.0, contrast_rel=contrast_rel or 0.0
+            repeat_rel=repeat_rel or 0.0,
+            contrast_rel=contrast_rel or 0.0,
+            no_gradient=", ".join(no_gradient),
         ),
         "passed": (
             None

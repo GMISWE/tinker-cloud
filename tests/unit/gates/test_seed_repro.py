@@ -30,6 +30,11 @@ def rows_for(values, seeds=(7, 7, 99)):
 
 
 class TestVerdict:
+    @pytest.mark.parametrize("reference", [0.0, -1.0], ids=["zero", "negative"])
+    def test_a_reference_without_a_positive_gradient_fails(self, reference):
+        v = verdict(rows_for([reference, reference, 2900.0]), E0)
+        assert (v["outcome"], v["passed"]) == ("NO_GRADIENT", False)
+
     def test_seed_honored(self):
         v = verdict(rows_for([3141.8, 3141.8, 2900.0]), E0)
         assert v["outcome"] == "SEED_HONORED"

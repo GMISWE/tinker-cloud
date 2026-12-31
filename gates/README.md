@@ -89,8 +89,8 @@ Each trace owns a vocabulary; the runner records it verbatim and
 | trace | outcomes |
 |---|---|
 | `seg_sweep` | `E0_ARBITRARY` · `E0_ALIGNED_ONLY` · `E0_BROKEN` · `NO_GRADIENT` · `NO_NONALIGNED_ARM`⁰ · `INCONCLUSIVE`⁰ |
-| `order_perm` | `INVARIANT` · `PARTITION_INVARIANT_ORDER_SENSITIVE` · `PARTITION_SENSITIVE` · `ORDER_SENSITIVE_UNCLASSIFIED`⁰ · `NO_PARTITION_ARM`⁰ · `NO_DETERMINISM_CONTROL`⁰ · `INCONCLUSIVE`⁰ |
-| `seed_repro` | `SEED_HONORED` · `SEED_IGNORED` · `NOT_REPRODUCIBLE` · `NO_CONTRAST_ARM`⁰ · `NO_REPEAT_ARM`⁰ |
+| `order_perm` | `INVARIANT` · `PARTITION_INVARIANT_ORDER_SENSITIVE` · `PARTITION_SENSITIVE` · `NO_GRADIENT` · `ORDER_SENSITIVE_UNCLASSIFIED`⁰ · `NO_PARTITION_ARM`⁰ · `NO_DETERMINISM_CONTROL`⁰ · `INCONCLUSIVE`⁰ |
+| `seed_repro` | `SEED_HONORED` · `SEED_IGNORED` · `NOT_REPRODUCIBLE` · `NO_GRADIENT` · `NO_CONTRAST_ARM`⁰ · `NO_REPEAT_ARM`⁰ |
 | `sample_train` | `KL0` · `GAP` · `GAP_AFTER_STEP` · `TRAINER_NOT_REPEATABLE`⁰ · `NON_FINITE` · `WEIGHTS_DID_NOT_MOVE`⁰ |
 
 ⁰ = `passed: null`. **"Could not decide" is a first-class outcome**, distinct
