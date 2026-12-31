@@ -58,7 +58,7 @@ def search(sessions: List[Session], req: SessionSearchRequest) -> Tuple[List[Ses
     """`sessions` newest first; returns one page and the next cursor (None once exhausted).
     Raises UnknownProject for a project id this server does not have."""
     require_known_projects(req.project_ids or [])   # None: every listable project (SDK)
-    if not owner_is_local(req.owner):
+    if req.project_ids == [] or not owner_is_local(req.owner):   # [] names no project: it matches nothing
         return [], None
     matches = [s for s in sessions
                if _after_cursor(s, req) and _identity_matches(s, req) and _metadata_matches(s, req.user_metadata)
