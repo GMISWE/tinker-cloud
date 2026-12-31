@@ -1,6 +1,7 @@
 """nemo_rl front-end vs the actual upstream sft.yaml (fixture is a verbatim
 copy of RL/examples/configs/sft.yaml)."""
 
+import hashlib
 import os
 import subprocess
 import sys
@@ -9,6 +10,7 @@ import pytest
 import yaml
 
 from lift import ir
+from lift.coverage import main as coverage_main
 from lift.frontends.nemo_rl import LiftError, elaborate_sft, load_config, resolve
 from lift.passes import DEFAULT_PIPELINE, default_registry
 from lift.pass_manager import EquivalenceLevel, PassManager
@@ -151,6 +153,103 @@ MEGATRON_FIXTURE = os.path.join(
 BASE_FIXTURE = os.path.join(
     os.path.dirname(__file__), "..", "testdata", "sft_openmathinstruct2.yaml"
 )
+
+
+def _lift_with_template(tmp_path, tokenizer):
+    config = load_config(BASE_FIXTURE)
+    config["policy"]["tokenizer"].update(tokenizer)
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config))
+    return elaborate_sft(str(path))
+
+
+@pytest.mark.parametrize("template", ["default", "DeFaUlT"], ids=["default", "case-insensitive"])
+def test_default_chat_template_keeps_the_tokenizer_renderer(tmp_path, template):
+    """NeMo's sentinel, including mixed case, means the same thing as omitting the key."""
+    lifted = _lift_with_template(tmp_path, {"chat_template": template})
+    plain = elaborate_sft(BASE_FIXTURE)
+    assert lifted.program.hash == plain.program.hash
+    assert lifted.assets == plain.assets == {}
+
+
+def test_null_chat_template_uses_the_upstream_passthrough_text(tmp_path):
+    """Explicit null concatenates message content; omission uses the model's template."""
+    passthrough = "{% for message in messages %}{{ message['content'] }}{% endfor %}"
+    lifted = _lift_with_template(tmp_path, {"chat_template": None})
+    assert list(lifted.assets.values()) == [passthrough]
+    assert lifted.program.hash != elaborate_sft(BASE_FIXTURE).program.hash
+    assert lifted.program.hash == _lift_with_template(tmp_path, {"chat_template": passthrough}).program.hash
+
+
+def test_a_non_string_chat_template_is_refused(tmp_path):
+    """An invalid falsy scalar must not silently select the model's template."""
+    with pytest.raises(LiftError, match=r"policy\.tokenizer\.chat_template must be a string or null"):
+        _lift_with_template(tmp_path, {"chat_template": 0})
+
+
+@pytest.mark.parametrize("template", ["{{ messages[0]['content'] }}", "", "literal.JINJA"],
+                         ids=["inline-jinja", "empty-inline", "case-sensitive-extension"])
+def test_inline_chat_templates_are_kept_verbatim(tmp_path, template):
+    """Inline text, including an empty template or uppercase suffix, is not a sentinel or file."""
+    lifted = _lift_with_template(tmp_path, {"chat_template": template})
+    renderer = "jinja:" + hashlib.sha256(template.encode()).hexdigest()[:8]
+    assert lifted.assets == {renderer: template}
+
+
+def test_template_files_are_hashed_from_their_contents(tmp_path):
+    """Paths do not enter identity, but editing the file must change it."""
+    first = tmp_path / "first.jinja"
+    second = tmp_path / "second.jinja"
+    first.write_text("default")
+    second.write_text("default")
+    a = _lift_with_template(tmp_path, {"chat_template": str(first)})
+    b = _lift_with_template(tmp_path, {"chat_template": str(second)})
+    assert list(a.assets.values()) == ["default"]  # file text is not reinterpreted as a sentinel
+    assert a.program.hash == b.program.hash
+    first.write_text("{{ messages[0]['content'] }}")
+    changed = _lift_with_template(tmp_path, {"chat_template": str(first)})
+    assert changed.program.hash != a.program.hash
+    assert changed.program.hash == _lift_with_template(
+        tmp_path, {"chat_template": first.read_text()}
+    ).program.hash
+
+
+def test_relative_template_paths_use_the_launch_directory(tmp_path, monkeypatch):
+    """get_tokenizer opens the path as given, not relative to the config or its includes."""
+    recipes = tmp_path / "recipes"
+    recipes.mkdir()
+    (recipes / "chat.jinja").write_text("wrong config-relative template")
+    (tmp_path / "chat.jinja").write_text("launch template")
+    monkeypatch.chdir(tmp_path)
+    lifted = _lift_with_template(recipes, {"chat_template": "chat.jinja"})
+    assert list(lifted.assets.values()) == ["launch template"]
+
+
+def test_a_missing_template_file_raises_with_its_name(tmp_path, monkeypatch):
+    """A config-local file does not rescue a missing launch-relative file."""
+    recipes = tmp_path / "recipes"
+    recipes.mkdir()
+    (recipes / "missing.jinja").write_text("not in the launch directory")
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(LiftError, match=r"policy\.tokenizer\.chat_template.*missing\.jinja"):
+        _lift_with_template(recipes, {"chat_template": "missing.jinja"})
+
+
+def test_an_undecodable_template_reports_context_and_coverage_continues(tmp_path, monkeypatch, capsys):
+    """Bad file bytes must become a row error, not abort the survey before its next config."""
+    template = tmp_path / "chat.jinja"
+    template.write_bytes(b"\xff\xfe")
+    with pytest.raises(LiftError, match=r"config\.yaml: cannot read policy\.tokenizer\.chat_template.*chat\.jinja"):
+        _lift_with_template(tmp_path, {"chat_template": str(template)})
+    (tmp_path / "next.yaml").write_text(yaml.safe_dump(load_config(BASE_FIXTURE)))
+    monkeypatch.setattr("sys.argv", ["lift.coverage", str(tmp_path)])
+    coverage_main()
+    output = capsys.readouterr().out
+    assert "| config.yaml | sft | error |" in output
+    assert str(tmp_path / "config.yaml") in output
+    assert "policy.tokenizer.chat_template" in output and str(template) in output
+    assert "| next.yaml | sft | lifted |" in output
+    assert "strict (E0): lifted 1/2 -> 1 programs" in output
 
 
 def test_megatron_variant_elaborates_completely():
