@@ -2,11 +2,12 @@
 import asyncio
 
 import orjson
+import pytest
 
 from fastapi import FastAPI
 
 from training.config import GatewayConfig
-from training.gateway import forward
+from training.gateway import forward, routing
 from training.gateway.app import build_faces
 from training.gateway.decide import Decider, Reject, Route
 from training.gateway.registry import Registry
@@ -46,6 +47,25 @@ def test_decide_is_synchronous_and_covers_every_shape():
     assert r.add_headers == [(b"x-model-id", r.record.model_id.encode())]
     r = asyncio.run(d.decide("/api/v1/retrieve_future/req_fake_0123456789abcdef", b"", HEADERS, None))
     assert isinstance(r, Route) and r.add_headers == []
+
+
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity"])
+def test_a_create_the_engine_parses_is_recorded(value):
+    """orjson refuses these and the engine's `json` takes them: the create went on with no model row."""
+    d, store = _decider()
+    sid = store.create_session([], {}, "t", None)
+    body = '{"session_id": "%s", "model_seq_id": 1, "base_model": "fake/tiny", "user_metadata": {"x": %s}}' % (sid, value)
+    r = asyncio.run(d.decide("/api/v1/create_model", b"", HEADERS, body.encode()))
+    assert isinstance(r, Route) and r.record is not None and r.add_headers == [(b"x-model-id", r.record.model_id.encode())]
+    load = body.replace('"base_model": "fake/tiny"', f'"path": "tinker://{MODEL}/weights/c1"')
+    r = asyncio.run(d.decide("/api/v1/load_weights", b"", HEADERS, load.encode()))
+    assert isinstance(r, Route) and r.record is not None and r.record.model_id == f"{sid}:train:1"
+
+
+@pytest.mark.parametrize("body", [rb'{"session_id": "\ud800", "model_seq_id": NaN}', b'{"x": NaN', b"[NaN]", b"[" * 100_000])
+def test_a_body_the_gateway_cannot_use_stays_unopened(body):
+    """A lone surrogate in an id is a 500 at the gateway's lookup once the body is opened."""
+    assert routing.json_doc(b"application/json", b"", body) is None
 
 
 def test_the_sdk_face_is_one_fastapi_app_and_the_config_names_no_server():
