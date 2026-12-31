@@ -19,6 +19,7 @@ LOSS_FNS: Dict[str, FrozenSet[str]] = {
     "cispo": CLIP_KEYS,
     "dro": frozenset({"beta"}),
     "gspo": CLIP_KEYS,
+    "score_centering": frozenset(),
     "classification_ce": frozenset(),
 }
 
@@ -42,7 +43,8 @@ UNSERVED_LOSS_FNS: Dict[str, str] = {
     "stable_reinforce": (
         "loss_fn 'stable_reinforce' is not served: Tinker has not published its objective (only its KL "
         "term; tinker-docs /tinker/losses/stable-reinforce/, SDK 0.38.0), so no implementation here could mean what Tinker's does; use "
-        "'importance_sampling', or for off-policy data 'ppo', or 'gspo' where the backend serves it"),
+        "'importance_sampling', or for off-policy data 'ppo', or 'score_centering' (with the sampler's top-k logprobs) or "
+        "'gspo' where the backend serves it"),
     "custom": (
         "loss_fn 'custom' (a server-side custom loss) is not served: this server sends "
         "custom_loss_server_side=false, so the SDK runs custom losses client-side over forward_backward"),

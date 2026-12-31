@@ -1,5 +1,5 @@
-"""gspo and inflight samplers are served where their meaning is implemented
-(automodel, fake) and refused elsewhere by the per-backend declarations."""
+"""gspo, score_centering and inflight samplers are served where their meaning is
+implemented (automodel, fake) and refused elsewhere by the per-backend declarations."""
 import pytest
 
 from tinkercloud.training.backends.factory import BackendFactory
@@ -18,13 +18,13 @@ def _cls(backend_type):
 @pytest.mark.parametrize("backend_type", OTHERS)
 def test_other_backends_serve_neither(backend_type):
     cls = _cls(backend_type)
-    assert "gspo" not in cls.SUPPORTED_LOSS_FNS
+    assert not {"gspo", "score_centering"} & cls.SUPPORTED_LOSS_FNS
     assert cls.SUPPORTED_SAMPLER_KINDS == frozenset({"snapshot"})
 
 
 def test_automodel_and_fake_serve_both():
     for cls in (_cls("automodel"), FakeBackend):
-        assert "gspo" in cls.SUPPORTED_LOSS_FNS
+        assert {"gspo", "score_centering"} <= cls.SUPPORTED_LOSS_FNS
         assert cls.SUPPORTED_SAMPLER_KINDS == frozenset({"snapshot", "inflight"})
 
 

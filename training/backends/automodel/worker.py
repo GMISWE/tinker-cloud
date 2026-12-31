@@ -456,7 +456,8 @@ def _micro_batch(shard: Batch, start: int, end: int) -> Batch:
     pad = max(0, width - shard.input_ids.shape[1])
 
     def cut(t: torch.Tensor) -> torch.Tensor:
-        return torch.nn.functional.pad(t[start:end, :width], (0, pad))
+        # pad's pairs run from the last dimension: a top-k input's K is left as is
+        return torch.nn.functional.pad(t[start:end, :width], (0, 0) * (t.dim() - 2) + (0, pad))
 
     return Batch(
         loss_fn=shard.loss_fn,

@@ -29,6 +29,18 @@ def test_a_one_token_shard_is_padded_with_zero_columns():
     assert mb.lengths.tolist() == [1, 0]
 
 
+def test_a_top_k_input_is_padded_along_the_tokens():
+    """pad's pairs run from the last dimension: (0, pad) alone widened K of a [R, S, K] input, not S."""
+    ids = torch.tensor([[5], [0]])
+    b = Batch(loss_fn=LossFn.SCORE_CENTERING, input_ids=ids, lengths=torch.tensor([1, 0]),
+              inputs={"target_tokens": ids.clone(), "advantages": torch.ones(2, 1),
+                      "sampler_topk_token_ids": torch.zeros(2, 1, 3, dtype=torch.long),
+                      "sampler_topk_logprobs": torch.zeros(2, 1, 3)}, request_rows=())
+    mb = _micro_batch(b, 0, 2)
+    assert mb.inputs["sampler_topk_logprobs"].shape == (2, MIN_MICRO_BATCH_WIDTH, 3)
+    assert mb.inputs["target_tokens"].shape == (2, MIN_MICRO_BATCH_WIDTH)
+
+
 def test_a_longer_micro_batch_is_cut_to_its_longest_row():
     mb = _micro_batch(_batch([[1, 2, 3, 4, 0], [5, 6, 0, 0, 0]], [4, 2]), 0, 2)
     assert mb.input_ids.shape == (2, 4)

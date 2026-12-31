@@ -12,17 +12,13 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from ..core.tensor_values import DEFAULT_TENSOR_DTYPE, batched_layout, is_array
+from ..core.tensor_values import DEFAULT_TENSOR_DTYPE, TOPK_MASK_LOGPROB, TOPK_MASK_TOKEN_ID, batched_layout, is_array
 from . import tinker_public_pb2 as pb
 from .dtypes import DTYPE_TO_NUMPY, DTYPE_TO_PROTO, PROTO_TO_DTYPE
 
 # Operations (TaskManager names) whose completed result has a proto view.
 FORWARD_BACKWARD_OPERATIONS = frozenset({"forward", "forward_backward"})
 PROTO_RESULT_OPERATIONS = FORWARD_BACKWARD_OPERATIONS | {"sample", "asample"}
-
-# Undefined top-k slot; must match MASK_LOGPROB in the SDK's types/topk_logprobs.py.
-_TOPK_MASK_TOKEN_ID = 0
-_TOPK_MASK_LOGPROB = -99999.0
 
 _STOP_REASON_TO_PROTO = {"stop": pb.STOP_REASON_STOP, "length": pb.STOP_REASON_LENGTH}
 
@@ -72,8 +68,8 @@ def _topk_message(rows: List[Optional[List[Tuple[int, float]]]]) -> pb.TopkLogpr
     the result; recover it from the widest row and keep k=1 when every row is
     undefined so length still encodes."""
     k = max((len(row) for row in rows if row), default=1)
-    token_ids = np.full((len(rows), k), _TOPK_MASK_TOKEN_ID, dtype=np.int32)
-    logprobs = np.full((len(rows), k), _TOPK_MASK_LOGPROB, dtype=np.float32)
+    token_ids = np.full((len(rows), k), TOPK_MASK_TOKEN_ID, dtype=np.int32)
+    logprobs = np.full((len(rows), k), TOPK_MASK_LOGPROB, dtype=np.float32)
     for i, row in enumerate(rows):
         for j, (token_id, logprob) in enumerate(row or ()):
             token_ids[i, j] = token_id
