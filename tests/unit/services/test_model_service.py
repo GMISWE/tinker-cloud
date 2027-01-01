@@ -316,6 +316,19 @@ def test_a_failed_release_does_not_hide_the_create_error(make_service, tmp_path,
         asyncio.run(_create(make_service(records=_Refusing), {}, {}))
 
 
+def test_deleting_a_failed_model_marks_its_run_corrupted(make_service):
+    """Catches a model that failed between requests (nemo_rl, a dead engine) and is deleted with its run still OK."""
+    service, clients, runs = make_service(), {}, {}
+
+    async def scenario():
+        await _create(service, clients, runs)
+        clients["m"]["backend_handle"].failure = "the engine died"
+        await service.delete_model("m", clients)
+        return await service.store.record_store.run("m")
+
+    assert asyncio.run(scenario())["corrupted"] is True
+
+
 @pytest.mark.parametrize("answers", [True, False])
 def test_a_delete_ends_whether_or_not_the_records_can_be_written(make_service, monkeypatch, answers):
     service, clients, runs = make_service(), {}, {}

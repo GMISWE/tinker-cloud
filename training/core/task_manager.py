@@ -21,6 +21,7 @@ from . import model_state
 from .request_log import RequestLine, RequestSize
 from ..services import ordering
 from ..models.responses import validate_result
+from ..state.records import Records
 from ..proto.response_conv import (
     FORWARD_BACKWARD_OPERATIONS, stored_forward_backward_result,
 )
@@ -36,7 +37,7 @@ class TaskManager:
     endpoint of api_refactored.py.
 
     Example usage:
-        task_manager = TaskManager(futures_storage, training_clients)
+        task_manager = TaskManager(futures_storage, training_clients, records)
 
         async def my_business_logic():
             # Do work
@@ -56,16 +57,19 @@ class TaskManager:
     # needs to find tasks created by the training router).
     _active_tasks: Dict[str, asyncio.Task] = {}
 
-    def __init__(self, futures_storage: FuturesStorage, training_clients: Dict[str, Dict[str, Any]]):
+    def __init__(self, futures_storage: FuturesStorage, training_clients: Dict[str, Dict[str, Any]],
+                 records: Records):
         """
         Initialize task manager.
 
         Args:
             futures_storage: Storage backend for task status tracking
             training_clients: The engine's model registry, tracking training submissions and model failures
+            records: The training runs, which record that a model failed
         """
         self.futures_storage = futures_storage
         self.training_clients = training_clients
+        self.records = records
 
     def create_task(
         self,
@@ -198,6 +202,8 @@ class TaskManager:
                 # one the failure caught in flight) answers with the model's failure, whatever
                 # its own error was.
                 failure = model_state.failure_of(self.training_clients, model_id) if answers_for_failed_model else None
+                if failure is not None:   # recorded first: a client told of the failure reads the run as corrupted
+                    await model_state.record_corrupted(self.records, model_id)
                 self.futures_storage.update_status(
                     request_id=request_id,
                     status="failed",

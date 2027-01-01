@@ -5,9 +5,15 @@ A backend that can no longer vouch for a model's state records why on the model'
 a request submitted to it is refused with 410, and a request that was accepted before the failure
 resolves as Tinker's `RequestFailedResponse`, which the SDK raises without submitting it again.
 """
+import logging
 from typing import Any, Dict, Optional
 
 from fastapi import HTTPException
+from tinkercloud_state_client import StateRefused, StateUnavailable
+
+from ..state.records import Records
+
+logger = logging.getLogger(__name__)
 
 
 class ModelNotFound(LookupError):
@@ -29,6 +35,15 @@ def failure_of(training_clients: Dict[str, Dict[str, Any]], model_id: str) -> Op
 def failed_response(model_id: str, failure: str) -> Dict[str, str]:
     """The `RequestFailedResponse` body of a request the failed model had accepted."""
     return {"error": f"Model {model_id} failed and can only be deleted: {failure}", "category": "server"}
+
+
+async def record_corrupted(records: Records, model_id: str) -> None:
+    """Mark the training run of the failed `model_id` as `corrupted`, which is how a client that reads
+    the run learns of the failure."""
+    try:
+        await records.update_run(model_id, {"corrupted": True})
+    except (StateUnavailable, StateRefused):   # the request answers with the failure whatever the record says
+        logger.exception("Model %s failed, but its training run does not say so", model_id)
 
 
 def refuse_failed(training_clients: Dict[str, Dict[str, Any]], model_id: str) -> None:

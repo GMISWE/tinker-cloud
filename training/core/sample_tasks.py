@@ -8,6 +8,7 @@ from typing import Any, Awaitable, Callable, Dict
 from . import model_state
 from ..models.responses import validate_result
 from ..proto.response_conv import serialize_result
+from ..state.records import Records
 from ..storage.sample_futures import SampleFutureStore
 
 logger = logging.getLogger(__name__)
@@ -15,6 +16,7 @@ logger = logging.getLogger(__name__)
 def start_sample_task(
     store: SampleFutureStore,
     training_clients: Dict[str, Dict[str, Any]],
+    records: Records,
     request_id: str,
     operation: str,
     task_func: Callable[[], Awaitable[Dict[str, Any]]],
@@ -36,6 +38,8 @@ def start_sample_task(
             assert future is not None   # registered by the route and pending: the sweep keeps it
             model_id = future.model_id   # None: a base-model sampler's sample
             failure = None if model_id is None else model_state.failure_of(training_clients, model_id)
+            if model_id is not None and failure is not None:
+                await model_state.record_corrupted(records, model_id)
             store.fail(request_id, str(e),
                        None if model_id is None or failure is None else model_state.failed_response(model_id, failure))
 
