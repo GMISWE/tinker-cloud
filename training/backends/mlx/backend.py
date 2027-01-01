@@ -61,11 +61,7 @@ def _tokens(datum: Datum, op: str) -> List[int]:
     model_input = datum.model_input
     if model_input.chunks and any(chunk.type == "image" for chunk in model_input.chunks):
         raise BackendError("mlx does not train image inputs", backend="mlx", operation=op)
-    if model_input.tokens:
-        return list(model_input.tokens)
-    if model_input.input_ids:
-        return list(model_input.input_ids)
-    return [token for chunk in model_input.chunks or [] for token in (chunk.tokens or [])]
+    return list(model_input.iter_text_tokens())
 
 
 def _column(datum: Datum, key: str, op: str) -> List[float]:

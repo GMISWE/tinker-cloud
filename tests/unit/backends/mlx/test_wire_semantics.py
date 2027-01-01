@@ -287,6 +287,26 @@ def test_a_refused_forward_names_forward(datum, loss_fn, error):
     assert str(refused.value) == f"[mlx] forward: {error}"
 
 
+@pytest.mark.parametrize("model_input, tokens", [
+    # catches `tokens` read before the chunks: validation checks the chunks, and the pass trained on `tokens`
+    ({"chunks": [{"tokens": [1, 2]}, {"tokens": [3]}], "tokens": [4, 5, 6]}, [1, 2, 3]),
+    # catches `input_ids` read before the chunks
+    ({"chunks": [{"tokens": [1, 2]}, {"tokens": [3]}], "input_ids": [7, 8, 9]}, [1, 2, 3]),
+    # catches `input_ids` read before `tokens`, and an empty chunk list taken for the datum's tokens
+    ({"chunks": [], "tokens": [4, 5, 6], "input_ids": [7, 8, 9]}, [4, 5, 6]),
+    # catches a reader of the chunks and `tokens` alone
+    ({"input_ids": [7, 8, 9]}, [7, 8, 9]),
+])
+def test_a_pass_reads_the_tokens_validation_checks(model_input, tokens):
+    backend, handle = _open()
+    targets = [2, 3, 4]
+    datum = Datum.model_validate({"model_input": model_input, "loss_fn_inputs": {
+        "target_tokens": {"data": targets}, "weights": {"data": [1.0] * 3}}})
+    out = asyncio.run(backend.forward_backward(handle, [datum], "cross_entropy"))
+    expected = _logprobs(handle.model, tokens)[range(3), targets]
+    assert out["loss_fn_outputs"][0]["logprobs"]["data"] == pytest.approx(expected.tolist(), abs=1e-5)
+
+
 def test_a_prompt_token_outside_the_vocabulary_is_refused():
     # the defect: the prompt's id 16 embeds as zeros and the sample runs on that
     backend, handle = _open()
