@@ -114,3 +114,20 @@ def test_nk_weights_without_target_tokens_are_refused():
         "weights": {"data": [1.0] * 4, "shape": [2, 2]}}})
     with pytest.raises(ValueError, match=re.escape("weights has shape [2, 2] and no target_tokens")):
         convert([datum])
+
+
+def test_a_masked_position_has_no_advantage():
+    """The converter did not read `mask`: a position the client masked trained with its advantage."""
+    masked = rl_datum([5, 6, 7], [6, 7, 9], [-1.0] * 3, [2.0, 3.0, 4.0], mask=[0.0, 1.0, 0.0])
+    unmasked = rl_datum([5, 6], [6, 7], [-1.0] * 2, [5.0, 6.0])
+    out = convert([masked, unmasked], "importance_sampling")
+    assert out["advantages"].tolist() == [[0.0, 3.0, 0.0], [5.0, 6.0, 0.0]]
+    assert out["old_log_probs"].tolist() == [[-1.0] * 3, [-1.0, -1.0, 0.0]]
+
+
+@pytest.mark.parametrize("count", [2, 4])
+def test_a_mask_of_another_length_than_the_target_count_is_refused(count):
+    """A mask of the wrong length would cover other positions than the client's, or fail in torch with no field named."""
+    datum = rl_datum([5, 6, 7], [6, 7, 9], [-1.0] * 3, [1.0] * 3, mask=[1.0] * count)
+    with pytest.raises(ValueError, match=f"datum 0: mask has {count} entries for 3 target positions"):
+        convert([datum], "ppo")

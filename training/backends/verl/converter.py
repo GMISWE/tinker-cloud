@@ -15,7 +15,7 @@ ForwardBackwardDatum OR plain dict — handle both):
   SFT: model_input.tokens = tokens[:-1], target_tokens = tokens[1:],
        weights = weights[1:]  (full seq = tokens[:-1] + [target_tokens[-1]])
   RL:  model_input.tokens = full rollout, loss_fn_inputs = {advantages,
-       logprobs (sampling), ...} aligned to tokens[1:].
+       logprobs (sampling), mask (optional), ...} aligned to tokens[1:].
 """
 import math
 from typing import Any, Dict, List, Optional
@@ -172,8 +172,10 @@ class VerlDataConverter(DataConverter):
                     target_tokens[i, : n - 1] = t
             else:
                 adv = _per_position(data[i], i, n - 1, "advantages")
+                mask = _per_position(data[i], i, n - 1, "mask")
                 if adv is not None:
-                    advantages[i, : n - 1] = adv
+                    # the losses leave out a position of advantage 0
+                    advantages[i, : n - 1] = adv if mask is None else torch.where(mask != 0, adv, 0.0)
                 lp = _per_position(data[i], i, n - 1, "logprobs", "log_probs")
                 if lp is not None:
                     old_log_probs[i, : n - 1] = lp

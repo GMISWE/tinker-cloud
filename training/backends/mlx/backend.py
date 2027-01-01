@@ -454,6 +454,8 @@ def _batch_loss(model, data: List[Datum], ids: List[Tuple[List[int], List[int]]]
     keys = [key for key in (_CE_KEYS if loss_fn == "cross_entropy" else _RL_KEYS) if key != "target_tokens"]
     for datum, (tokens, target_ids) in zip(data, ids):
         columns = {"target_tokens": target_ids, **{key: _column(datum, key, op) for key in keys}}
+        if loss_fn != "cross_entropy" and "mask" in datum.loss_fn_inputs:   # optional: the cookbook sends none
+            columns["mask"] = _column(datum, "mask", op)
         width = len(tokens)
         for key, values in columns.items():
             if len(values) != width:
@@ -471,6 +473,8 @@ def _batch_loss(model, data: List[Datum], ids: List[Tuple[List[int], List[int]]]
             loss = mx.sum(mx.where(weights != 0, -chosen * weights, 0.0))
         else:
             advantage = mx.array(columns["advantages"])
+            if "mask" in columns:
+                advantage = mx.where(mx.array(columns["mask"]) != 0, advantage, 0.0)
             # The guard of common/importance_ratio.importance_ratio, in MLX: where A = 0 the term is 0 by
             # the formula, so the position is selected out before exp (an extreme q there cannot give
             # inf * 0); elsewhere the log-ratio is clamped, and the clamped positions are counted.
