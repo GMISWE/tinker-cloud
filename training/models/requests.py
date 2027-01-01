@@ -561,9 +561,11 @@ class ForwardBackwardRequest(BaseModel):
     def wrap_old_format(cls, values):
         """Convert old format to new format for backward compatibility."""
         if isinstance(values, dict) and 'data' in values and 'forward_backward_input' not in values:
-            # flat {data, loss_fn} form -> nested forward_backward_input, in a new dict: the caller's stays as sent
-            values = {k: v for k, v in values.items() if k not in ('data', 'loss_fn')} | {
-                'forward_backward_input': {'data': values['data'], 'loss_fn': values.get('loss_fn', 'cross_entropy')}}
+            # flat {data, loss_fn, loss_fn_config} form -> nested forward_backward_input, in a new dict: the caller's
+            # stays as sent
+            values = {k: v for k, v in values.items() if k not in ('data', 'loss_fn', 'loss_fn_config')} | {
+                'forward_backward_input': {'data': values['data'], 'loss_fn': values.get('loss_fn', 'cross_entropy'),
+                                           'loss_fn_config': values.get('loss_fn_config')}}
         return values
 
     @validator('forward_backward_input', always=True)
