@@ -85,6 +85,20 @@ def test_the_step_that_fails_the_model_raises_request_failed_in_the_sdk(model, s
     assert sent.count("/api/v1/optim_step") == 1
 
 
+def test_the_training_run_of_a_failed_model_reads_corrupted(model, server, rest):
+    """Regression guarded: nothing wrote `corrupted` after the create, so `tinker run list` showed a model
+    that can only be deleted as OK. Unloading the model keeps the mark."""
+    client, _, _, fail = model
+    assert not rest.get_training_run(client.model_id).result().corrupted
+    fail.touch()
+    with pytest.raises(tinker.RequestFailedError):
+        _step(client)
+    assert rest.get_training_run(client.model_id).result().corrupted
+
+    assert _future(server, server.post("/api/v1/unload_model", {"model_id": client.model_id})).status_code == 200
+    assert rest.get_training_run(client.model_id).result().corrupted
+
+
 def test_requests_queued_behind_the_failing_step_answer_200_with_the_failure(model, server):
     """Regression guarded: a request queued behind the failing one reached the backend (its closed
     scheduler: a 400 that names no failure), or answered 410 at `retrieve_future`, which makes the SDK

@@ -268,7 +268,10 @@ class ModelService:
         # and the native area stay for a later resume
         try:
             await self.store.release_model(model_id)
-            await self.store.record_store.update_run(model_id, {"last_request_time": datetime.utcnow().isoformat()})
+            fields: Dict[str, Any] = {"last_request_time": datetime.utcnow().isoformat()}
+            if client_info["backend_handle"].failure is not None:   # a failure that no request has answered with
+                fields["corrupted"] = True
+            await self.store.record_store.update_run(model_id, fields)
         except (StateUnavailable, StateRefused):   # the model is gone whatever its records say: the delete is done
             logger.exception("Deleted model %s, but its ephemeral checkpoint records stay", model_id)
 

@@ -57,7 +57,8 @@ def get_sample_futures(request: Request) -> SampleFutureStore:
     return request.app.state.sample_futures
 
 def get_task_manager(request: Request) -> TaskManager:
-    return TaskManager(request.app.state.futures_storage, request.app.state.runtime.training_clients)
+    return TaskManager(request.app.state.futures_storage, request.app.state.runtime.training_clients,
+                       request.app.state.checkpoint_store.record_store)
 
 
 def get_model_service(request: Request) -> ModelService:

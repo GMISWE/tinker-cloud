@@ -244,7 +244,7 @@ async def asample(
             latest_weight_version=result_dict.get("latest_weight_version"),
         )
 
-    start_sample_task(sample_futures, training_clients, request_id, "asample", execute)
+    start_sample_task(sample_futures, training_clients, store.record_store, request_id, "asample", execute)
     return AsyncOperationResponse(
         request_id=request_id,
         model_id=model_id,
@@ -314,7 +314,7 @@ async def sample(
         sequences = [SamplingSequence(**seq) for seq in result_dict["sequences"]]
         return SampleResult(sequences=sequences)
 
-    start_sample_task(sample_futures, training_clients, request_id, "sample", execute)
+    start_sample_task(sample_futures, training_clients, store.record_store, request_id, "sample", execute)
     return AsyncOperationResponse(
         request_id=request_id,
         model_id=model_id,
