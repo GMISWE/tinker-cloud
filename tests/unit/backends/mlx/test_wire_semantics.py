@@ -18,7 +18,7 @@ from training.backends.base import BackendError, SampleRequestError
 from training.backends.mlx import backend as mlx_backend
 from training.backends.mlx.backend import MlxBackend
 from training.backends.mlx.lora import lora_spec
-from training.models.requests import AdamParams, Datum
+from training.models.requests import AdamParams, Datum, TensorData
 
 from .test_train import _Tiny, _Tok, _datum, _open
 
@@ -410,3 +410,29 @@ def test_a_pass_runs_off_the_event_loop_thread():
     finally:
         mlx_backend._batch_loss = real
     assert seen and all(name.startswith("mlx") for name in seen)
+
+
+@pytest.mark.parametrize("loss_fn", ["importance_sampling", "ppo"])
+def test_a_masked_position_trains_as_one_with_no_advantage(loss_fn):
+    # the defect: mask unread, so a position the client masked trained with its advantage
+    def grads(advantages, mask=None):
+        backend, handle = _open()
+        datum = _datum([1, 2, 3], [2, 3, 4], logprobs=[-2.0] * 3, advantages=advantages)
+        if mask is not None:
+            datum.loss_fn_inputs["mask"] = TensorData.model_validate({"data": mask, "shape": [len(mask)], "dtype": "float32"})
+        out = asyncio.run(backend.forward_backward(handle, [datum], loss_fn))
+        return out["loss"], [np.array(g) for _, g in tree_flatten(handle.accum)]
+
+    loss, masked = grads([1.0, 2.0, 3.0], mask=[0.0, 1.0, 0.0])
+    expected_loss, expected = grads([0.0, 2.0, 0.0])
+    assert loss == expected_loss
+    assert all(np.array_equal(a, b) for a, b in zip(masked, expected, strict=True))
+
+
+def test_a_mask_of_another_length_than_the_input_is_refused():
+    # the defect: a mask that broadcasts (one entry) would cover every position
+    backend, handle = _open()
+    datum = _datum([1, 2, 3], [2, 3, 4], logprobs=[-2.0] * 3, advantages=[1.0] * 3)
+    datum.loss_fn_inputs["mask"] = TensorData.model_validate({"data": [1.0], "shape": [1], "dtype": "float32"})
+    with pytest.raises(BackendError, match="mask has length 1 and the input has length 3"):
+        asyncio.run(backend.forward_backward(handle, [datum], "ppo"))
