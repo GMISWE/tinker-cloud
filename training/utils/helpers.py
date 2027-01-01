@@ -9,6 +9,7 @@ import re
 import uuid
 from datetime import datetime
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote, unquote
 
 from ..config import valid_engine_name
 
@@ -59,10 +60,22 @@ BASE_MODEL_SAMPLING_UNSUPPORTED = (
     "and a sampler from it (save_weights_and_get_sampling_client) instead"
 )
 # the sampling target travels gateway -> engine in these headers; the body bytes stay untouched.
-# A base-model sampler names its base model instead of a model id.
+# A base-model sampler names its base model instead of a model id, in the form of base_model_to_header.
 MODEL_ID_HEADER = "X-Model-Id"
 PINNED_VERSION_HEADER = "X-Pinned-Version"
 BASE_MODEL_HEADER = "X-Base-Model"
+
+
+def base_model_to_header(base_model: str) -> bytes:
+    """The value of BASE_MODEL_HEADER: percent-encoded UTF-8. A base model may be a local path in any script, and the
+    hop to the engine keeps only ASCII text: aiohttp writes a header's text as UTF-8 and Starlette reads it as latin-1."""
+    return quote(base_model).encode("ascii")
+
+
+def base_model_from_header(value: str) -> str:
+    """The base model base_model_to_header wrote."""
+    return unquote(value, errors="strict")
+
 
 CREATE_NOT_SUBMITTED_HEADER = "X-Create-Not-Submitted"
 # engine -> gateway, on the answer to a poll: the JSON of SamplerCreated, recorded before the SDK reads that answer

@@ -40,7 +40,9 @@ from ..models.responses import (
     CreateSamplingClientResult,
 )
 from ..utils import generate_request_id
-from ..utils.helpers import BASE_MODEL_HEADER, BASE_MODEL_SAMPLING_UNSUPPORTED, MODEL_ID_HEADER, PINNED_VERSION_HEADER
+from ..utils.helpers import (
+    BASE_MODEL_HEADER, BASE_MODEL_SAMPLING_UNSUPPORTED, MODEL_ID_HEADER, PINNED_VERSION_HEADER, base_model_from_header,
+)
 from ..utils.model_config import check_model_code
 from ..core.model_state import refuse_failed
 
@@ -131,7 +133,7 @@ async def resolve_sample_target(
         if not sampling_session_id or model_id_header is not None:
             raise HTTPException(status_code=400,
                                 detail=f"{BASE_MODEL_HEADER} comes with a sampling_session_id and no {MODEL_ID_HEADER}")
-        return None, None, base_model_header
+        return None, None, base_model_from_header(base_model_header)
     model_id, pinned_version = await resolve_target_model(
         training_clients, sampling_session_id=sampling_session_id, model_path=model_path, base_model=base_model,
         store=store, model_id_header=model_id_header, pinned_version_header=pinned_version_header,

@@ -11,12 +11,18 @@ from tinker import types
 from .conftest import API_KEY, Server
 
 BASE = "fake/tiny"
+# names a header changes unless they are encoded, each with the regression that only it catches
+ENCODED_NAMES = [
+    "modèles/模型/🤖",   # letters outside ASCII left as they are: the engine reads others
+    "100%C3%A8/x",       # a literal % left as it is: the engine reads 100è/x
+    "a directory/x ",    # spaces left as they are: the one at the end is lost
+]
 
 
 @pytest.fixture(scope="module", params=["single", "split"])
 def base_server(request, tmp_path_factory):
     srv = Server(tmp_path_factory.mktemp("base_sampling"), request.param,
-                 TINKERCLOUD_BACKEND_OVERRIDES=json.dumps({"base_models": [BASE]}))
+                 TINKERCLOUD_BACKEND_OVERRIDES=json.dumps({"base_models": [BASE, *ENCODED_NAMES]}))
     try:
         srv.wait_healthy()
         yield srv
@@ -37,6 +43,15 @@ def test_a_base_model_sampler_scores_and_samples(base_server):
     ops = [t for t in base_server.trace() if t["op"] == "sample"]
     assert [t["model_id"] for t in ops] == [f"base:{BASE}"] * 2
     assert [t["prompt_logprobs"] for t in ops] == [True, False]
+
+
+@pytest.mark.parametrize("name", ENCODED_NAMES)
+def test_a_sample_reaches_the_base_model_by_the_name_its_sampler_was_created_with(base_server, name):
+    sampler = tinker.ServiceClient(base_url=base_server.base_url, api_key=API_KEY).create_sampling_client(
+        base_model=name).result()
+    before = len(base_server.trace())
+    sampler.compute_logprobs(types.ModelInput.from_ints([5, 6, 7])).result()
+    assert [t["model_id"] for t in base_server.trace()[before:] if t["op"] == "sample"] == [f"base:{name}"]
 
 
 def test_a_base_model_the_engine_does_not_serve_is_refused_by_name(base_server):

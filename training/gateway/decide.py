@@ -21,7 +21,7 @@ from ..state.sessions import Sampler, SessionStore
 from ..storage.futures import FuturesStorage
 from ..utils.auth import key_matches
 from ..utils.helpers import (BASE_MODEL_HEADER, BASE_MODEL_SAMPLING_UNSUPPORTED, MODEL_ID_HEADER, PINNED_VERSION_HEADER,
-                             create_via_load_id, engine_name_of, is_create_via_load_id, mint_id)
+                             base_model_to_header, create_via_load_id, engine_name_of, is_create_via_load_id, mint_id)
 from . import routing
 from .records import Keeper
 from .registry import EngineRow, Registry
@@ -274,7 +274,7 @@ class Decider:
                 return engine
             if not engine.base_model_sampling:
                 return Reject(400, BASE_MODEL_SAMPLING_UNSUPPORTED)
-            return engine, [(_BASE_MODEL_HEADER, sampler.base_model.encode())]
+            return engine, [(_BASE_MODEL_HEADER, base_model_to_header(sampler.base_model))]
         engine = await (self._loaded_model_engine(sampler) if is_create_via_load_id(sampler.model_id)
                         else self.engine_of_model(sampler.model_id))
         if isinstance(engine, Reject):
