@@ -8,7 +8,7 @@ import math
 import struct
 from typing import Annotated, Any, Dict, Iterable, Iterator, List, Literal, Optional, Sequence, Union
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt, ValidationError, validator, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt, ValidationError, field_validator, validator, model_validator
 
 from ..core.tensor_values import is_array, list_or_array
 
@@ -762,6 +762,14 @@ class SessionSearchRequest(BaseModel):
     statuses: Optional[List[SessionStatusQuery]] = Field(default=None, min_length=1)
     limit: int = Field(default=50, ge=1, le=200)
     cursor: Optional[SessionSearchCursor] = None
+
+    @field_validator("display_name")
+    @classmethod
+    def _display_name_holds_a_word(cls, v: Optional[str]) -> Optional[str]:
+        # gateway.search looks for each word of str.split() in a name: with no word, every name matches
+        if v is not None and not v.split():
+            raise ValueError("display_name is all whitespace: it holds no word to search for")
+        return v
 
 
 class CheckpointSearchCursor(BaseModel):
