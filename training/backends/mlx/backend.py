@@ -461,8 +461,7 @@ def _batch_loss(model, data: List[Datum], ids: List[Tuple[List[int], List[int]]]
                     f"{key} has length {len(values)} and the input has length {width}",
                     backend="mlx", operation=op,
                 )
-        logits = model(mx.array(tokens)[None])
-        logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+        logprobs = _log_softmax(model(mx.array(tokens)[None]))
         targets = mx.array(target_ids, dtype=mx.int32)
         chosen = logprobs[0, mx.arange(width), targets]
         if loss_fn == "cross_entropy":
@@ -488,6 +487,15 @@ def _batch_loss(model, data: List[Datum], ids: List[Tuple[List[int], List[int]]]
     return total, outputs, clamped
 
 
+def _log_softmax(logits):
+    """log p over the last axis, in float32 whatever the model's dtype: bfloat16 holds values from 16 to 32, where a
+    model's largest logits lie, 0.125 apart."""
+    import mlx.core as mx
+
+    logits = logits.astype(mx.float32)
+    return logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+
+
 def _wire(rows) -> List[Dict[str, Any]]:
     return [{"logprobs": {"data": [float(v) for v in row.tolist()], "shape": [int(row.shape[0])], "dtype": "float32"}}
             for row in rows]
@@ -498,8 +506,7 @@ def _token_logprobs(model, tokens: List[int], targets: List[int]) -> List[float]
     import mlx.core as mx
 
     model.eval()
-    logits = model(mx.array(tokens)[None])
-    logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+    logprobs = _log_softmax(model(mx.array(tokens)[None]))
     chosen = logprobs[0, mx.arange(len(tokens)), mx.array(targets, dtype=mx.int32)]
     mx.eval(chosen)
     return [float(v) for v in chosen.tolist()]
@@ -568,8 +575,7 @@ def _generate(held: MlxHandle, prompt: List[int], max_tokens: int, params: Dict[
     for _ in range(max_tokens):
         if abandoned.is_set():
             raise _Abandoned()
-        logits = held.model(mx.array(tokens)[None])[0, -1]
-        token_logprobs = logits - mx.logsumexp(logits)
+        token_logprobs = _log_softmax(held.model(mx.array(tokens)[None])[0, -1])
         nxt = _draw(token_logprobs, params)
         logprobs.append(float(token_logprobs[nxt].item()))
         tokens.append(nxt)
