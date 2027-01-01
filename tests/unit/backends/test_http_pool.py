@@ -164,3 +164,15 @@ def test_sglang_prompt_logprobs_keep_both_sentinel_forms(prompt, entries, expect
         assert sent[0]["logprob_start_len"] == 0
     finally:
         asyncio.run(pool.aclose())
+
+
+@pytest.mark.parametrize("finish", [{"type": "abort", "message": "Aborted"}, "abort"])
+def test_a_request_sglang_aborted_is_an_error(finish):
+    """An aborted request answers 200 with the tokens it had, and the client returned them as a sequence that
+    had reached max_tokens."""
+    pool = HttpClientPool(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={
+        "meta_info": {"output_token_logprobs": [[-1.0, 3]], "finish_reason": finish}})))
+    c = SGLangClient("http://r:1", pool.for_url("http://r:1"))
+    with pytest.raises(BackendError, match="http://r:1 aborted the request"):
+        asyncio.run(c.generate([5], {"temperature": 1.0, "top_p": 1.0, "max_tokens": 5}))
+    asyncio.run(pool.aclose())

@@ -67,7 +67,7 @@ class SGLangClient:
 
         Raises:
             SampleRequestError: stop=[] with stop_token_ids, which SGLang cannot honor
-            BackendError: If SGLang did not score every prompt token after the first
+            BackendError: If SGLang aborted the request, or did not score every prompt token after the first
             httpx.HTTPError: If SGLang request fails
             ValueError: If response format is invalid
         """
@@ -136,6 +136,9 @@ class SGLangClient:
             # (older builds: a top-level string).
             finish = meta_info.get("finish_reason", sglang_output.get("finish_reason"))
             finish_type = finish.get("type") if isinstance(finish, dict) else finish
+            if finish_type == "abort":   # answered with 200 and the tokens generated so far
+                raise BackendError(f"SGLang server {self.base_url} aborted the request: {finish!r}",
+                                   backend="miles", operation="sample")
             result = {
                 "tokens": output_tokens,
                 "logprobs": output_logprobs,
