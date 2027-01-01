@@ -369,8 +369,9 @@ def _pass(handle: MlxHandle, data: List[Datum], ids: List[Tuple[List[int], List[
     if abandoned.is_set():
         raise _Abandoned()   # nobody takes this pass's result: its gradients must not reach a step
     # A pass whose loss is not finite is refused where its result enters the server. Its gradients
-    # are not kept, so the step that follows it works on the finite passes only.
-    if math.isfinite(loss):
+    # are not kept, so the step that follows it works on the finite passes only. A pass over no datums is
+    # answered but not counted: AdamW moves the adapter on zero gradients too, by its momentum and weight decay.
+    if data and math.isfinite(loss):
         if handle.accum is None:
             handle.accum = grads
         else:

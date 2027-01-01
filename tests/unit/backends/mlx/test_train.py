@@ -188,6 +188,45 @@ def test_two_passes_accumulate_before_the_step():
     assert two == pytest.approx(2 * one, rel=1e-4)
 
 
+def test_an_empty_pass_is_answered_and_leaves_nothing_to_step():
+    """Catches an empty pass counted as a zero gradient (the step then moves the adapter by the momentum of the
+    step before), and one refused instead of answered."""
+    backend, handle = _open()
+    data = [_datum([1, 2, 3, 4], [4, 3, 2, 1], [1, 1, 1, 1])]
+
+    def adapter():
+        return [np.array(value) for _, value in tree_flatten(handle.model.trainable_parameters())]
+
+    async def run():
+        await backend.forward_backward(handle, data, "cross_entropy")
+        await backend.apply_optimizer_step(handle, AdamParams(learning_rate=1e-2))
+        before = adapter()
+        result = await backend.forward_backward(handle, [], "cross_entropy")
+        assert result["loss_fn_outputs"] == [] and result["metrics"]["loss:sum"] == 0.0
+        with pytest.raises(BackendError, match="no gradients to step"):
+            await backend.apply_optimizer_step(handle, AdamParams(learning_rate=1e-2))
+        return before
+
+    before = asyncio.run(run())
+    assert all(np.array_equal(b, a) for b, a in zip(before, adapter(), strict=True))
+    assert handle.weight_version == 1
+
+
+def test_an_empty_pass_keeps_the_gradients_of_the_pass_before_it():
+    """Catches an empty pass that clears what is accumulated: the step after it would be refused."""
+    data = [_datum([1, 2, 3, 4], [4, 3, 2, 1], [1, 1, 1, 1])]
+
+    async def stepped(*passes):
+        backend, handle = _open()
+        for batch in passes:
+            await backend.forward_backward(handle, batch, "cross_entropy")
+        await backend.apply_optimizer_step(handle, AdamParams(learning_rate=1e-2))
+        return [np.array(value) for _, value in tree_flatten(handle.model.trainable_parameters())]
+
+    alone, with_empty = asyncio.run(stepped(data)), asyncio.run(stepped(data, []))
+    assert all(np.array_equal(a, b) for a, b in zip(alone, with_empty, strict=True))
+
+
 def test_an_adapter_round_trips(tmp_path):
     backend, handle = _open()
     data = [_datum([1, 2, 3, 4], [1, 2, 3, 4], [1, 1, 1, 1])]

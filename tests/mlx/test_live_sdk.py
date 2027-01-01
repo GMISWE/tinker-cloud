@@ -18,14 +18,19 @@ END_OF_TURN = 151645   # <|im_end|>, the tokenizer's EOS
 
 
 @pytest.fixture(scope="module")
-def training(tmp_path_factory):
+def server(tmp_path_factory):
     server = Server(tmp_path_factory.mktemp("live"), backend="mlx")
     try:
         server.wait_healthy(120)
-        service = tinker.ServiceClient(base_url=server.base_url, api_key=API_KEY)
-        yield service.create_lora_training_client(base_model=MODEL, rank=8)
+        yield server
     finally:
         server.stop()
+
+
+@pytest.fixture(scope="module")
+def training(server):
+    service = tinker.ServiceClient(base_url=server.base_url, api_key=API_KEY)
+    return service.create_lora_training_client(base_model=MODEL, rank=8)
 
 
 @pytest.fixture(scope="module")
@@ -84,3 +89,27 @@ def test_a_clipped_step_reports_the_norm_before_the_clip_and_a_clamped_ratio_is_
     # every active position is clamped, and a clamped position gets no gradient through the ratio
     step = training.optim_step(types.AdamParams(learning_rate=1e-5)).result()
     assert step.metrics["grad_norm"] == 0.0
+
+
+def test_an_empty_pass_over_http_adds_no_gradient(server, training, tokenizer):
+    """The SDK sends no empty pass, so this one is raw HTTP. Catches a route that refuses `data: []`, which the unit
+    case's direct backend call passes, and an optim_step that is not refused after it."""
+    def resolve(route, body):
+        sent = server.post(f"/api/v1/{route}", {"model_id": training.model_id, **body})
+        assert sent.status_code == 200, sent.text
+        return server.post("/api/v1/retrieve_future", {"request_id": sent.json()["request_id"]}, timeout=60)
+
+    tokens = tokenizer.encode("The capital of France is Paris.")
+    n = len(tokens) - 1
+    real = types.Datum(model_input=types.ModelInput.from_ints(tokens[:-1]), loss_fn_inputs={
+        "target_tokens": types.TensorData(data=tokens[1:], dtype="int64", shape=[n]),
+        "weights": types.TensorData(data=[1.0] * n, dtype="float32", shape=[n])})
+    training.forward_backward([real], "cross_entropy").result()
+    training.optim_step(types.AdamParams(learning_rate=1e-3)).result()
+
+    empty = resolve("forward_backward", {"forward_backward_input": {"data": [], "loss_fn": "cross_entropy"}})
+    assert empty.status_code == 200, empty.text
+    assert empty.json()["loss_fn_outputs"] == [] and empty.json()["metrics"] == {"loss:sum": 0.0}
+    step = resolve("optim_step", {"adam_params": {"learning_rate": 1e-3}})
+    print(f"\n[live] optim_step after an empty pass: {step.status_code} {step.text}")
+    assert step.status_code == 400 and step.json()["error"] == "[mlx] apply_optimizer_step: no gradients to step"
