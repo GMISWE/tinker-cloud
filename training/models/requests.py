@@ -391,8 +391,8 @@ def refuse_empty_model_inputs(data: Sequence[Datum]) -> None:
 
 
 # The loss inputs in which NaN is refused: no loss can guard against it (a clamp keeps NaN, and NaN times
-# a zero advantage is NaN). -inf stays a value of `logprobs`: a sampler returns it for a token whose
-# logprob was not finite, and the RL losses clamp and count it.
+# a zero advantage is NaN). A JSON value that is not a number is refused in them too. -inf stays a value of
+# `logprobs`: a sampler returns it for a token whose logprob was not finite, and the RL losses clamp and count it.
 NAN_REFUSED_INPUTS = ("logprobs", "advantages", "weights")
 # The loss inputs in which a value whose magnitude is beyond float32 is refused too: the backends read them as
 # float32, where such a value is inf (a JSON 1e39 as much as a proto inf). An advantage or a weight
@@ -406,21 +406,26 @@ FLOAT32_MAX = struct.unpack("<f", bytes.fromhex("ffff7f7f"))[0]
 
 
 def _beyond_float32(values: Any) -> bool:
-    """Whether a value of `values` (a list or an array) is inf, or a finite number too large for float32.
-    The list's values are not typed at the boundary: one that is not a number is left to the converter."""
+    """Whether a value of `values` (numbers, in a list or an array) is inf, or a finite number too large for float32."""
     if is_array(values):
         return bool((abs(values) > FLOAT32_MAX).any())
-    return any(isinstance(v, (int, float)) and abs(v) > FLOAT32_MAX for v in values)
+    return any(abs(v) > FLOAT32_MAX for v in values)
 
 
 def refuse_non_finite_inputs(data: Sequence[Datum]) -> None:
-    """Raises ValueError (a 400) naming the first datum and input of NAN_REFUSED_INPUTS that holds NaN, or of
-    INF_REFUSED_INPUTS that holds a value beyond float32."""
+    """Raises ValueError (a 400) naming the first datum and input of NAN_REFUSED_INPUTS that holds NaN or a value
+    that is not a number, or of INF_REFUSED_INPUTS that holds a value beyond float32. A list's values are not typed
+    at the boundary, so null, "nan" and a nested list reach here. A bool is a number here, as it is to torch."""
     for i, datum in enumerate(data):
         for name in NAN_REFUSED_INPUTS:
             if name not in datum.loss_fn_inputs:   # a loss reads some of them
                 continue
             values = datum.loss_fn_inputs[name].values
+            if not is_array(values):
+                for v in values:
+                    if not isinstance(v, (int, float)):   # named by type: a nested list may be as long as the body
+                        raise ValueError(
+                            f"loss_fn_inputs[{name!r}] of datum {i} holds a {type(v).__name__}, not a number")
             # NaN is the one value that differs from itself; an array compares elementwise
             if (values != values).any() if is_array(values) else any(v != v for v in values):
                 raise ValueError(f"loss_fn_inputs[{name!r}] of datum {i} holds NaN")

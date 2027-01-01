@@ -1,7 +1,8 @@
 """NaN in a datum's `logprobs`, `advantages` or `weights`, and inf in its `advantages` or `weights`, is
 refused by field on both arrivals: a JSON body carries its values as a list, a proto body as an array.
 No loss can guard against NaN (a clamp keeps it), and an infinite advantage or weight makes the loss
-infinite. -inf in `logprobs` is accepted: a sampler returns it for a token whose logprob was not finite."""
+infinite. -inf in `logprobs` is accepted: a sampler returns it for a token whose logprob was not finite.
+A JSON value that is not a number is refused in the same inputs."""
 import json
 import math
 
@@ -65,6 +66,22 @@ def test_a_json_value_past_float32_is_refused(name):
     inputs = {"advantages": [0.0, 1.0, 0.0], name: [0.5, -1e39, 0.5]}
     with pytest.raises(ValueError, match=rf"loss_fn_inputs\['{name}'\] of datum 0 holds a value that is inf as float32"):
         refuse_non_finite_inputs(_datums("json", inputs))
+
+
+@pytest.mark.parametrize("name", NAN_REFUSED_INPUTS)
+@pytest.mark.parametrize("value,kind", [(None, "NoneType"), ("nan", "str"), ([0.5], "list")])
+def test_a_json_value_that_is_not_a_number_is_refused_by_field(name, value, kind):
+    """A check for NaN and inf alone passes null, which miles trained on as a logprob of 0.0, and "nan", which it
+    read as NaN. The value comes last: a check that stops at the first number passes it."""
+    inputs = {"advantages": [0.0, 1.0, 0.0], name: [0.5, 1.0, value]}
+    with pytest.raises(ValueError, match=rf"loss_fn_inputs\['{name}'\] of datum 0 holds a {kind}, not a number"):
+        refuse_non_finite_inputs(_datums("json", inputs))
+
+
+def test_json_integers_and_bools_are_numbers():
+    """A check for float alone turns away the 0 and 1 of a weight, and a mask sent as true and false."""
+    refuse_non_finite_inputs(_datums("json", {"logprobs": [-1, 0, -0.5], "advantages": [1, 0, -1],
+                                              "weights": [True, False, 1]}))
 
 
 @pytest.mark.parametrize("arrival", ARRIVALS)
