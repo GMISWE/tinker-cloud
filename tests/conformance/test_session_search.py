@@ -60,6 +60,37 @@ def test_search_filters_as_documented(service_client, server, run_tag):
     assert {alpha, beta, done} <= names(_search(service_client, user_metadata=tag, owner=types.AccessibleSearchOwner()))
 
 
+@pytest.mark.parametrize("display_name", [
+    " ",        # catches a check for the empty string alone
+    "\x1c",     # catches pydantic's strip_whitespace or a \S pattern, which do not take it as whitespace; str.split() does
+    "\u3000",   # catches a check for ASCII whitespace alone
+])
+def test_a_display_name_of_whitespace_is_422_naming_the_field(server, run_tag, display_name):
+    """It holds no word, so every session with a name matched, a search for one session_id included."""
+    _, sid = _session(server, run_tag, display_name="named")
+    r = server.post("/api/v1/sessions/search", {"session_id": sid, "display_name": display_name})
+    assert r.status_code == 422, r.text
+    (error,) = r.json()["detail"]
+    assert (error["loc"], error["type"], error["input"]) == (["body", "display_name"], "value_error", display_name)
+    assert error["msg"] == "Value error, display_name is all whitespace: it holds no word to search for"
+
+
+def test_whitespace_around_the_words_of_a_display_name_is_still_searched(server, run_tag):
+    """Catches a refusal of any display_name that starts or ends with whitespace."""
+    _, sid = _session(server, run_tag, display_name="Padded Name")
+    r = server.post("/api/v1/sessions/search", {"user_metadata": {"run": run_tag}, "display_name": " name\tPADDED\n"})
+    assert r.status_code == 200, r.text
+    assert [s["session_id"] for s in r.json()["sessions"]] == [sid]
+
+
+def test_a_null_display_name_is_no_filter(server, run_tag):
+    """Catches a whitespace check that reads the null as a string, a 500."""
+    _, sid = _session(server, run_tag)
+    r = server.post("/api/v1/sessions/search", {"session_id": sid, "display_name": None})
+    assert r.status_code == 200, r.text
+    assert [s["session_id"] for s in r.json()["sessions"]] == [sid]
+
+
 def test_search_pages_newest_first_with_a_cursor(service_client, server, run_tag):
     tag = {"run": run_tag, "page": "yes"}
     made = [_session(server, run_tag, page="yes")[1] for _ in range(7)]
