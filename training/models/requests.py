@@ -22,6 +22,9 @@ LossFnConfig = Dict[str, Union[float, str, bool]]
 # embedding raises IndexError on one and MLX counts it from the end of the vocabulary.
 TokenIds = List[Annotated[StrictInt, Field(ge=0)]]
 
+# A stop string as the wire carries it. An empty one is in every text, so it names no place to stop.
+StopString = Annotated[str, Field(min_length=1)]
+
 # The SDK's CheckpointType, shared by search requests and checkpoint responses.
 CheckpointType = Literal["training", "sampler", "external"]
 
@@ -224,7 +227,7 @@ class SamplingParams(BaseModel):
     max_tokens: int = Field(..., ge=1, description="Maximum tokens to generate (required)")
     # The SDK's forms: one string, strings, or token ids. normalize_stop leaves strings here and ids in
     # stop_token_ids.
-    stop: Optional[Union[str, TokenIds, List[str]]] = Field(default=None, description="Stop sequences")
+    stop: Optional[Union[StopString, TokenIds, List[StopString]]] = Field(default=None, description="Stop sequences")
     stop_token_ids: Optional[TokenIds] = Field(default=None, description="Stop token IDs")
     # SDK SamplingParams carries seed; without this field pydantic silently
     # drops it and seeded sampling is non-reproducible (found in verl M2 G8)

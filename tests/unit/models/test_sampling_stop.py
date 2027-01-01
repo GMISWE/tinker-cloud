@@ -11,6 +11,8 @@ from tinkercloud.training.models.requests import SamplingParams
     ({"stop": [1], "stop_token_ids": "x"}, "stop_token_ids"),   # "x" + [1]: TypeError, a 500
     ({"stop": [1, "a"]}, "stop"),                       # a mixed list was moved whole, the error named stop_token_ids
     ({"stop": [True]}, "stop"),                         # a bool passed as token id 1
+    ({"stop": ""}, "stop"),                             # queued: an empty string matches every text
+    ({"stop": ["a", ""]}, "stop"),                      # a check of the single form, or of the first, passes it
 ])
 def test_a_stop_of_no_sdk_form_is_a_validation_error_on_the_field_sent(fields, field):
     """Reading stop before Pydantic types it turns these into a 500, or blames a field the client did not send."""
