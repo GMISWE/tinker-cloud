@@ -410,3 +410,28 @@ def test_a_pass_runs_off_the_event_loop_thread():
     finally:
         mlx_backend._batch_loss = real
     assert seen and all(name.startswith("mlx") for name in seen)
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_logprobs_of_a_half_precision_model_are_taken_in_float32(dtype):
+    # the defect: a log-softmax in the model's own bfloat16, whose values from 16 to 32 are 0.125 apart: a token
+    # of probability 0.95 scored 0.0. The trainer, the sampler and the prompt scores each take one.
+    class HalfPrecision(_Tiny):
+        def __call__(self, token_ids):
+            return (20 + 3 * super().__call__(token_ids)).astype(dtype)
+
+    backend = MlxBackend()
+    mx.random.seed(0)
+    handle = backend.open_model("m", HalfPrecision(), _Tok(), lora_spec({"rank": 4, "train_unembed": False}), "tiny", 32)
+    tokens, targets = [1, 2, 3], [2, 3, 4]
+    exact = np.array(handle.model(mx.array(tokens)[None])[0].astype(mx.float32)).astype(np.float64)
+    exact -= np.log(np.exp(exact - exact.max(-1, keepdims=True)).sum(-1, keepdims=True)) + exact.max(-1, keepdims=True)
+    expected = pytest.approx([exact[i][t] for i, t in enumerate(targets)], abs=1e-4)
+
+    trained = asyncio.run(backend.forward(handle, [_datum(tokens, targets, weights=[1.0] * 3)], "cross_entropy"))
+    assert trained["loss_fn_outputs"][0]["logprobs"]["data"] == expected
+    scored = asyncio.run(backend.sample(
+        handle, "r", [1, 2, 3, 4], 1, {"max_tokens": 1, "temperature": 0}, prompt_logprobs=True))
+    assert scored["prompt_logprobs"][1:] == expected
+    sampled = _sample(backend, handle, tokens, temperature=0, max_tokens=1, stop=[])["sequences"][0]
+    assert sampled["logprobs"] == pytest.approx([exact[-1][sampled["tokens"][0]]], abs=1e-4)
