@@ -301,8 +301,7 @@ class TinkerDataConverter:
                     loss_weights_list.append(torch.ones(response_len, dtype=torch.float32))
 
                 if logprobs_data is not None:
-                    logprobs_clean = [0.0 if lp is None else float(lp) for lp in logprobs_data]
-                    log_probs_list.append(torch.tensor(maybe_trim(logprobs_clean), dtype=torch.float32))
+                    log_probs_list.append(torch.tensor(maybe_trim(logprobs_data), dtype=torch.float32))
                 else:
                     log_probs_list.append(torch.zeros(response_len, dtype=torch.float32))
 

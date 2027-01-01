@@ -271,3 +271,14 @@ def test_matching_lengths_including_a_zero_mask_are_kept():
     rd = TinkerDataConverter().forward_backward_to_rollout([d], is_rl=True)
     assert rd["response_lengths"] == [4]
     assert rd["loss_masks"][0].tolist() == [0.0, 0.0, 1.0, 1.0]
+
+
+@pytest.mark.parametrize("value", [None, "-2"])
+def test_rl_refuses_a_logprob_that_is_not_a_number(value):
+    """The converter read null as 0.0, a probability of 1, and "-2" as -2.0, and the pass trained on them."""
+    d = Datum.model_validate({"model_input": {"tokens": [1, 2, 3]},
+                              "loss_fn_inputs": {"logprobs": _td([-0.5, value, -0.5]),
+                                                 "advantages": _td([1.0] * 3),
+                                                 "target_tokens": _td([2, 3, 4], "int64")}})
+    with pytest.raises(TypeError, match="must be real number"):
+        TinkerDataConverter().forward_backward_to_rollout([d], is_rl=True)

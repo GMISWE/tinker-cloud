@@ -1,6 +1,7 @@
 """Numbers no loss can train on are refused with 400 when the request is posted, on the JSON and on the
-proto arrival: NaN in a datum's `logprobs`, `advantages` or `weights`, inf in its `advantages` or `weights`,
-and a `loss_fn_config` number that is inf or NaN. Before this the request was queued and its future failed, or returned NaN metrics.
+proto arrival: NaN (or a JSON value that is not a number) in a datum's `logprobs`, `advantages` or `weights`, inf in
+its `advantages` or `weights`, and a `loss_fn_config` number that is inf or NaN. Before this the request was
+queued and its future failed, or returned NaN metrics.
 A body the request model refuses is 422 when it holds NaN or Infinity, as when it does not."""
 import json
 import math
@@ -72,6 +73,18 @@ def test_inf_in_an_advantage_or_a_weight_is_400_naming_the_field(server, model, 
     r = _post(server, arrival, model, {**inputs, name: [0.5, value, 0.5]}, loss_fn)
     assert r.status_code == 400, (r.status_code, r.text)
     assert f"loss_fn_inputs['{name}'] of datum 0 holds a value that is inf as float32" in r.json()["error"]
+
+
+@pytest.mark.parametrize("name", NAN_REFUSED_INPUTS)
+@pytest.mark.parametrize("value,kind", [(None, "NoneType"), ("nan", "str")])
+def test_a_json_value_that_is_not_a_number_is_400_naming_the_field(server, model, name, value, kind):
+    """The route queued it: the fake backend reads none of these inputs, so its future succeeded here, while miles
+    trained on a null logprob as 0.0."""
+    loss_fn = "cross_entropy" if name == "weights" else "importance_sampling"
+    inputs = {"weights": [1.0] * N} if name == "weights" else {"logprobs": [-0.5] * N, "advantages": [1.0] * N}
+    r = _post(server, "json", model, {**inputs, name: [0.5, value, 0.5]}, loss_fn)
+    assert r.status_code == 400, (r.status_code, r.text)
+    assert f"loss_fn_inputs['{name}'] of datum 0 holds a {kind}, not a number" in r.json()["error"]
 
 
 @pytest.mark.parametrize("arrival", ARRIVALS)
