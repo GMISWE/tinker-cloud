@@ -157,10 +157,10 @@ class FuturesStorage:
         ).fetchone()
         return self._row_to_future(row) if row else None
 
-    def filed(self, model_id: str, seq_id: int, operation: str, payload: Dict[str, Any]) -> Optional[Filed]:
+    def filed(self, model_id: str, seq_id: Optional[int], operation: str, payload: Dict[str, Any]) -> Optional[Filed]:
         """The request filed under (model_id, seq_id) when this one is it again (the same operation
-        and payload: a retry), or None when nothing is filed there. Another request there raises
-        DuplicateSeqId."""
+        and payload: a retry), or None when nothing is filed there, as for a request with no seq_id.
+        Another request there raises DuplicateSeqId."""
         with self._lock:
             return self._filed(model_id, seq_id, operation, self.payload_hash(payload))
 
@@ -179,7 +179,7 @@ class FuturesStorage:
             raise DuplicateSeqId(f"Model {model_id} is taken by a create with a different body", request_id, status)
         return Filed(request_id, status, bool(create_failed))
 
-    def _filed(self, model_id: str, seq_id: int, operation: str, phash: str) -> Optional[Filed]:
+    def _filed(self, model_id: str, seq_id: Optional[int], operation: str, phash: str) -> Optional[Filed]:
         # caller holds the lock
         row = self._conn.execute(
             "SELECT request_id, operation, payload_hash, status, create_failed FROM futures WHERE model_id = ? AND seq_id = ?",
