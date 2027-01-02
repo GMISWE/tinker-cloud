@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Cases for the k8s pod step of scripts/deploy_tinkercloud.sh: the HF cache a site file names, and a deploy onto a
 # pod that exists. A stub kubectl on PATH answers from FAKE_* variables and keeps the pod spec the deploy applies;
-# the deploy stops at that apply. One line per case, `ok <case>` or `not ok <case>`; exit 1 if any is not ok.
+# the deploy stops at that apply. Also the DOCKER values its docker target takes, with a stub docker that stops the
+# deploy at `docker run`. One line per case, `ok <case>` or `not ok <case>`; exit 1 if any is not ok.
 #
 #   scripts/lib/deploy_pod_test.sh
 set -uo pipefail
@@ -43,14 +44,25 @@ case "$*" in
   *) echo "stub kubectl: unexpected $*" >&2; exit 1 ;;
 esac
 STUB
+cat > "$T/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+[ "${1:-}" != -c ] || shift 2   # docker's own -c, which names a context
+case "$*" in
+  "") echo "Usage:  docker [OPTIONS] COMMAND" ;;
+  "version --format "*) echo "$3"; [ -z "${FAKE_NO_DAEMON:-}" ] || { echo "no daemon" >&2; exit 1; } ;;
+  "run "*) [ -z "${FAKE_NO_DAEMON:-}" ] || { echo "no daemon" >&2; exit 1; }; echo "stub docker: run"; exit 97 ;;
+  *) echo "stub docker: unexpected $*" >&2; exit 1 ;;
+esac
+STUB
+printf '#!/bin/sh\nexec sh -c "$3"\n' > "$T/bin/sg"   # sg <group> -c <command>, without the group
 printf '#!/bin/sh\n' > "$T/bin/sleep"   # the wait for Ready polls without its pauses
-chmod +x "$T/bin/kubectl" "$T/bin/sleep"
+chmod +x "$T/bin/"*
 echo token > "$T/token"
 deploy() {  # <site file> [VAR=value...]: run the deploy up to the stub's apply and print what it says
   printf '%s\n' "$1" > "$T/home/.config/tinkercloud/site.env"; shift
   rm -f "$T/pod.yaml" "$T/claim.yaml"
   env -i USER=u PATH="$T/bin:$PATH" HOME="$T/home" FAKE_DIR="$T" HF_TOKEN_FILE="$T/token" POD=p "$@" \
-    bash -c 'exec bash "$0" --profile automodel ${CODE_ONLY_ARG:+--code-only} 2>&1' "$here/../deploy_tinkercloud.sh"
+    bash -c 'exec bash "$0" --profile automodel ${TARGET_ARG:+--target "$TARGET_ARG"} ${CODE_ONLY_ARG:+--code-only} 2>&1' "$here/../deploy_tinkercloud.sh"
 }
 applied() { [ -f "$T/pod.yaml" ] && echo applied || echo "not applied"; }
 site='KUBECONFIG=/k
@@ -141,4 +153,23 @@ case_is "a pod that never gets Ready names the cache directory its node needs" 1
   "$(grep -c 'HF cache /site/hf, which must exist on other; HF_CACHE_HOSTPATH= deploys without one' <<< "$out")"
 out=$(deploy "$site" CODE_ONLY_ARG=1 FAKE_CAPS=)
 case_is "--code-only refuses a pod that lacks a capability" 1 "$(grep -c '^ERROR: pod p lacks SYS_PTRACE' <<< "$out")"
+
+# 2027-01-02: under the documented DOCKER="sg docker -c" no docker command ran, and --code-only said "no server running"
+refused="^ERROR: DOCKER='sg docker -c.*' does not hand its arguments to docker"
+out=$(deploy "$site" TARGET_ARG=docker DOCKER="sg docker -c")
+case_is "a DOCKER that drops its arguments is refused before step 1" "1 0" \
+  "$(grep -c "$refused" <<< "$out") $(grep -c '1/6' <<< "$out")"
+out=$(deploy "$site" TARGET_ARG=docker DOCKER="sg docker -c" CODE_ONLY_ARG=1)
+case_is "  by --code-only too, which reads no server from it" "1 0" \
+  "$(grep -c "$refused" <<< "$out") $(grep -c 'no server running' <<< "$out")"
+# this one does run docker, bare: it prints its usage and exits 0
+out=$(deploy "$site" TARGET_ARG=docker DOCKER="sg docker -c docker")
+case_is "  and so is one that runs docker without them" 1 "$(grep -c "$refused" <<< "$out")"
+for value in "env docker" "docker -c box"; do
+  out=$(deploy "$site" TARGET_ARG=docker DOCKER="$value")
+  case_is "DOCKER='$value' reaches docker run" 1 "$(grep -c '^stub docker: run$' <<< "$out")"
+done
+out=$(deploy "$site" TARGET_ARG=docker FAKE_NO_DAEMON=1)
+case_is "a docker without its daemon is not called a wrong DOCKER" "1 0" \
+  "$(grep -c '^no daemon$' <<< "$out") $(grep -c 'DOCKER=' <<< "$out")"
 exit "$fails"
