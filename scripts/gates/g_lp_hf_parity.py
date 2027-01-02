@@ -7,6 +7,7 @@ logprobs against a local HF fp32 forward on the same tokens.
 PASS bar: max|delta| within mixed-precision tolerance (~1e-2 bf16 / 1e-3 fp32).
 """
 import os
+import sys
 
 os.environ.setdefault("TINKER_BASE_URL", "http://localhost:8000")
 os.environ.setdefault("TINKER_API_KEY", "tml-dev-key")
@@ -54,8 +55,9 @@ def main():
     corr = torch.corrcoef(torch.stack([lp_backend, lp_hf]))[0, 1]
     mean_gap = (lp_backend.mean() - lp_hf.mean()).abs().item()
     print(f"corr={corr:.6f} mean_gap={mean_gap:.6f}")
-    verdict = "PASS" if corr > 0.999 and mean_gap < 0.02 else "FAIL"
-    print(f"G_lp HF-parity (E1, bf16 tolerance): {verdict}")
+    ok = corr > 0.999 and mean_gap < 0.02
+    print("G_lp HF-parity (E1, bf16 tolerance):", "PASS" if ok else "FAIL")
+    sys.exit(0 if ok else 1)
 
 
 if __name__ == "__main__":
