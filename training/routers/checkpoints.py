@@ -250,6 +250,11 @@ async def load_weights(
         return await _create_via_load(request, response, service, model_service, task_manager, futures_storage,
                                       training_clients, training_runs_metadata, store)
     assert request.model_id is not None  # creates() is False only with model_id set
+    payload = request.dict()
+    # before the checks below: since the first request the checkpoint may have gone, or the model trained
+    first = futures_storage.filed(request.model_id, request.seq_id, "load_weights", payload)
+    if first is not None:
+        return AsyncOperationResponse(request_id=first.request_id, model_id=request.model_id)
     serving_model(training_clients, request.model_id)
     ref = CheckpointRef.parse(request.path)           # 400 on a malformed path
     saved = await store.resolve_resume(ref, request.optimizer)   # 404 / 425 / failed or not loadable, before the future exists
@@ -278,7 +283,7 @@ async def load_weights(
 
     request_id = task_manager.create_task(
         request_id=request_id, operation="load_weights", model_id=request.model_id,
-        payload=request.dict(),
+        payload=payload,
         seq_id=request.seq_id, task_func=execute,
     )
     return AsyncOperationResponse(request_id=request_id, model_id=request.model_id)

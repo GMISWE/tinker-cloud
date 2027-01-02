@@ -179,6 +179,11 @@ async def unload_model(
     The final result is an UnloadModelResponse with model_id and type fields.
     """
     model_id = request.model_id
+    payload = request.dict()
+    # before the check below: the first request's unload is what makes it fail for a resend
+    first = task_manager.futures_storage.filed(model_id, request.seq_id, "unload_model", payload)
+    if first is not None:
+        return AsyncOperationResponse(request_id=first.request_id, model_id=model_id)
     try:
         service.require_held(model_id, training_clients)   # an unknown model is 404 at submit, as delete_model's
     except CreateInProgress as e:   # the gateway treats it as not confirmed and retries
@@ -198,7 +203,7 @@ async def unload_model(
         request_id=request_id,
         operation="unload_model",
         model_id=model_id,
-        payload=request.dict(),
+        payload=payload,
         seq_id=request.seq_id,
         task_func=execute
     )
