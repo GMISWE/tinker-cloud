@@ -1,6 +1,7 @@
 """NemoRLBackend without a cluster: the drain-before-sleep generation lifecycle (a sample is admitted and counted
 under the same lock a training op uses to take the engine; the op waits for admitted samples before sleeping; a refit
-resets the prefix cache or fails), create and delete, and requests refused before they train."""
+resets the prefix cache or fails), create and delete, requests refused before they train, and what answers a sampler
+pinned before training."""
 import asyncio
 import logging
 import re
@@ -9,11 +10,14 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from tinkercloud.training.backends.base import BackendError
+from tinkercloud.training.backends.base import BackendError, SampleRequestError
+from tinkercloud.training.backends.common.sampling import generation
 from tinkercloud.training.backends.nemo_rl import backend as nb
 from tinkercloud.training.backends.nemo_rl.backend import NemoRLHandle
 from tests.datums import ce_datum
 from tests.fakes.nemo_rl_cluster import Cluster, stub_builder
+
+from .step_stand_ins import make_rig, run, step
 
 class FakeGeneration:
     def __init__(self, log):
@@ -174,6 +178,63 @@ def test_a_failed_reference_logprob_batch_is_logged(error, caplog):
     assert len(errors) == 2
     assert all(isinstance(e, BackendError) and e.original_error is error for e in errors)
     assert "reference logprob batch failed" in caplog.text
+
+
+async def _sample_after_a_step(backend, handle, **request):
+    """`request` on a sampler pinned at v0, once the live weights are v1."""
+    handle.policy.outcomes = [1.0]
+    await step(backend, handle)
+    return await backend.sample(handle, request_id="r", prompt_tokens=[5, 6, 7], pinned_version=0, **request)
+
+
+@pytest.fixture
+def scored_rig(monkeypatch):
+    """make_rig's model, its frozen reference answering every prompt with -2 and its engine with -1."""
+    async def score_on_the_reference(handle, prompts):
+        return [[None] + [-2.0] * (len(prompt) - 1) for prompt in prompts]
+
+    async def generate(handle, pool, request_id, prompt_tokens, num_samples, sampling_params, prompt_logprobs, **_):
+        return {"sequences": [{"tokens": [7] * sampling_params["max_tokens"]}] * num_samples,
+                "prompt_logprobs": [None, -1.0, -1.0] if prompt_logprobs else None}
+
+    rig = make_rig(monkeypatch, megatron=False)
+    monkeypatch.setattr(rig[0], "_run_reference_logprobs", score_on_the_reference)
+    monkeypatch.setattr(generation, "sample_over_http", generate)
+    return rig
+
+
+@pytest.mark.parametrize("num_samples, max_tokens", [(2, 1), (1, 2)])
+def test_generation_with_prompt_logprobs_from_the_frozen_reference_is_refused(scored_rig, num_samples, max_tokens):
+    """Regression guarded: one empty sequence answered as a success, whatever was asked for. (2, 1) catches a check
+    of max_tokens alone, (1, 2) a check of num_samples alone."""
+    async def body(backend, handle, log):
+        with pytest.raises(SampleRequestError, match=re.escape(
+                "served with num_samples=1 and max_tokens=1 only (compute_logprobs), got "
+                f"num_samples={num_samples} and max_tokens={max_tokens}")):
+            await _sample_after_a_step(backend, handle, num_samples=num_samples,
+                                       sampling_params={"max_tokens": max_tokens}, prompt_logprobs=True)
+
+    run(scored_rig, body)
+
+
+def test_compute_logprobs_of_a_sampler_from_before_training_is_scored_by_the_frozen_reference(scored_rig):
+    """Catches a refusal that takes in compute_logprobs, which DPO asks its reference for, and an answer without the
+    one sequence the SDK counts."""
+    async def body(backend, handle, log):
+        result = await _sample_after_a_step(backend, handle, num_samples=1, sampling_params={"max_tokens": 1},
+                                            prompt_logprobs=True)
+        assert result["prompt_logprobs"] == [None, -2.0, -2.0] and len(result["sequences"]) == 1
+
+    run(scored_rig, body)
+
+
+def test_a_sampler_from_before_training_generates_without_prompt_logprobs(scored_rig):
+    """Catches a refusal of every generation on such a sampler: without prompt logprobs the engine serves it."""
+    async def body(backend, handle, log):
+        result = await _sample_after_a_step(backend, handle, num_samples=2, sampling_params={"max_tokens": 3})
+        assert [s["tokens"] for s in result["sequences"]] == [[7, 7, 7]] * 2
+
+    run(scored_rig, body)
 
 
 def test_slot_counts_while_the_sample_runs():

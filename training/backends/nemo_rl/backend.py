@@ -647,6 +647,14 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
                         "top-k logprobs are not served from the frozen reference model (v0 sampler)",
                         backend="nemo_rl",
                     )
+                max_tokens = (sampling_params or {})["max_tokens"]   # the service refuses a request without it
+                if num_samples != 1 or max_tokens != 1:
+                    raise SampleRequestError(
+                        "prompt logprobs of this sampler come from the frozen reference model, which generates no "
+                        "tokens: they are served with num_samples=1 and max_tokens=1 only (compute_logprobs), got "
+                        f"num_samples={num_samples} and max_tokens={max_tokens}",
+                        backend="nemo_rl",
+                    )
                 return await self._reference_prompt_logprobs(handle, prompt_tokens)
             logger.warning(
                 "[%s] sampler pinned at v%s but live weights at v%s — serving from "
@@ -709,7 +717,8 @@ class NemoRLBackend(TrainingBackend[NemoRLHandle]):
         if h.ref_logprob_accumulator is None:
             h.ref_logprob_accumulator = _RefLogprobAccumulator()
         lp = await h.ref_logprob_accumulator.submit(self, h, prompt_tokens)
-        # SDK reads prompt_logprobs only; one dummy sequence satisfies the schema.
+        # compute_logprobs reads prompt_logprobs only; one empty sequence satisfies the schema. A sample() of one
+        # token is the same request on the wire, so it gets the empty sequence too.
         return {
             "sequences": [
                 {"stop_reason": "length", "tokens": [], "logprobs": [], "text": None}
