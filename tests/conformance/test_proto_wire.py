@@ -171,6 +171,27 @@ def test_zstd_compressed_body(server, model):
     assert r.status_code == 422
 
 
+@pytest.mark.skipif(not zstd_available(), reason="zstandard not installed")
+@pytest.mark.parametrize("cut", ["between datums", "last byte"])
+def test_a_zstd_body_that_ends_inside_its_frame_is_422_and_trains_nothing(server, model, cut):
+    """Between datums, what arrived is a valid smaller batch: it was trained. Without its last byte a one-block
+    body decompresses to nothing: it was answered 404 for a model with no name."""
+    import zstandard
+    first = _fb_body(model, [1, 2, 3], seq_id=1)
+    second = pb.ForwardBackwardRequest(data=pb.ForwardBackwardRequest.FromString(first).data).SerializeToString()
+    compressor = zstandard.ZstdCompressor().compressobj()
+    first_block = compressor.compress(first) + compressor.flush(zstandard.COMPRESSOBJ_FLUSH_BLOCK)
+    whole = first_block + compressor.compress(second) + compressor.flush()
+    body = {"between datums": first_block, "last byte": zstandard.ZstdCompressor().compress(first)[:-1]}[cut]
+    r = server.post_raw("/api/v1/forward_backward", body, {**PROTO, "Content-Encoding": "zstd"})
+    assert r.status_code == 422 and "zstd body is incomplete" in r.text, r.text
+    # the refused body took no sequence number: the whole one, sent again under it, trains both datums
+    r = server.post_raw("/api/v1/forward_backward", whole, {**PROTO, "Content-Encoding": "zstd"})
+    assert r.status_code == 200, r.text
+    assert len(_retrieve(server, r.json()["request_id"]).json()["loss_fn_outputs"]) == 2
+    assert [t["op"] for t in server.trace() if t["model_id"] == model].count("forward_backward") == 1
+
+
 def test_json_forward_backward_still_served(server, model):
     tokens = list(range(1, 6))
     r = server.post("/api/v1/forward_backward", {
