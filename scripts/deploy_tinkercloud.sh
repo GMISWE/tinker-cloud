@@ -57,7 +57,8 @@
 # Targets (mirrored: same image, same in-container setup, only transport differs)
 #   k8s     Pod on the kubecluster. Env: KUBECONFIG, NS, POD, NODE, GPUS.
 #   docker  Local container on a GPU box. Env: CONTAINER, DATA_DIR, GPUS,
-#           DOCKER (e.g. DOCKER="sg docker -c" when the shell lacks docker group).
+#           DOCKER (the docker command, which docker's arguments follow: "sudo docker"). In a shell without
+#           the docker group run the whole deploy under sg: sg docker -c "<this script> --target docker".
 #   slurm   One Slurm job on one node, the image run by pyxis + enroot (lib/slurm.sh). Env:
 #           SLURM_CLUSTER (the cluster file, YAML: login, data_dir, squash_dir, time_limit, partition,
 #           account, hf_cache_dir, registry_credentials; slurm_cluster_load says what each is), GPUS,
@@ -269,7 +270,15 @@ if [ "$TARGET" = k8s ]; then
     exit 1
   }
 elif [ "$TARGET" = docker ]; then
-  # shellcheck disable=SC2086  # DOCKER may carry words ("sg docker -c")
+  # `sg docker -c` takes one command string and drops what follows it: `exec <container> ...` ran the shell's exec, and
+  # --code-only took the exit 0 for a target without a server. docker prints this format also when no daemon answers.
+  # shellcheck disable=SC2086  # DOCKER may carry words ("sudo docker")
+  probe=$($DOCKER version --format arguments-arrive 2>&1) || true
+  grep -qx arguments-arrive <<< "$probe" || {
+    echo "ERROR: DOCKER='$DOCKER' does not hand its arguments to docker: 'version --format arguments-arrive' printed '$(head -1 <<< "$probe")'"
+    echo "  In a shell without the docker group run the whole deploy under sg: sg docker -c \"$0 --target docker ...\""
+    exit 1; }
+  # shellcheck disable=SC2086
   CP() { $DOCKER cp "$1" "$CONTAINER:$2"; }
   # shellcheck disable=SC2086
   EX() { $DOCKER exec "$CONTAINER" bash -c "$(pod_cmd "$1")"; }
