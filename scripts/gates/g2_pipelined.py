@@ -7,6 +7,7 @@ Batch 0 lengths: 40..421 (step 3); batch 1 lengths: 500..627 (step 1) —
 disjoint ranges, so cross-wired futures show as bulk mismatches.
 """
 import os
+import sys
 
 os.environ.setdefault("TINKER_BASE_URL", "http://localhost:8000")
 os.environ.setdefault("TINKER_API_KEY", "tml-dev-key")
@@ -42,9 +43,9 @@ def check(tag, out, lens):
             bad += 1
             if first is None:
                 first = (i, L - 1, len(lp))
-    print(f"{tag}: n={len(lfo)} mismatches={bad}"
+    print(f"{tag}: n={len(lfo)} (expected {len(lens)}) mismatches={bad}"
           + (f" first: datum {first[0]} expected {first[1]} got {first[2]}" if first else ""))
-    return bad == 0
+    return bad == 0 and len(lfo) == len(lens)
 
 
 def main():
@@ -70,7 +71,9 @@ def main():
     ok1 = check("fb1", r1, LENS1)
     print("optim0 metrics:", (ro0.metrics or {}))
     print("optim1 metrics:", (ro1.metrics or {}))
-    print("PIPELINED:", "PASS" if ok0 and ok1 else "FAIL")
+    ok = ok0 and ok1
+    print("PIPELINED:", "PASS" if ok else "FAIL")
+    sys.exit(0 if ok else 1)
 
 
 if __name__ == "__main__":

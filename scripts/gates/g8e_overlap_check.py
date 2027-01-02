@@ -4,6 +4,7 @@ submitted while samples are in flight, then a final sample (quiesce under
 real overlap). Fresh model; deleted at the end."""
 import json
 import os
+import sys
 import time
 os.environ.setdefault("TINKER_BASE_URL", "http://localhost:8000")
 os.environ.setdefault("TINKER_API_KEY", "tml-dev-key")
@@ -86,3 +87,4 @@ OUT["verdict"] = "PASS" if not fails else f"FAIL: {fails}"
 with open("/data/g8e_overlap_results.json", "w") as f:
     json.dump(OUT, f, indent=2)
 print("G8e overlap:", OUT["verdict"], flush=True)
+sys.exit(0 if not fails else 1)

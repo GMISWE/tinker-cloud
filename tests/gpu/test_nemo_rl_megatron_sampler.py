@@ -120,10 +120,9 @@ def test_the_sampling_contract_gate_passes(live_sdk, tmp_path):
         cwd=REPO_ROOT, timeout=900, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         env={**os.environ, "TINKER_BASE_URL": live_sdk.servers[-1].base_url, "TINKER_API_KEY": API_KEY})
     print(run.stdout[-12000:], flush=True)
-    assert run.returncode == 0
     result = json.loads(out.read_text())
     assert [c for c in result["checks"] if not c["ok"]] == []
-    assert result["all_ok"] and result["deleted"]
+    assert run.returncode == 0 and result["deleted"]
 
 
 def test_an_engine_that_dies_fails_the_model_and_the_delete_returns(live_sdk):

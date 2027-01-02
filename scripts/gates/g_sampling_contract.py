@@ -177,6 +177,7 @@ def main():
         with open(a.out, "w") as fh:
             json.dump(OUT, fh, indent=2)
         print(f"ALL_OK={OUT['all_ok']} -> {a.out}", flush=True)
+    sys.exit(0 if OUT["all_ok"] else 1)
 
 
 if __name__ == "__main__":

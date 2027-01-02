@@ -3,6 +3,7 @@
 returned per-sample logprob vector has its own datum's length (client order).
 Diagnoses the G3 failure (logprobs[218] paired with weights[432])."""
 import os
+import sys
 
 os.environ.setdefault("TINKER_BASE_URL", "http://localhost:8000")
 os.environ.setdefault("TINKER_API_KEY", "tml-dev-key")
@@ -35,7 +36,7 @@ def main():
     out = tc.forward_backward(ds, "cross_entropy").result()
     lfo = out.loss_fn_outputs
     print(f"num outputs: {len(lfo)} (expected {len(LENS)})")
-    ok = True
+    ok = len(lfo) == len(LENS)
     for i, (o, L) in enumerate(zip(lfo, LENS)):
         lp = o["logprobs"].to_torch()
         exp = L - 1  # weights length
@@ -44,6 +45,7 @@ def main():
             ok = False
         print(f"  datum {i}: expected {exp}, got {len(lp)}  {match}")
     print("G2 order:", "PASS" if ok else "FAIL")
+    sys.exit(0 if ok else 1)
 
 
 if __name__ == "__main__":
